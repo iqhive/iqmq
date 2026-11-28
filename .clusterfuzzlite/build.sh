@@ -64,6 +64,7 @@ fi
 
 tags=gofuzz,gofuzz_libfuzzer,libfuzzer
 work="$tmp/work"
+: > "$tmp/names.txt"
 for pkg in $(cut -d' ' -f1 "$tmp/targets.txt" | sort -u); do
   rm -rf "$work"
   mkdir -p "$work"
@@ -86,7 +87,29 @@ for pkg in $(cut -d' ' -f1 "$tmp/targets.txt" | sort -u); do
     if [ -n "$xtest" ] && grep -q -E "^func $target\(" "$dir"/ossfuzzxtest/*.go; then
       from="$dir/ossfuzzxtest"
     fi
-    fuzzer="$(echo "$pkg" | tr '/' '_')_$target"
+    # run_fuzzers finds a fuzzer by its file name (oss-fuzz's
+    # is_fuzz_target_local): the text after the LAST dot is an extension,
+    # and a name is kept only when that extension is empty and the rest
+    # matches ^[a-zA-Z0-9_-]+$. The name was the whole import path with "/"
+    # as "_", so every one started "github.com_" and read as "github" plus
+    # the extension ".com_iqhive_...": each nightly built every fuzzer and
+    # found none. The name drops "github.com/iqhive/" and writes "/" and "."
+    # as "_", and a name that still cannot be found, or that two targets of
+    # this build share, fails the build here instead of in run_fuzzers.
+    # The names this build gave are kept under $tmp rather than read from
+    # $OUT, which a local rerun without --clean leaves full.
+    fuzzer="$(printf '%s' "${pkg#github.com/iqhive/}" | tr '/.' '__')_$target"
+    case "$fuzzer" in
+      *[!A-Za-z0-9_-]*)
+        echo "build.sh: $pkg $target would be named $fuzzer, which run_fuzzers does not take for a fuzzer" >&2
+        exit 1
+        ;;
+    esac
+    if grep -q -x -F "$fuzzer" "$tmp/names.txt"; then
+      echo "build.sh: $pkg $target would be named $fuzzer, which another target already has" >&2
+      exit 1
+    fi
+    echo "$fuzzer" >> "$tmp/names.txt"
     go-118-fuzz-build_v2 -tags gofuzz -overlay "$tmp/overlay.json" -o "$tmp/$fuzzer.a" -func "$target" "$from"
     $CXX $CXXFLAGS $LIB_FUZZING_ENGINE "$tmp/$fuzzer.a" -o "$OUT/$fuzzer"
     rm -f "$tmp/$fuzzer.a" "$tmp/$fuzzer.h"

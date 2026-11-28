@@ -103,6 +103,7 @@ to name `internal/queue` and `wire` — `wire` has never imported it:
 | vulnerabilities | `govulncheck` in every module per PR, on `main` and daily (`vuln.yml` → `make vuln`), on the latest Go patch release, judged against owned waivers — see [below](#dependency-advisories-as-govulncheck-reports-them) |
 | static analysis | CodeQL weekly (`codeql.yml`) |
 | Actions | pinned by full commit SHA, least-privilege `permissions:`, held by `make workflows-lint` |
+| Python tools | the docs site's packages are pinned with hashes (`docs/requirements.txt`, compiled from `docs/requirements.in`) and installed with `--require-hashes`, held by `make security-check`; the deploy job that runs them can push |
 | Scorecard | `scorecard.yml` weekly; the target is ≥ 8, and ≥ 7 at v1.0 |
 | dependency hygiene | the root module depends on the standard library **only**, held by `make stdlib-check`. Each driver brings one client library and only its own. |
 

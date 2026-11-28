@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -331,4 +332,27 @@ func storedBaseline(t *testing.T, root string) string {
 	}
 	first, _, _ := strings.Cut(string(b), "\n")
 	return first
+}
+
+// TestTheFuzzingPageStatesNoCountTheRatchetDoesNot: docs/testing/fuzzing.md
+// opened with "130 fuzz-target functions across the repository" while the
+// ratchet held the tree to 200, and further down said the campaign ran 192 and
+// the manifest walk found 195. The page names the ratchet instead of a number
+// now; a count it states again has to be the ratchet's.
+func TestTheFuzzingPageStatesNoCountTheRatchetDoesNot(t *testing.T) {
+	root := filepath.Join("..", "..")
+	cfg, err := loadConfig(filepath.Join(root, "hack", "fuzz-ratchet.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := os.ReadFile(filepath.Join(root, "docs", "testing", "fuzzing.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(strings.Fields(string(page)), " ")
+	for _, m := range regexp.MustCompile(`(\d[\d,]*) fuzz[- ]target`).FindAllStringSubmatch(text, -1) {
+		if n, _ := strconv.Atoi(strings.ReplaceAll(m[1], ",", "")); n != cfg.baseline {
+			t.Errorf("docs/testing/fuzzing.md states %q; the ratchet holds the tree to %d", m[0], cfg.baseline)
+		}
+	}
 }

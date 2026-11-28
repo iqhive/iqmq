@@ -17,6 +17,8 @@ import (
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
+	"github.com/iqhive/iqmq/drivers/gcppubsub"
+	"github.com/iqhive/iqmq/drivers/snssqs"
 	"github.com/iqhive/iqmq/dsn"
 	"github.com/iqhive/iqmq/memory"
 )
@@ -458,6 +460,89 @@ func TestAHierarchicalTopicTheListingFlattensIsNotAbsent(t *testing.T) {
 		!strings.Contains(hh.stdout(), resultInvisible) {
 		t.Errorf("apply of a hierarchical topic the driver left invisible = %d, want %d and %q:\n%s",
 			code, exitFailure, resultInvisible, hh.stdout())
+	}
+}
+
+// TestATopicAPartialListingLeavesOutIsNotAbsent: drivers/rabbitmq lists only
+// the exchanges its own client declared, and every iqmq run is a new client,
+// so `topology plan` read every existing exchange as absent and asked to
+// create it. drivers/activemq on Artemis lists a topic once it has a
+// subscription, so `topology apply` of a topic alone re-read it as absent,
+// printed ENSURED BUT NOT VISIBLE, blamed the driver and exited 1 every time.
+// Each fake below lists nothing, which is what those listings show a new
+// client and a topic with no subscription. A topic such a listing leaves out
+// is unknown now, and its apply is "ensured, not verifiable". Under
+// addressing=queue the ActiveMQ listing is whole, so there a topic it leaves
+// out is still absent and an Ensure that left nothing visible still fails.
+func TestATopicAPartialListingLeavesOutIsNotAbsent(t *testing.T) {
+	for _, c := range []struct{ scheme, target string }{
+		{"rabbitmq", "rabbitmq://guest:guest@localhost:5672"},
+		{"activemq", "activemq://artemis:artemis@localhost:5672?broker=artemis&insecureplainsasl=true"},
+	} {
+		t.Run(c.scheme, func(t *testing.T) {
+			b := &fakeBackend{admin: &fakeAdmin{ensureHides: true}, caps: capsWith(t, mq.FeatureAdmin, mq.Native)}
+			h := newFakeHarness(t, c.scheme, b)
+			code := h.run("topology", "apply", c.target, "--topic", "orders")
+			if code != exitOK || strings.Contains(h.stdout(), resultInvisible) || !strings.Contains(h.stdout(), resultUnverified) {
+				t.Errorf("topology apply of a topic the listing leaves out = %d, want %d and %q\nstdout:\n%s\nstderr:\n%s",
+					code, exitOK, resultUnverified, h.stdout(), h.stderr())
+			}
+			rep := planJSON(t, newFakeHarness(t, c.scheme, b), "plan", c.target, "--topic", "orders")
+			row := objectByName(t, &rep, "topic", "orders", "")
+			if row.Before != existUnknown.String() || row.Action != actionUnknown || !strings.Contains(row.Detail, "lists only") {
+				t.Errorf("a plan reads a topic the listing leaves out as %q, %q (%q); want %q, %q and why",
+					row.Before, row.Action, row.Detail, existUnknown, actionUnknown)
+			}
+			if !strings.Contains(strings.Join(rep.Notes, "\n"), "names only part of what exists") {
+				t.Errorf("the report does not say the listing is partial: %q", rep.Notes)
+			}
+		})
+	}
+
+	whole := &fakeBackend{admin: &fakeAdmin{ensureHides: true}, caps: capsWith(t, mq.FeatureAdmin, mq.Native)}
+	h := newFakeHarness(t, "activemq", whole)
+	code := h.run("topology", "apply", "activemq://artemis:artemis@localhost:5672?broker=artemis&insecureplainsasl=true&addressing=queue",
+		"--topic", "orders")
+	if code != exitFailure || !strings.Contains(h.stdout(), resultInvisible) {
+		t.Errorf("under addressing=queue an Ensure that left nothing visible = %d, want %d and %q\nstdout:\n%s",
+			code, exitFailure, resultInvisible, h.stdout())
+	}
+}
+
+// TestTheTopologyPageSaysWhereEachPrefixComesFrom: docs/cli/index.md said
+// `snssqs://` and `gcppubsub://` take Config.TopicPrefix from the DSN's path.
+// gcppubsub's path is the project and its prefix is `topicprefix=`, so a
+// reader who put a prefix in the path got another project and no prefix. The
+// page names each driver's own place now, and each parser agrees with it.
+func TestTheTopologyPageSaysWhereEachPrefixComesFrom(t *testing.T) {
+	page, err := os.ReadFile(filepath.Join(repoRoot(t), "docs", "cli", "index.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.Join(strings.Fields(string(page)), " ")
+	sns, err := snssqs.ParseDSN("snssqs://key:secret@127.0.0.1:4566/team-a?region=us-east-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcp, err := gcppubsub.ParseDSN("gcppubsub://localhost:8085/proj?topicprefix=team-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inPath, err := gcppubsub.ParseDSN("gcppubsub://localhost:8085/team-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ claim, prefix string }{
+		{"the DSN's path for `snssqs://`", sns.TopicPrefix},
+		{"`topicprefix=` for `gcppubsub://`", gcp.TopicPrefix},
+	} {
+		if !strings.Contains(text, c.claim) || c.prefix != "team-a" {
+			t.Errorf("the page says %q: %v; the parser reads the prefix %q", c.claim, strings.Contains(text, c.claim), c.prefix)
+		}
+	}
+	if inPath.TopicPrefix != "" || inPath.ProjectID != "team-a" {
+		t.Errorf("gcppubsub's path is read as project %q and prefix %q; the page says it is the project",
+			inPath.ProjectID, inPath.TopicPrefix)
 	}
 }
 

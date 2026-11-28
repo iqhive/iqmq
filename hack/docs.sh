@@ -10,11 +10,11 @@ if [ -x "$venv/bin/mkdocs" ]; then
   mkdocs="$venv/bin/mkdocs"
 elif command -v mkdocs >/dev/null; then
   mkdocs="$(command -v mkdocs)"
-elif python3 -m venv "$venv" 2>/dev/null && "$venv/bin/pip" install --quiet -r "$root/docs/requirements.txt"; then
+elif python3 -m venv "$venv" 2>/dev/null && "$venv/bin/pip" install --quiet --require-hashes -r "$root/docs/requirements.txt"; then
   mkdocs="$venv/bin/mkdocs"
 else
   # No venv support on this host: install into the user site.
-  pip install --user --break-system-packages --quiet -r "$root/docs/requirements.txt"
+  pip install --user --break-system-packages --quiet --require-hashes -r "$root/docs/requirements.txt"
   mkdocs="$HOME/.local/bin/mkdocs"
 fi
 cd "$root"

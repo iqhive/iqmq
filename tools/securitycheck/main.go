@@ -27,7 +27,9 @@
 //	             goreleaser configuration produces, and the vulnerability scan
 //	             and the CLI build run a patched Go rather than go.mod's floor;
 //	             a security workflow's command counts only from a step that
-//	             runs on every event and whose failure fails the workflow
+//	             runs on every event and whose failure fails the workflow;
+//	             and every pip install in a workflow installs pinned, hashed
+//	             requirements with --require-hashes
 //	injection    no run: value in any workflow (comment lines, continuation
 //	             lines and multi-line expressions included) names a github
 //	             or inputs context, dotted, indexed or whole, in a ${{ }}
@@ -581,6 +583,135 @@ func (c *checker) checkSupplyChain() {
 	c.checkVulnCoversEveryModule()
 	c.checkProvenanceCoversEveryArchive()
 	c.checkPatchedToolchain()
+	c.checkPipInstallsAreHashed()
+}
+
+// checkPipInstallsAreHashed holds every `pip install` a workflow runs to
+// --require-hashes and a requirements file that pins each package to one
+// version with its hashes.
+//
+// docs.yml's deploy job holds `contents: write` and installed
+// docs/requirements.txt, two open ranges and no hashes, so a new release of
+// mkdocs-material, mike or anything either pulls in would have run with a
+// token that can push to the repository. Actions are pinned to commit SHAs
+// for that reason; this is the same rule for what pip fetches.
+func (c *checker) checkPipInstallsAreHashed() {
+	dir := filepath.Join(c.root, ".github", "workflows")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		c.problems = append(c.problems, ".github/workflows cannot be read, so its pip installs are unchecked: "+err.Error())
+		return
+	}
+	installs, before := 0, len(c.problems)
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || (!strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".yaml")) {
+			continue
+		}
+		body, err := c.workflow(name)
+		if err != nil {
+			c.problems = append(c.problems, err.Error())
+			continue
+		}
+		for _, s := range workflowSteps(body) {
+			for i, line := range s.commands {
+				segs, _ := shellSegments(line)
+				for _, seg := range segs {
+					args, ok := pipInstallArgs(commandFields(seg))
+					if !ok {
+						continue
+					}
+					installs++
+					c.checkPipInstall(fmt.Sprintf("%s:%d", name, s.lines[i]), args)
+				}
+			}
+		}
+	}
+	if installs > 0 && len(c.problems) == before {
+		c.okf("all %d pip install(s) in the workflows install hashed pins with --require-hashes", installs)
+	}
+}
+
+// pipInstallArgs returns the arguments after `install` when f is pip's
+// install command (pip, pip3, or python -m pip).
+func pipInstallArgs(f []string) ([]string, bool) {
+	switch {
+	case len(f) >= 2 && (path.Base(f[0]) == "pip" || path.Base(f[0]) == "pip3") && f[1] == "install":
+		return f[2:], true
+	case len(f) >= 4 && strings.HasPrefix(path.Base(f[0]), "python") && f[1] == "-m" && f[2] == "pip" && f[3] == "install":
+		return f[4:], true
+	}
+	return nil, false
+}
+
+// checkPipInstall judges one install: --require-hashes, no package named on
+// the command line, and every requirements file it names pinned and hashed.
+func (c *checker) checkPipInstall(where string, args []string) {
+	hashes := false
+	var files []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case strings.HasPrefix(a, "#"):
+			i = len(args) // a trailing comment, which the shell ignores
+		case a == "--require-hashes":
+			hashes = true
+		case (a == "-r" || a == "--requirement") && i+1 < len(args):
+			i++
+			files = append(files, args[i])
+		case strings.HasPrefix(a, "--requirement="):
+			files = append(files, strings.TrimPrefix(a, "--requirement="))
+		case strings.HasPrefix(a, "-r") && len(a) > 2:
+			files = append(files, a[2:])
+		case !strings.HasPrefix(a, "-"):
+			c.fail("supplychain", where+" names a package", "%s names the package %s on pip's command line, "+
+				"where no version or hash holds it; put it in a requirements file compiled with hashes", where, a)
+		}
+	}
+	if !hashes {
+		c.fail("supplychain", where+" without --require-hashes", "%s installs Python packages without "+
+			"--require-hashes, so a requirement that lost its hash would be resolved and installed anyway", where)
+	}
+	for _, f := range files {
+		for _, req := range unpinnedRequirements(filepath.Join(c.root, filepath.FromSlash(f))) {
+			c.fail("supplychain", f+": "+req, "%s installs %s, whose requirement %q is not pinned to one "+
+				"version with --hash; compile the file with `pip-compile --generate-hashes`", where, f, req)
+		}
+	}
+}
+
+// unpinnedRequirements returns the requirements of a requirements file that
+// are not `name==version` with at least one --hash, continuation lines
+// joined and comments dropped. A file that cannot be read is one entry.
+func unpinnedRequirements(file string) []string {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return []string{"(the file cannot be read: " + err.Error() + ")"}
+	}
+	var out []string
+	var req strings.Builder
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if i := strings.Index(line, "#"); i >= 0 && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			line = line[:i]
+		}
+		line = strings.TrimSpace(line)
+		cont := strings.HasSuffix(line, `\`)
+		req.WriteString(strings.TrimSuffix(line, `\`))
+		req.WriteByte(' ')
+		if cont {
+			continue
+		}
+		r := strings.TrimSpace(req.String())
+		req.Reset()
+		if r == "" {
+			continue
+		}
+		f := strings.Fields(r)
+		if !strings.Contains(f[0], "==") || !strings.Contains(r, "--hash=") {
+			out = append(out, f[0])
+		}
+	}
+	return out
 }
 
 // goDirectiveRe reads a go.mod's `go` line.

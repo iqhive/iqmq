@@ -82,23 +82,20 @@ jobs:
           check-latest: true
       # Keep generated notes in the ignored output directory so the
       # release build starts from a clean source tree.
+      # release/notes.sh reads the release before this one from
+      # release/manifest.yaml's history. The tags' ancestry, which this step
+      # used to ask (`git describe`), answered v1.0.10 for v1.1.4 once main's
+      # history was rewritten under the v1.1.0 to v1.1.3 tags.
       - name: release notes
         run: |
           set -euo pipefail
           mkdir -p dist/reports
-          release_ref="refs/tags/${GITHUB_REF_NAME}"
-          # Every module of a train is tagged on one commit, so an unfiltered
-          # describe can answer with a module tag such as x/pulsartx/v1.0.1.
-          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "${release_ref}^" 2>/dev/null || true)"
-          range="$release_ref"
-          if [ -n "$previous" ]; then
-            range="refs/tags/${previous}..${release_ref}"
+          previous="$(./release/notes.sh previous "${GITHUB_REF_NAME}")"
+          previous="${previous%% *}"
+          if [ -n "$previous" ] && git rev-parse -q --verify "refs/tags/${previous}" >/dev/null; then
             echo "GORELEASER_PREVIOUS_TAG=${previous}" >> "$GITHUB_ENV"
           fi
-          {
-            printf '# Changes in %s\n\n' "$GITHUB_REF_NAME"
-            git log --no-merges --format='- %s' "$range"
-          } > dist/release-notes.md
+          ./release/notes.sh notes "${GITHUB_REF_NAME}" > dist/release-notes.md
       # The fuzz manifest a release attaches is a TARGET AND CORPUS INVENTORY:
       # every fuzz target with its seed count and corpus hash. This fresh
       # checkout has no campaign results, so it carries no run, and its

@@ -21,9 +21,8 @@ permissions:
 
 # A pull request cancels; the weekly run does NOT. The weekly run's `aggregate` job
 # regenerates the capability artefacts from the conformance reports that run
-# produced and opens a pull request with them, so a cancelled weekly run is a week
-# whose capability evidence no later run reproduces -- and it is the one arm that
-# writes to the repository. The cron is in the group so that a
+# produced and uploads them as an artifact, so a cancelled weekly run is a week
+# whose capability evidence no later run reproduces. The cron is in the group so that a
 # `workflow_dispatch` on `main` cannot cancel a pending weekly run. Adding any
 # label other than `integration` starts a run that does nothing, so it gets a
 # group of its own rather than cancelling the pull request's real run.

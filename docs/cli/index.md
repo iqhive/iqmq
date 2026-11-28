@@ -100,6 +100,13 @@ where the driver's own error alone read like a Ctrl-C. The 10-second bounds on
 `tail`'s read of the driver's capabilities, on the flush after a stop and on
 `tail`'s removal of its subscription are named the same way when they run out.
 
+Up to v1.1.4, on `redis://` the first Ctrl-C of a `sub`, `tail` or `bridge`
+run with `--timeout` or `--idle` stopped it only when the blocking read under
+way returned, up to the driver's block (`block=`, 5 seconds by default). Since
+v1.1.5 it stops the run at once, unless the run's end is less than one block
+and a second away; that read ends with the run anyway. A second Ctrl-C always
+exits at once.
+
 ## Credentials never reach the terminal
 
 This is a security property, not a convenience, and it is built in two layers
@@ -348,6 +355,18 @@ killed process ends the run first, `tail` cannot remove it. That does not
 change the exit status. A removal that fails or cannot be made is a note on
 stderr naming the subscription, and the `subscription` line `tail` prints when
 it starts names it in every case, so you can delete it on the broker.
+On Artemis, the `activemq://` driver's consumer attaches to a subscription and
+never creates one, so `tail` creates the one it generates through `Admin` before it
+consumes and removes it as above; up to v1.1.4 every such `tail` failed at its
+first fetch with "does not exist". Creating the subscription creates the topic's
+address too when the broker has none, so a `tail` of a misspelt topic leaves
+that address behind: `tail` removes subscriptions, not addresses. Its "created
+the subscription" line says so whenever the topic had no subscription to show
+the address was already there. A subscription you name there has to exist already. On
+RabbitMQ, Pub/Sub and SNS/SQS a consumer creates its subscription only when
+the DSN turns creation on (`declare=true` on RabbitMQ, `autocreate=true` on
+the others), so without it a generated subscription is refused when the
+consumer opens.
 On JetStream, add `inactivethreshold=` to the DSN (`inactivethreshold=1h`, say)
 and the server deletes tail's durable consumer that long after its last pull,
 which covers a crash too ([driver page](../drivers/jetstream.md)). A driver with no durable subscriptions (NATS Core) keeps nothing to remove. On
@@ -483,7 +502,8 @@ is a defect in the driver and not in the spec.
 
 A topic is looked up in `ListTopics` by its portable name, and the drivers
 list portable names: `snssqs://` and `gcppubsub://` take `Config.TopicPrefix`
-(the DSN's path) off and undo their escapes. On every driver, a hierarchical
+(the DSN's path for `snssqs://`, `topicprefix=` for `gcppubsub://`) off and
+undo their escapes. On every driver, a hierarchical
 topic the listing does not name, but names with each `/` written as one other
 byte, is `unknown`, not `absent`, and `ensured, not verifiable` after an
 `apply`. `/` is the byte drivers write their own way, and a mapping that is not
@@ -495,6 +515,15 @@ fails the run. Earlier versions read every SNS topic under a DSN prefix or
 holding `_` or `/`, every Pub/Sub topic under a prefix, and every SQS topic
 holding `/` as absent, so `plan` asked to create a topic that existed and
 `apply` failed with `ENSURED BUT NOT VISIBLE` on every run.
+
+Two drivers list only part of what exists, and on them any topic the listing
+does not name is `unknown` and, after an `apply`, `ensured, not verifiable`.
+The report says so in its notes. `rabbitmq://` lists the exchanges the same
+client declared, and every `iqmq` run is a new client. `activemq://` on
+Artemis lists a topic once it has a subscription; under `addressing=queue`
+every queue is a topic and its listing is whole. Up to v1.1.4 a `plan` on
+RabbitMQ read every existing exchange as absent, and an `apply` on Artemis of
+a topic with no subscription failed with `ENSURED BUT NOT VISIBLE` every time.
 
 **A state nothing could read is `unknown`, not `absent`.** the specification's `Admin` has
 no `ListSubscriptions`, so the only read-only question there is about a

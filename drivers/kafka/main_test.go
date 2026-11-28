@@ -37,7 +37,6 @@ func TestMain(m *testing.M) {
 	c.Close()
 	if status == 0 {
 		if err := goleak.Find(code,
-			goleak.IgnoreAnyFunction("internal/poll.runtime_pollWait"),
 			goleak.IgnoreAnyFunction("github.com/twmb/franz-go/pkg/kfake.(*Cluster).run"),
 			goleak.IgnoreAnyFunction("github.com/twmb/franz-go/pkg/kfake.(*Cluster).listen"),
 		); err != nil {

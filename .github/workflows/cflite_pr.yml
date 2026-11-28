@@ -45,6 +45,9 @@ jobs:
           sanitizer: ${{ matrix.sanitizer }}
       - uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1 # ratchet:google/clusterfuzzlite/actions/run_fuzzers@v1
         with:
+          # The default is c++, which run_fuzzers uses to read crashes and
+          # coverage; build_fuzzers above is told go too.
+          language: go
           # Required, and not enforced by the action: without it every GitHub
           # API call answers 401, and the run fuzzes from an empty corpus.
           github-token: ${{ secrets.GITHUB_TOKEN }}

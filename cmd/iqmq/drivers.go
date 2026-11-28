@@ -65,6 +65,47 @@ type driverEntry struct {
 	// which is most of them: the families a network driver selects are the
 	// ones the specification gives it, and a driver with none has nothing to report.
 	resolved func(string) ([]kindReport, error)
+	// partialTopics says why the driver's Admin.ListTopics, for one DSN, can
+	// leave out a topic that exists, or returns "" when it lists every topic
+	// the configuration can address. `topology` reads a topic such a listing
+	// leaves out as unknown, not absent. It is nil for a driver whose listing
+	// is whole, which is most of them.
+	partialTopics func(string) string
+	// tailEnsures reports, for one DSN, that the driver's consumer attaches
+	// to a subscription and never creates one, so `tail` creates the
+	// subscription it generates through Admin before it consumes. It is nil
+	// for every driver whose consumer creates its subscription, which it
+	// does with the start position tail asks for.
+	tailEnsures func(string) bool
+}
+
+// rabbitPartialTopics is why drivers/rabbitmq's listing is partial: AMQP
+// 0-9-1 cannot list exchanges, so the driver lists the ones its own client
+// declared, and every iqmq run opens a client of its own.
+func rabbitPartialTopics(string) string {
+	return "drivers/rabbitmq lists only the exchanges this client declared, and each iqmq run is a new client"
+}
+
+// activemqPartialTopics is why drivers/activemq's listing is partial on
+// Artemis: it derives topics from the broker's queues, so a topic is listed
+// once it has a subscription. Under addressing=queue every queue is a topic,
+// and the listing is whole.
+func activemqPartialTopics(target string) string {
+	if cfg, err := activemq.ParseDSN(target); err == nil && cfg.Addressing == activemq.AddressQueue {
+		return ""
+	}
+	return "drivers/activemq lists only the topics that have a subscription"
+}
+
+// activemqTailEnsures: drivers/activemq creates no topology, and on Artemis
+// its consumer attaches to the subscription's queue, so a tail's generated
+// subscription never existed and the first fetch failed with "does not
+// exist". Classic creates a destination from an attach and has no Admin to
+// ensure with; under addressing=queue the topic is the queue, which a tail
+// must not create.
+func activemqTailEnsures(target string) bool {
+	cfg, err := activemq.ParseDSN(target)
+	return err == nil && cfg.Broker == activemq.Artemis && cfg.Addressing != activemq.AddressQueue
 }
 
 // kindRow builds one row of the per-target variant report.
@@ -162,6 +203,7 @@ func drivers() []driverEntry {
 			name: rabbitmq.DriverName, module: "github.com/iqhive/iqmq/drivers/rabbitmq",
 			schemes: []string{rabbitmq.Scheme}, register: rabbitmq.Register,
 			describe: describeFunc(rabbitmq.ParseDSN), resolved: rabbitKinds,
+			partialTopics: rabbitPartialTopics,
 		},
 		{
 			name: "rabbitmq+amqp10", module: "github.com/iqhive/iqmq/drivers/rabbitmq/amqp10",
@@ -171,7 +213,8 @@ func drivers() []driverEntry {
 		{
 			name: activemq.DriverName, module: "github.com/iqhive/iqmq/drivers/activemq",
 			schemes: []string{activemq.Scheme}, register: activemq.Register,
-			describe: describeFunc(activemq.ParseDSN),
+			describe: describeFunc(activemq.ParseDSN), partialTopics: activemqPartialTopics,
+			tailEnsures: activemqTailEnsures,
 		},
 		{
 			name: "activemq+stomp", module: "github.com/iqhive/iqmq/drivers/activemq/stomp",

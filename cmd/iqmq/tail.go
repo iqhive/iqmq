@@ -7,6 +7,7 @@ import (
 	"time"
 
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/dsn"
 )
 
 const tailUsage = `usage: iqmq tail [flags] <dsn> <topic> [subscription]
@@ -49,7 +50,9 @@ no settlement at all holds no slot, and there a tail runs until it is stopped.
 
 With no subscription given, tail generates one and removes it through the
 driver's Admin surface when it ends, because a subscription that outlives its
-consumers keeps a copy of every later message. Where the driver has no Admin
+consumers keeps a copy of every later message. Where the driver's consumer
+only attaches to a subscription (ActiveMQ on Artemis), tail creates the one it
+generates through Admin first. Where the driver has no Admin
 surface, or the removal fails, tail names the subscription it left behind. A
 second Ctrl-C, or a killed process, leaves it too.
 `
@@ -143,6 +146,7 @@ func cmdTail(e *cliEnv, args []string) int {
 	if sub == "" {
 		sub = e.tailSubscription()
 		o.removeSubscription = true
+		o.ensureSubscription = tailEnsures(target)
 	}
 
 	e, flush := e.scrubbed(o.render.json, target)
@@ -206,6 +210,17 @@ func cmdTail(e *cliEnv, args []string) int {
 	}
 
 	return e.consume(&o, "tail", target, topic, sub)
+}
+
+// tailEnsures reports whether the shipped driver for target's scheme attaches
+// to a subscription without creating one (driverEntry.tailEnsures).
+func tailEnsures(target string) bool {
+	scheme, err := dsn.Scheme(target)
+	if err != nil {
+		return false
+	}
+	entry, ok := entryForScheme(scheme)
+	return ok && entry.tailEnsures != nil && entry.tailEnsures(target)
 }
 
 // tailSubscription generates the name of a subscription tail owns.

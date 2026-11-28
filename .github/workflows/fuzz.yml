@@ -65,10 +65,14 @@ jobs:
           key: fuzz-corpus-${{ matrix.shard }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.shard }}-
       # Allow 4m per target across eight shards. Restore the cached corpus
-      # so later campaigns can continue exploring previous inputs.
+      # so later campaigns can continue exploring previous inputs. Two fuzz
+      # workers per target, as the local nightly runs: hack/fuzz.sh's default
+      # of eight on a 4-vCPU, 16 GB runner is what let one target's workers
+      # take the runner's whole memory.
       - run: ./hack/fuzz.sh shard 8 ${{ matrix.shard }} 4m
         env:
           FUZZ_RESULTS_SUFFIX: -shard${{ matrix.shard }}
+          FUZZ_WORKERS: "2"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
         if: failure()
         with:
@@ -150,9 +154,12 @@ jobs:
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # ratchet:actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
+      # Two workers here too: race-shard defaults to four, and a -race worker
+      # needs several times a plain one's memory.
       - run: ./hack/fuzz.sh race-shard 8 ${{ matrix.shard }} 2m
         env:
           FUZZ_RESULTS_SUFFIX: -race${{ matrix.shard }}
+          FUZZ_WORKERS: "2"
       # Upload race logs alongside crashers. Worker stack traces are needed
       # to diagnose a race reported by the fuzz coordinator.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2

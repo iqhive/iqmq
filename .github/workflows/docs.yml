@@ -45,7 +45,7 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: docs/requirements.txt
-      - run: pip install -r docs/requirements.txt
+      - run: pip install --require-hashes -r docs/requirements.txt
       - run: mkdocs build --strict
       - uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # ratchet:lycheeverse/lychee-action@v2.9.0
         with:
@@ -82,7 +82,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # ratchet:actions/setup-python@v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install -r docs/requirements.txt
+      # This job can push, so what it installs is pinned and hashed
+      # (docs/requirements.txt, compiled from docs/requirements.in), and a
+      # package that is not is refused rather than resolved.
+      - run: pip install --require-hashes -r docs/requirements.txt
       # bench.yml's nightly pushes the benchmark dashboard to gh-pages too,
       # from another workflow and outside this job's group. mike commits on
       # top of the gh-pages it has and does not retry a rejected push, so a

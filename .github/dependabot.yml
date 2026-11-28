@@ -27,6 +27,14 @@ updates:
     # Dependabot opened pull requests against it anyway (#5, #8), which is how a
     # reasoned refusal gets overridden by a robot. Re-add it only together with a
     # re-measurement.
+    ignore:
+      # franz-go's test fake is a module of its own with no release, required
+      # at a pseudo-version. Dependabot resolves its package path against
+      # franz-go's own releases, which do not contain it, and every Monday's
+      # run failed on it ("module github.com/twmb/franz-go@v1.22.3 found, but
+      # does not contain package github.com/twmb/franz-go/pkg/kfake"). Move it
+      # by hand with franz-go.
+      - dependency-name: "github.com/twmb/franz-go/pkg/kfake"
     groups:
       testcontainers:
         patterns: ["github.com/testcontainers/*"]

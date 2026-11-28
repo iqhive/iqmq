@@ -18,6 +18,5 @@ func TestMain(m *testing.M) {
 		// goroutines; nothing in this driver can close them synchronously.
 		goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"),
 		goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"),
-		goleak.IgnoreTopFunction("internal/poll.runtime_pollWait"),
 	)
 }

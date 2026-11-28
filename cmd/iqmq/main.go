@@ -207,12 +207,12 @@ func help(e *cliEnv, args []string) int {
 // The release stamps, set with -X by cmd/iqmq/.goreleaser.yaml.
 //
 // They are variables rather than a pure reading of the build info because a
-// released binary has to print its TAG. debug.ReadBuildInfo reports
-// Main.Version as "(devel)" for anything built from a directory rather than
-// resolved by the module proxy -- which is every goreleaser build, since
-// cmd/iqmq reaches the root module through a replace directive -- so a binary
-// that relied on the build info alone would print "devel-<sha>" on a release
-// artefact.
+// released binary has to print its TAG whatever the toolchain stamps. A
+// goreleaser build compiles the checked-out directory, not a module the proxy
+// resolved, so Main.Version is whatever the go command's VCS stamping makes of
+// the checkout ("(devel)" before Go 1.24, a version derived from the tags
+// since), and a binary that relied on the build info alone could print
+// something other than the release's tag on a release artefact.
 //
 // A build that does not set them falls back to the build info, which is what a
 // `go build` and a `go run` do.

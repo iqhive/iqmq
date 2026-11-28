@@ -328,16 +328,29 @@ func TestGoreleaserConfigMatchesTheWorkflow(t *testing.T) {
 	})
 
 	t.Run("the build does not proxy the module", func(t *testing.T) {
-		// cmd/iqmq reaches the root module and fifteen drivers through
-		// replace directives. A proxied build would fetch modules a proxy has
-		// never seen.
+		// The build compiles the checked-out tag with the workspace off,
+		// against the published train its go.mod requires, which is the tree
+		// the validate job tested. A proxied build compiles the proxy's copy
+		// instead. Those comments used to say cmd/iqmq reached its siblings
+		// through replace directives; it has none, and validate-tags.sh
+		// refuses one in a train module.
 		if strings.Contains(cfg, "proxy: true") {
-			t.Error("the configuration proxies the module, which cannot work: cmd/iqmq's " +
-				"dependencies are replace directives into this repository")
+			t.Error("the configuration proxies the module, so the release would be built from the " +
+				"proxy's copy of cmd/iqmq rather than the tag the validate job tested")
 		}
 		if !strings.Contains(cfg, "GOWORK=off") {
 			t.Error("the build does not set GOWORK=off, which every go command in this " +
-				"repository runs with")
+				"repository's CI and release runs with")
+		}
+		mod, err := os.ReadFile("go.mod")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(string(mod), "\n") {
+			if f := strings.Fields(line); len(f) > 0 && f[0] == "replace" {
+				t.Errorf("go.mod has %q; the release builds against the published train, and "+
+					"release/validate-tags.sh refuses a replace directive in a train module", line)
+			}
 		}
 	})
 

@@ -617,6 +617,87 @@ func TestTailTakesASubscriptionAlreadyGoneAsRemoved(t *testing.T) {
 	}
 }
 
+// TestTailCreatesItsSubscriptionWhereTheConsumerOnlyAttaches: drivers/activemq
+// creates no topology, and on Artemis its consumer attaches to the
+// subscription's queue and never creates it. tail generated a subscription
+// and opened a consumer on it, so every such tail failed at its first fetch
+// with "Queue ... does not exist", exited 1, and then printed "removed the
+// subscription" for one nothing had created. tail now creates the subscription
+// it generates through Admin first, there and only there. The broker below
+// refuses a consumer of a subscription it does not have, at the open where
+// Artemis refuses at the first fetch.
+func TestTailCreatesItsSubscriptionWhereTheConsumerOnlyAttaches(t *testing.T) {
+	attachOnly := func(b *memory.Broker) mq.Backend { return attachOnlyBackend{Backend: b} }
+	artemis := "activemq://artemis:artemis@localhost:5672?broker=artemis&insecureplainsasl=true"
+	reg, broker := tailRegistry(t, "activemq", attachOnly)
+	h := harnessWith(t, reg, nil)
+	h.env.clock = firedFor(time.Unix(1700000000, 0), time.Second)
+	if code := h.run("tail", artemis, "orders", "--idle", "1s"); code != exitOK {
+		t.Fatalf("tail of an existing topic on a driver whose consumer only attaches = %d, want %d\nstdout:\n%s\nstderr:\n%s",
+			code, exitOK, h.stdout(), h.stderr())
+	}
+	name := subscriptionLine(t, h.stdout())
+	if !strings.Contains(h.stdout(), "created the subscription "+name+"\n") ||
+		!strings.Contains(h.stdout(), "removed the subscription "+name) || subscriptionExists(t, broker, "orders", name) {
+		t.Errorf("tail did not create the subscription %q it generated and remove it again\nstdout:\n%s\nstderr:\n%s",
+			name, h.stdout(), h.stderr())
+	}
+
+	// A topic the listing does not name may be one the Ensure creates, as
+	// Artemis creates a misspelt topic's address, and tail removes the
+	// subscription and not the topic, so the line says so.
+	typo := harnessWith(t, reg, nil)
+	typo.env.clock = firedFor(time.Unix(1700000003, 0), time.Second)
+	if code := typo.run("tail", artemis, "ordres", "--idle", "1s"); code != exitOK ||
+		!strings.Contains(typo.stdout(), "and the topic ordres if the broker had none (tail does not remove a topic)") {
+		t.Errorf("tail of a topic the listing does not name = %d, and its line does not say the topic may be new\nstdout:\n%s",
+			code, typo.stdout())
+	}
+
+	// A subscription the caller names is the caller's: tail creates nothing.
+	named := harnessWith(t, reg, nil)
+	named.env.clock = firedFor(time.Unix(1700000001, 0), time.Second)
+	if code := named.run("tail", artemis, "orders", "billing", "--idle", "1s"); code != exitOK ||
+		strings.Contains(named.stdout(), "created the subscription") {
+		t.Errorf("tail of the named subscription billing = %d\nstdout:\n%s\nstderr:\n%s", code, named.stdout(), named.stderr())
+	}
+
+	// A driver whose consumer creates its own subscription is left to it.
+	other, _ := tailRegistry(t, "tailseam", nil)
+	elsewhere := harnessWith(t, other, nil)
+	elsewhere.env.clock = firedFor(time.Unix(1700000002, 0), time.Second)
+	if code := elsewhere.run("tail", "tailseam://", "orders", "--idle", "1s"); code != exitOK ||
+		strings.Contains(elsewhere.stdout(), "created the subscription") {
+		t.Errorf("tail created the subscription on a driver whose consumer creates it = %d\nstdout:\n%s",
+			code, elsewhere.stdout())
+	}
+}
+
+// attachOnlyBackend is the memory broker with a consumer that attaches to a
+// subscription and never creates one: OpenSource of a subscription the broker
+// does not have answers its Stats error, not found.
+type attachOnlyBackend struct {
+	mq.Backend
+}
+
+// Close leaves the broker to the test.
+func (attachOnlyBackend) Close() error { return nil }
+
+// Admin is the broker's own surface.
+func (b attachOnlyBackend) Admin() (mq.Admin, error) { return b.Backend.(mq.AdminBackend).Admin() }
+
+// OpenSource refuses a subscription that does not exist.
+func (b attachOnlyBackend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Source, error) {
+	admin, err := b.Admin()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := admin.Stats(ctx, cfg.Topic, cfg.Subscription); err != nil {
+		return nil, err
+	}
+	return b.Backend.OpenSource(ctx, cfg)
+}
+
 // tailRegistry registers scheme over a memory broker that has the topic
 // "orders" and the application's subscription "billing" on it. wrap, when not
 // nil, puts a narrowed backend in front of the broker.

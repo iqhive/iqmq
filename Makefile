@@ -180,7 +180,7 @@ GOFILES  = $(shell find . -name '*.go' -not -path './.git/*' -not -path './.clau
 
 .PHONY: help modules tools fmt fmt-check vet vet-32bit lint stdlib-check build test test-race test-tags allocs \
         fuzz-seeds fuzz-smoke fuzz fuzz-long fuzz-corpus fuzz-manifest fuzz-nightly ratchet ratchet-update adr-check modelcheck tla tla-mutate fuzz-manifest-complete fuzz-targets adr-identifiers \
-        workflows-lint ci-parity cover cover-threshold cover-integration cover-update bench-quick bench-native native-baselines bench-overhead overhead-report overhead-gate bench-compare compare-report bench-lint benchguard-test benchgate-test bakeoff-test bakeoff bakeoff-campaign bakeoff-dryrun bench-api bakeoff-adr gate gate-selftest gate-selftest-inner gate-if-touched budgets-lint sysinfo ci work-sync tidy clean cpu-cap cpu-cap-check pinsweep-test pinsweep-nightly pinsweep-baseline \
+        workflows-lint ci-parity cover cover-threshold cover-integration cover-update bench-quick bench-native native-baselines bench-overhead overhead-report overhead-gate bench-compare compare-report bench-lint benchguard-test benchgate-test bakeoff-test bakeoff bakeoff-campaign bakeoff-dryrun bench-api bakeoff-adr gate gate-selftest gate-selftest-inner gate-if-touched budgets-lint sysinfo ci work-sync tidy tidy-check clean cpu-cap cpu-cap-check pinsweep-test pinsweep-nightly pinsweep-baseline \
         scorecard scorecard-check \
         vuln license apidiff apidiff-baseline exported-doc generate generate-check aggregate conformance-memory security-check security-check-selftest conformance-memory-report examples docs-check docs-build docs-serve \
         images-lock image-rabbitmq-delayed harness integration integration-all critical chaos matrix soak differential linearize-campaign linearize-selftest broker-up broker-down
@@ -667,8 +667,13 @@ suites: ## List the conformance suites (MODE=integration|critical|matrix|inproce
 suites-modes: ## Print every run mode and say what each one is missing
 	@./hack/conformance.sh modes
 
-suites-check: ## Hold every entry of conformance/suites.json to this repository
+suites-check: ## Hold every entry of conformance/suites.json to this repository, and the suites to their shared leak list
 	@GOWORK=off $(GO) run ./tools/suites -check
+	@# The leak list's own tests sit beside the suites under the integration
+	@# tag, and every conformance run selects one suite's test by name, so no
+	@# CI job ran them. They need no broker.
+	@cd conformance && GOWORK=off $(GO) test -tags integration -count=1 \
+	  -run '^Test(EverySuiteUsesTheSharedLeakIgnores|TheSharedLeakIgnoresSeeALeakedConnection)$$' ./suites/
 
 integration: ## Conformance suite for DRIVER against its broker (empty = all; DRIVER is a suites.json name)
 	@$(CPU_INTEG) $(SUBMAKE) integration-inner
@@ -752,7 +757,7 @@ sysinfo: ## Print host description JSON
 ci: ## Everything the CI workflow runs
 	@$(CPU_OTHER) $(SUBMAKE) ci-inner
 
-ci-inner: fmt-check vet vet-32bit lint stdlib-check build test-race test-tags allocs fuzz-seeds ratchet adr-check adr-identifiers modelcheck tla tla-mutate generate-check suites-check work-sync examples apidiff license workflows-lint ci-parity cover-threshold scorecard-check bench-lint budgets-lint benchguard-test benchgate-test bakeoff-test docs-check security-check security-check-selftest cpu-cap-check pinsweep-test linearize-selftest
+ci-inner: fmt-check tidy-check vet vet-32bit lint stdlib-check build test-race test-tags allocs fuzz-seeds ratchet adr-check adr-identifiers modelcheck tla tla-mutate generate-check suites-check work-sync examples apidiff license workflows-lint ci-parity cover-threshold scorecard-check bench-lint budgets-lint benchguard-test benchgate-test bakeoff-test docs-check security-check security-check-selftest cpu-cap-check pinsweep-test linearize-selftest
 
 work-sync: ## Regenerate go.work from the module list and fail on drift
 	@# GOWORK is cleared for this one command because CI exports GOWORK=off for
@@ -774,6 +779,16 @@ work-sync: ## Regenerate go.work from the module list and fail on drift
 
 tidy: ## go mod tidy every module
 	@$(EACH) $(GO) mod tidy
+
+tidy-check: ## Fail when a module's go.mod or go.sum is not what `go mod tidy` writes with the workspace off
+	@# go.work hides an untidy module: in the workspace it builds, and every
+	@# CI job, the release's `make ci` and goreleaser load it with GOWORK=off,
+	@# where the go command refuses it with "updates to go.mod needed". "Prepare
+	@# v1.1.4" raised cmd/iqmq's sibling requirements to drivers/kafka v1.1.4,
+	@# which needs a newer franz-go than cmd/iqmq's go.mod listed, and v1.1.4
+	@# shipped with a CLI no GOWORK=off command could load. `make build` was red
+	@# beside a failure everyone expected; this check names the cause alone.
+	@$(EACH) $(GO) mod tidy -diff
 
 clean: ## Remove build artefacts
 	@rm -rf benchmarks/reports/quick models/tla/states

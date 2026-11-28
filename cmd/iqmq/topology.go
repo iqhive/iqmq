@@ -529,9 +529,13 @@ func (e *cliEnv) runTopology(ctx context.Context, mode, target string, spec *top
 	// The driver table names what answered, when it knows: it is where the
 	// module path lives, and a registry entry carries only the opener.
 	answered := "the driver registered for this scheme"
+	partial := ""
 	if entry, known := entryForScheme(scheme); known {
 		rep.Driver, rep.Module = entry.name, entry.module
 		answered = entry.name
+		if entry.partialTopics != nil {
+			partial = entry.partialTopics(target)
+		}
 	}
 	for _, u := range unreachableDrivers() {
 		for _, s := range u.schemes {
@@ -571,11 +575,16 @@ func (e *cliEnv) runTopology(ctx context.Context, mode, target string, spec *top
 		return code
 	}
 
-	p := newTopoProbe(ctx, admin)
+	p := newTopoProbe(ctx, admin, partial)
 	rep.Objects = planRows(spec, p)
 	if p.topicsErr != "" {
 		rep.Notes = append(rep.Notes, "ListTopics could not be read ("+p.topicsErr+
 			"), so a topic's current state is unknown here.")
+	}
+	if partial != "" {
+		rep.Notes = append(rep.Notes, "ListTopics names only part of what exists here ("+partial+
+			"), so a topic it does not name is unknown rather than absent, and an apply of one reads \""+
+			resultUnverified+"\".")
 	}
 	rep.Notes = append(rep.Notes, "a subscription's current state is probed with Admin.Stats, "+
 		"because Admin has no ListSubscriptions. It is present only when Stats gives a figure "+
@@ -598,7 +607,7 @@ func (e *cliEnv) runTopology(ctx context.Context, mode, target string, spec *top
 		e.writeTopology(&rep, o)
 		return exitOK
 	}
-	return e.applyTopology(ctx, admin, &rep, o)
+	return e.applyTopology(ctx, admin, partial, &rep, o)
 }
 
 // adminOf reads the two Admin facts and reports them.
@@ -646,14 +655,17 @@ type topoProbe struct {
 	topics map[string]bool
 	// topicsErr is why, when it could not.
 	topicsErr string
+	// partial is why the driver's listing can leave out a topic that exists
+	// (driverEntry.partialTopics), or "" when it lists every one.
+	partial string
 	// cut is a read that failed after ctx had ended: the run's end, and not
 	// the broker, cut the probe short.
 	cut bool
 }
 
 // newTopoProbe reads what can be read without changing anything.
-func newTopoProbe(ctx context.Context, admin mq.Admin) *topoProbe {
-	p := &topoProbe{ctx: ctx, admin: admin}
+func newTopoProbe(ctx context.Context, admin mq.Admin, partial string) *topoProbe {
+	p := &topoProbe{ctx: ctx, admin: admin, partial: partial}
 	set := map[string]bool{}
 	for name, err := range admin.ListTopics(ctx) {
 		if err != nil {
@@ -679,6 +691,12 @@ func newTopoProbe(ctx context.Context, admin mq.Admin) *topoProbe {
 // missing and every apply reported it ENSURED BUT NOT VISIBLE and exited 1.
 // A hierarchical topic nothing like it is listed for is still absent, so a
 // driver that lists portable names keeps the re-read's defect check.
+//
+// Where the driver's listing is partial, a topic it does not name is unknown
+// too. drivers/rabbitmq lists the exchanges its own client declared and every
+// iqmq run is a new client, so a plan read every existing exchange as absent;
+// drivers/activemq on Artemis lists a topic once it has a subscription, so an
+// apply of a topic alone was ENSURED BUT NOT VISIBLE and exited 1 every time.
 func (p *topoProbe) topic(name string) (existence, string) {
 	if p == nil {
 		return existUnknown, "nothing was opened"
@@ -692,6 +710,9 @@ func (p *topoProbe) topic(name string) (existence, string) {
 	if listed, ok := p.flattened(name); ok {
 		return existUnknown, "ListTopics does not name it, and names " + quote(listed) + ", which is how a " +
 			"driver that writes \"/\" as one other byte lists it (drivers/sqs lists orders/eu as orders-eu)"
+	}
+	if p.partial != "" {
+		return existUnknown, "ListTopics does not name it, and " + p.partial
 	}
 	return existAbsent, ""
 }
@@ -824,7 +845,7 @@ func actionFor(x existence) string {
 // fails the run too, and says what ended it: the driver's own error for it
 // reads like a Ctrl-C's whatever ended the run.
 func (e *cliEnv) applyTopology(
-	ctx context.Context, admin mq.Admin, rep *topologyReport, o *topoOptions,
+	ctx context.Context, admin mq.Admin, partial string, rep *topologyReport, o *topoOptions,
 ) int {
 	failures, unsupported, invisible := 0, false, 0
 	cut := "" // the first object whose Ensure the run's end cut short
@@ -858,7 +879,7 @@ func (e *cliEnv) applyTopology(
 	// than once per object, so N topics cost one ListTopics and not N. A
 	// subscription still costs a Stats each, because that is the only
 	// question lets a caller ask about one.
-	after := newTopoProbe(ctx, admin)
+	after := newTopoProbe(ctx, admin, partial)
 	if after.topicsErr != "" {
 		rep.Notes = append(rep.Notes, "the re-read's ListTopics could not be read ("+after.topicsErr+
 			"), so no topic ensured here could be verified.")

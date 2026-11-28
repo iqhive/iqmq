@@ -18,6 +18,8 @@
 # FUZZ_WORKERS is -parallel for one target (default 8; nightly sets 2, so that
 # eight shards ask for sixteen fuzz workers rather than sixty-four -- this is a
 # shared host and the contributor notes's host etiquette applies to a nightly too).
+# fuzz.yml's weekly shards set 2 as well. FUZZ_GOMEMLIMIT and FUZZ_VMEM_KB bound
+# one target's memory; see run_one.
 #
 # FUZZ_RACE=1 adds -race. `race` used to be a loop of its own that called `go
 # test` directly, so it recorded NO run result -- the weekly job's `make
@@ -109,8 +111,26 @@ run_one() { # dir pkg target time
     mkdir -p "$logdir"
     envv+=("GORACE=log_path=$logdir/race")
   fi
+  # One target's memory is bounded, so a target that grows fails itself and
+  # does not take the runner, and every later target's result, with it. Three
+  # weekly shards died one minute into x/compress's FuzzEncodeDecodeRoundTrip,
+  # which held 16 GB, all of a hosted runner ("The hosted runner lost
+  # communication with the server").
+  #
+  # GOMEMLIMIT reaches every Go process of the run (the go command, the
+  # compiler, the coordinator and each worker) and makes the collector work
+  # before a heap passes it, which is what that target's pooled garbage
+  # needed. It is a soft limit, so a run without -race also gets a hard
+  # address-space limit that a runaway process dies on; a -race binary
+  # reserves terabytes of shadow address space and cannot run under one.
+  # FUZZ_GOMEMLIMIT and FUZZ_VMEM_KB change them; FUZZ_VMEM_KB= turns the
+  # hard limit off.
+  envv+=("GOMEMLIMIT=${FUZZ_GOMEMLIMIT:-1536MiB}")
+  local vmem="${FUZZ_VMEM_KB-6291456}"
+  [ "${FUZZ_RACE:-0}" = 1 ] && vmem=""
   start=$(date +%s)
-  if (cd "$dir" && env "${envv[@]}" go test "${race[@]}" -run='^$' -fuzz="^${target}\$" -fuzztime="$time" -parallel "${FUZZ_WORKERS:-8}" "$pkg"); then
+  if (cd "$dir" && { [ -z "$vmem" ] || ulimit -S -v "$vmem" 2>/dev/null || true; } &&
+    env "${envv[@]}" go test "${race[@]}" -run='^$' -fuzz="^${target}\$" -fuzztime="$time" -parallel "${FUZZ_WORKERS:-8}" "$pkg"); then
     result=ok
   else
     result=crash

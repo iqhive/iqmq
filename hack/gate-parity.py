@@ -121,6 +121,8 @@ More ask what a workflow's files leave out, and apply where the shape is:
   the batch run uploads. The nightly batch job on main is the exception: with
   a token it would download and untar artifacts any pull-request run can
   upload.
+- **run_fuzzers names the `language:` its job's build_fuzzers built.** Each
+  action defaults to c++, and run_fuzzers reads crashes and coverage by it.
 - **SARIF a job asks for is uploaded, and `security-events: write` is granted
   only to a job that uploads SARIF.** run_fuzzers only writes the file.
 - **A pull-request `paths:` filter of a workflow building ClusterFuzzLite's
@@ -173,6 +175,7 @@ parser that stops understanding the file is a failure and not a silent pass.
 import json
 import os
 import re
+import subprocess
 import sys
 
 GATE = "gate"
@@ -299,6 +302,27 @@ INTEGRATION_RUNNER = (
     "hack/cpucap.sh",
     "tools/suites/main.go",
     ".github/workflows/integration.yml",
+)
+
+# The name half of oss-fuzz's infra/utils.py is_fuzz_target_local, which
+# ClusterFuzzLite's run_fuzzers lists the build's out directory with:
+#
+#   filename, file_extension = os.path.splitext(os.path.basename(file_path))
+#   if not VALID_TARGET_NAME_REGEX.match(filename): return False
+#   if file_extension not in ALLOWED_FUZZ_TARGET_EXTENSIONS: return False
+#
+# `--cflite-names` runs .clusterfuzzlite/build.sh's naming line through bash
+# for one target of each shape build.sh builds and asks the same two
+# questions with the same os.path.splitext. Every name used to start
+# "github.com_", which splitext reads as "github" and the extension
+# ".com_iqhive_...", so every nightly built every fuzzer and fuzzed none.
+OSSFUZZ_TARGET_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+OSSFUZZ_TARGET_EXTENSIONS = ("", ".exe")
+CFLITE_NAMING_RE = re.compile(r'^\s*fuzzer="')
+CFLITE_SAMPLE_TARGETS = (
+    ("github.com/iqhive/iqmq", "FuzzErrorMapping"),
+    ("github.com/iqhive/iqmq/dsn", "FuzzDSNParse"),
+    ("github.com/iqhive/iqmq/internal/engine", "FuzzEngineCloseRace"),
 )
 
 
@@ -1139,9 +1163,21 @@ def hygiene(text, path):
         # artifact needs `actions: read`. A job CFLITE_TOKENLESS names must
         # have neither, for the reason it records.
         key = f"{base}:{name}"
+        # Rule: run_fuzzers names the language build_fuzzers built. Each
+        # action takes its own `language:`, defaulting to c++, and run_fuzzers
+        # reads crashes and coverage by it; both workflows told build_fuzzers
+        # go and left run_fuzzers on c++.
+        built = {step_keys(s).get("language") or "c++" for s in steps if step_uses(s, CFLITE_BUILD_RE)}
         for step in steps:
             if not step_uses(step, CFLITE_RUN_RE):
                 continue
+            ran = step_keys(step).get("language") or "c++"
+            if built and ran not in built:
+                problems.append(
+                    f"{path}: job `{name}`'s run_fuzzers step runs as `language: {ran}` and its build_fuzzers "
+                    f"built {', '.join(sorted(built))}; run_fuzzers reads crashes and coverage by the language, "
+                    f"and the action's default is c++"
+                )
             if key in CFLITE_TOKENLESS:
                 if step_keys(step).get("github-token"):
                     problems.append(
@@ -1262,6 +1298,45 @@ ECOSYSTEM_MANAGERS = {
 }
 
 ECOSYSTEM_RE = re.compile(r"^[ \t]*-?[ \t]*package-ecosystem:[ \t]*[\"']?([A-Za-z0-9_-]+)")
+
+
+def cflite_names(build_sh, path):
+    """The names .clusterfuzzlite/build.sh gives its fuzzers are ones
+    run_fuzzers takes for fuzzers, and no two sample targets share one.
+
+    The build step's own check enumerates the out directory its own way, so a
+    name run_fuzzers cannot find leaves build_fuzzers green and run_fuzzers
+    reporting "No fuzz targets were found", which is how 39 nightly runs in a
+    row fuzzed nothing.
+    """
+    naming = [line.strip() for line in build_sh.splitlines() if CFLITE_NAMING_RE.match(line)]
+    if len(naming) != 1:
+        return [f"{path} has {len(naming)} `fuzzer=` naming lines; this check reads exactly one"]
+    problems, seen = [], {}
+    for pkg, target in CFLITE_SAMPLE_TARGETS:
+        try:
+            done = subprocess.run(
+                ["bash", "-c", naming[0] + '\nprintf "%s" "$fuzzer"'],
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "pkg": pkg, "target": target},
+                capture_output=True, text=True, timeout=10, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            problems.append(f"{path}: its naming line could not be run for {pkg} {target} ({err})")
+            continue
+        name = done.stdout
+        if done.returncode != 0 or not name:
+            problems.append(f"{path}: its naming line named nothing for {pkg} {target} ({done.stderr.strip()})")
+            continue
+        stem, ext = os.path.splitext(os.path.basename(name))
+        if not OSSFUZZ_TARGET_NAME_RE.match(stem) or ext not in OSSFUZZ_TARGET_EXTENSIONS:
+            problems.append(
+                f"{path} names {pkg} {target} {name!r}, which run_fuzzers does not take for a fuzzer: "
+                f"oss-fuzz reads it as {stem!r} with the extension {ext!r}"
+            )
+        if name in seen:
+            problems.append(f"{path} names both {seen[name]} and {pkg} {target} {name!r}")
+        seen[name] = f"{pkg} {target}"
+    return problems
 
 
 def bots(dependabot_text, renovate_text, dependabot_path, renovate_path):
@@ -2260,6 +2335,13 @@ HYGIENE_MUTATIONS = [
         lambda t: t.replace('      - ".clusterfuzzlite/**"\n', "", 1),
         "does not reach .clusterfuzzlite/build.sh",
     ),
+    (
+        # The shape tt10-1 found beside the names: run_fuzzers left on c++.
+        "cflite_batch.yml's run_fuzzers with no language",
+        "cflite_batch.yml",
+        lambda t: t.replace("          language: go\n          fuzz-seconds: 3600\n", "          fuzz-seconds: 3600\n", 1),
+        "runs as `language: c++` and its build_fuzzers built go",
+    ),
 ]
 
 # Shapes of the other workflows that must stay clean: what the queue rule must
@@ -2327,6 +2409,29 @@ HYGIENE_CLEAN = [
         "bench.yml's dashboard in a directory whose name only starts like a version",
         "bench.yml",
         lambda t: t.replace(_BENCH_DIR, "          benchmark-data-dir-path: \"devbench/go\"\n", 1),
+    ),
+]
+
+
+# The fuzzer-name rule's table: each row rewrites .clusterfuzzlite/build.sh's
+# naming line and names the words the problem has to contain.
+_CFLITE_NAMING_LINE = re.compile(r'(?m)^(\s*)fuzzer=".*$')
+CFLITE_NAME_MUTATIONS = [
+    (
+        # The name every nightly built from 2026-10-21 and run_fuzzers refused.
+        "build.sh naming a fuzzer by its whole import path",
+        lambda t: _CFLITE_NAMING_LINE.sub(lambda m: m.group(1) + 'fuzzer="$(echo "$pkg" | tr \'/\' \'_\')_$target"', t, count=1),
+        "which run_fuzzers does not take for a fuzzer",
+    ),
+    (
+        "build.sh naming every fuzzer alike",
+        lambda t: _CFLITE_NAMING_LINE.sub(lambda m: m.group(1) + 'fuzzer="fuzzer"', t, count=1),
+        "names both",
+    ),
+    (
+        "build.sh with no naming line",
+        lambda t: _CFLITE_NAMING_LINE.sub(lambda m: m.group(1) + 'name="$target"', t, count=1),
+        "has 0 `fuzzer=` naming lines",
     ),
 ]
 
@@ -2602,6 +2707,26 @@ def selftest(path):
         else:
             ok += 1
             print(f"  ok    {name} (stays clean)")
+    build_sh = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(path))), ".clusterfuzzlite", "build.sh")
+    with open(build_sh, encoding="utf-8") as f:
+        real_build = f.read()
+    clean = cflite_names(real_build, build_sh)
+    if clean:
+        fails += 1
+        print(f"  FAIL  the unmutated {build_sh} reports a problem: {clean}", file=sys.stderr)
+    for name, mutate, want in CFLITE_NAME_MUTATIONS:
+        mutated = mutate(real_build)
+        if mutated == real_build:
+            fails += 1
+            print(f"  FAIL  {name}: the mutation changed nothing, so the row proves nothing", file=sys.stderr)
+            continue
+        found = cflite_names(mutated, build_sh)
+        if any(want in p for p in found):
+            ok += 1
+            print(f"  ok    {name}")
+        else:
+            fails += 1
+            print(f"  FAIL  {name}: no problem containing {want!r}; got {found}", file=sys.stderr)
     for name, db, rn, want in BOT_MUTATIONS:
         found = bots(db, rn, ".github/dependabot.yml", "renovate.json")
         if any(want in p for p in found):
@@ -2682,6 +2807,7 @@ def selftest(path):
         f"{len(CLEAN)} shapes that must stay clean, "
         f"{len(HYGIENE_MUTATIONS)} mutations of the other workflows, "
         f"{len(HYGIENE_CLEAN)} shapes of the other workflows that must stay clean, "
+        f"{len(CFLITE_NAME_MUTATIONS)} fuzzer-name mutations, "
         f"{len(BOT_MUTATIONS)} bot-config mutations, "
         f"{len(BOT_CLEAN)} bot-config shapes that must stay clean, "
         f"{len(LABEL_MUTATIONS)} perf-critical label mutations, "
@@ -2704,6 +2830,14 @@ def main(argv):
             with open(path, encoding="utf-8") as f:
                 for p in hygiene(f.read(), path):
                     print(p)
+        return
+    # `--cflite-names <build.sh>`: the names build.sh gives its fuzzers are
+    # ones ClusterFuzzLite's run_fuzzers finds. Same exit-0 contract.
+    if argv and argv[0] == "--cflite-names":
+        build_path = argv[1] if len(argv) > 1 else ".clusterfuzzlite/build.sh"
+        with open(build_path, encoding="utf-8") as f:
+            for p in cflite_names(f.read(), build_path):
+                print(p)
         return
     # `--bots <dependabot.yml> <renovate.json>`: two dependency bots over one
     # dependency. Same exit-0 contract as every other mode.

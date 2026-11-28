@@ -145,6 +145,10 @@ type consumeOptions struct {
 	// removeSubscription says the subscription is one tail generated, which
 	// the run removes once its consumer has closed.
 	removeSubscription bool
+	// ensureSubscription says the run creates that subscription through
+	// Admin before it consumes, because the driver's consumer only attaches
+	// (driverEntry.tailEnsures).
+	ensureSubscription bool
 }
 
 // consumeResult is what a run did, which is what its last line reports.
@@ -310,8 +314,16 @@ func (e *cliEnv) consume(o *consumeOptions, cmd, target, topic, sub string) int 
 		Prefetch: o.prefetch, AckDeadline: o.ackDeadline,
 		Requirements: o.requirements(),
 	}
+	if o.ensureSubscription {
+		if code := e.ensureOwnSubscription(ctx, prose, client, cmd, topic, sub); code >= 0 {
+			return code
+		}
+	}
 	con, err := client.Consumer(ctx, cfg)
 	if err != nil {
+		if o.ensureSubscription {
+			e.removeOwnSubscription(prose, client, cmd, topic, sub)
+		}
 		return fail(e, cmd, ranOutWhile(ctx, "opening the consumer", err))
 	}
 	defer func() { _ = con.Close() }()
@@ -343,6 +355,43 @@ func (e *cliEnv) consume(o *consumeOptions, cmd, target, topic, sub string) int 
 		return exitFailure
 	}
 	return exitOK
+}
+
+// ensureOwnSubscription creates the subscription a run generated, on a
+// driver whose consumer attaches to a subscription and never creates one
+// (driverEntry.tailEnsures). Without it every tail there failed at its first
+// fetch with "does not exist", and then said it had removed a subscription
+// nothing created. It returns an exit code when the run cannot go on, and -1
+// when it can.
+//
+// Ensuring a subscription ensures its topic too, so a tail of a misspelt
+// topic creates that topic and leaves it: tail removes the subscription, not
+// the topic. Admin cannot say whether the Ensure created the topic, and the
+// listing of the one driver here names a topic only once it has a
+// subscription, so the line says so unless the listing showed the topic first.
+func (e *cliEnv) ensureOwnSubscription(
+	ctx context.Context, prose io.Writer, client *mq.Client, cmd, topic, sub string,
+) int {
+	admin, err := client.Admin()
+	listed := false
+	if err == nil {
+		for name, lerr := range admin.ListTopics(ctx) {
+			if lerr != nil || name == topic {
+				listed = lerr == nil
+				break
+			}
+		}
+		err = admin.EnsureSubscription(ctx, mq.SubscriptionSpec{Topic: topic, Name: sub})
+	}
+	if err != nil {
+		return fail(e, cmd, ranOutWhile(ctx, "creating the subscription "+sub, err))
+	}
+	line := "created the subscription " + sub
+	if !listed {
+		line += ", and the topic " + topic + " if the broker had none (tail does not remove a topic)"
+	}
+	_, _ = io.WriteString(prose, line+"\n")
+	return -1
 }
 
 // removeBound bounds the removal of the subscription tail generated.

@@ -35,7 +35,6 @@ func TestMain(m *testing.M) {
 		// The client library pulls in OpenCensus, whose stats worker is
 		// started by a package init and never stops.
 		goleak.IgnoreTopFunction("go.opencensus.io/stats/view.(*worker).start"),
-		goleak.IgnoreTopFunction("internal/poll.runtime_pollWait"),
 		goleak.IgnoreTopFunction("net/http.(*persistConn).readLoop"),
 		goleak.IgnoreTopFunction("net/http.(*persistConn).writeLoop"),
 	)

@@ -1,7 +1,9 @@
 # Fuzzing
 
-130 fuzz-target functions across the repository, with a ratchet that stops the
-count going down. Specification.
+A ratchet holds the number of fuzz targets in the repository:
+`hack/fuzz-ratchet.yaml` records it as `baseline_count`, and `make ratchet`
+fails when the tree holds fewer targets than that, or more without the bump.
+`make fuzz-targets` lists what the campaign runs.
 
 ## What is fuzzed, and in what shape
 
@@ -60,6 +62,13 @@ a manifest with a hole in it**.
 The campaign also records the crashers and exports the corpus before the
 manifest step.
 
+Each target's memory is bounded, so a target that grows fails itself and not
+its shard. `hack/fuzz.sh` gives every Go process of a run a `GOMEMLIMIT`
+(`FUZZ_GOMEMLIMIT`, 1536 MiB by default) and, outside `-race`, a hard
+address-space limit (`FUZZ_VMEM_KB`, 6 GiB). The weekly shards on GitHub run two
+workers a target. Before both, one target's workers held all 16 GB of a hosted
+runner, and the runner died with every later target of its shard unrun.
+
 **Cadence, and why it is not nightly.** The full campaign runs **weekly**
 (Wednesday 01:00 UTC), not nightly. Eight shards at ten minutes a target is about
 2,000 runner-minutes per campaign, which as a nightly job was 87 % of this
@@ -94,12 +103,12 @@ land on different machines:
 `conformance/differential`'s three `FuzzDifferential_*` targets are
 `//go:build integration` and need a live broker, so they are in the manifest
 with their corpus hashes and a `build_constraint` field rather than counted as
-holes: the campaign enumerates 192 targets where the manifest walk finds 195,
-and those three are the difference.
+holes, so the manifest walk finds three targets more than the campaign runs.
 
 The weekly race campaign is sharded the same way (`hack/fuzz.sh race-shard`),
-because one job over 195 targets at two minutes each never finished: it was
-cancelled at its 340-minute timeout every week and reported nothing.
+because one job over every target at two minutes each (more than 190 of them
+then) never finished: it was cancelled at its 340-minute timeout every week
+and reported nothing.
 
 ## Replaying a failing input
 

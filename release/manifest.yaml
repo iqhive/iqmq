@@ -160,4 +160,4 @@ modules:
   - path: examples/typed-json
     version: v0.0.0
     release: example
-compatibility: []   # driver -> core version ranges, filled at the first release
+compatibility: []   # driver -> core version ranges; none yet: every train module requires its siblings at the train version

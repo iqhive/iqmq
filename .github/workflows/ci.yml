@@ -269,7 +269,10 @@ jobs:
       # compile-cross builds the root module on macOS and Windows. These two
       # build and vet every module on its own, with the workspace off, which is
       # the claim ADR-002 makes about the layout: a nested module must be
-      # buildable by someone who has only it.
+      # buildable by someone who has only it. The tidy check runs first: an
+      # untidy go.mod fails every GOWORK=off command in its module, and this
+      # step names that cause rather than leaving it among the build's errors.
+      - run: make tidy-check
       - run: make build
       - run: make vet
       # A 32-bit platform, where an int is 32 bits: every module vetted for

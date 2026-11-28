@@ -444,6 +444,17 @@ if [ -n "$hygiene_problems" ]; then
     problems=$((problems + 1))
   done <<< "$hygiene_problems"
 fi
+# The fuzzers ClusterFuzzLite's workflows build have to carry names its
+# run_fuzzers finds. build_fuzzers checks the out directory its own way, so a
+# name run_fuzzers refuses passes the build and fuzzes nothing, which every
+# nightly run did until the names lost their "github.com" dot.
+cflite_problems="$(python3 hack/gate-parity.py --cflite-names .clusterfuzzlite/build.sh)"
+if [ -n "$cflite_problems" ]; then
+  while IFS= read -r line; do
+    printf '  %-16s %s\n' "cflite" "$line" >&2
+    problems=$((problems + 1))
+  done <<< "$cflite_problems"
+fi
 
 # And the fifth: two dependency bots over one dependency.
 #

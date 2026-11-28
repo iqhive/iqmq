@@ -39,10 +39,12 @@ version: 2
 project_name: iqmq
 
 # The CLI is built from cmd/iqmq, which the workflow enters with
-# `workdir: cmd/iqmq`, and whose go.mod carries `replace` directives to every
-# module in this repository. So the build is a local one and must not be
-# proxied: `gomod.proxy: true` would fetch the modules from a proxy that has
-# never seen this repository's tags.
+# `workdir: cmd/iqmq`. Its go.mod has no replace directive: with the workspace
+# off it requires the root and every driver at the train's published version,
+# every train tag on one commit (release/validate-tags.sh checks that before
+# this runs). The build compiles that checkout, the tree the validate job ran
+# `make ci` on; `gomod.proxy: true` would compile the proxy's copy of the
+# module instead of the tree that job tested.
 before:
   hooks:
     - go mod download
@@ -67,10 +69,10 @@ builds:
     binary: iqmq
     env:
       - CGO_ENABLED=0
-      # Every `go` command in this repository runs with the workspace off
-      # cmd/iqmq resolves the root and every driver through its own
-      # replace directives, and go.work would add modules the release does
-      # not build.
+      # Every `go` command in this repository's CI and release runs with the
+      # workspace off: cmd/iqmq then resolves the root and every driver at
+      # the published versions its go.mod requires, where go.work would build
+      # the tree's own copies instead.
       - GOWORK=off
     flags:
       - -trimpath
