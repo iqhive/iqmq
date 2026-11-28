@@ -168,7 +168,7 @@ func (a *admin) ListTopics(ctx context.Context) iter.Seq2[string, error] {
 		seen := map[string]struct{}{}
 		for _, addr := range a.b.adminAddrs() {
 			var s nsqdStats
-			if err := a.b.get(ctx, addr, "/stats", url.Values{"format": {"json"}}, &s); err != nil {
+			if err := a.b.get(ctx, addr, "/stats", statsQuery(nil), &s); err != nil {
 				yield("", err)
 				return
 			}
@@ -253,7 +253,7 @@ func (a *admin) Stats(ctx context.Context, topic, sub string) (mq.QueueStats, er
 	found := false
 	for _, addr := range a.b.adminAddrs() {
 		var s nsqdStats
-		if err := a.b.get(ctx, addr, "/stats", url.Values{"format": {"json"}, "topic": {name}, "channel": {channel}}, &s); err != nil {
+		if err := a.b.get(ctx, addr, "/stats", statsQuery(url.Values{"topic": {name}, "channel": {channel}}), &s); err != nil {
 			return mq.QueueStats{}, err
 		}
 		for _, t := range s.Topics {
@@ -277,6 +277,23 @@ func (a *admin) Stats(ctx context.Context, topic, sub string) (mq.QueueStats, er
 		Depth:    mq.Limit[int64]{Value: depth, Known: true},
 		InFlight: mq.Limit[int64]{Value: inflight, Known: true},
 	}, nil
+}
+
+// statsQuery is the query for nsqd's /stats, q and the parameters every read
+// of it sends. The document carries every client connection of every channel
+// (about 470 bytes each) and the process's memory figures, neither of which
+// this driver reads, unless the request leaves them out, which nsqd 1.2.1
+// and later honour and earlier versions ignore. About 36,000 consumer
+// connections on one nsqd took it past the bound on the read ([Backend.do]),
+// and ListTopics failed although the topic list was a few bytes.
+func statsQuery(q url.Values) url.Values {
+	if q == nil {
+		q = url.Values{}
+	}
+	q.Set("format", "json")
+	q.Set("include_clients", "false")
+	q.Set("include_mem", "false")
+	return q
 }
 
 // ensureTopic creates a topic on every known nsqd.
@@ -357,12 +374,17 @@ func (b *Backend) do(ctx context.Context, method, addr, path string, q url.Value
 		return b.errs.Map(mq.OpAdmin, "", "", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
 	if err != nil {
 		return b.errs.Map(mq.OpAdmin, "", "", err)
 	}
 	if resp.StatusCode/100 != 2 {
 		return httpStatusError(resp.StatusCode)
+	}
+	if len(body) > maxResponse {
+		// A cut document does not parse, and it used to be reported as one
+		// nsqd had garbled.
+		return errResponseTooLarge
 	}
 	if out == nil {
 		return nil
@@ -426,6 +448,8 @@ type nsqdStats struct {
 var (
 	errNoAdminAddress    = errcode.New(errcode.Unsupported, "iqmq/nsq: the administrative API is nsqd's HTTP endpoint and no address for it could be derived; set Config.AdminAddrs")
 	errStatsUnparseable  = errcode.New(errcode.Unknown, "iqmq/nsq: nsqd's /stats response could not be parsed")
+	errResponseTooLarge  = errcode.New(errcode.ResourceExhausted, "iqmq/nsq: nsqd's administrative response is larger than the 16 MiB this driver reads")
+	errLookupdUnhealthy  = errcode.New(errcode.Unavailable, "iqmq/nsq: nsqlookupd did not answer /ping with a success status")
 	errAdminBadRequest   = errcode.New(errcode.InvalidArgument, "iqmq/nsq: nsqd refused the administrative request as malformed")
 	errAdminUnauthorized = errcode.New(errcode.Unauthorized, "iqmq/nsq: nsqd refused the administrative request as unauthenticated")
 	errAdminForbidden    = errcode.New(errcode.Forbidden, "iqmq/nsq: nsqd refused the administrative request as forbidden")

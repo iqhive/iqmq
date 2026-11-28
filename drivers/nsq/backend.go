@@ -2,8 +2,12 @@ package nsq
 
 import (
 	"context"
+	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mq "github.com/iqhive/iqmq"
@@ -40,6 +44,10 @@ type Backend struct {
 	prod  nsqapi.Producer
 	http  *http.Client
 	counters
+
+	// lookupd is the round-robin cursor of a Ping with no nsqd to probe
+	// ([Backend.pingLookupd]).
+	lookupd atomic.Uint64
 
 	// newConsumer is how a source gets its client. It is a field so that a
 	// test can hand the driver an in-process fake: the four things the specification has to make happen on purpose — an expired per-message timeout, a
@@ -169,13 +177,18 @@ func (b *Backend) now() time.Time {
 // Ping is the cheap liveness check: a NOP to one nsqd, the next in the
 // producer's round-robin order, so N calls reach each of N nsqds once and an
 // nsqd that is down elsewhere in Addrs costs this call nothing. It never
-// publishes and never creates a topic or a channel.
+// publishes and never creates a topic or a channel. nsqd never answers a NOP,
+// so Ping proves the connection can be made and written to, and passes
+// against an nsqd that has stopped answering on a connection that stays up,
+// until ReadTimeout closes it. A configuration with only lookupd addresses
+// has no nsqd to probe, and its Ping asks the next nsqlookupd instead
+// ([Backend.pingLookupd]).
 func (b *Backend) Ping(ctx context.Context) error {
 	if err := b.CheckOpen(ctx); err != nil {
 		return err
 	}
 	degraded := b.health.State() == mq.HealthDegraded
-	if err := b.prod.Ping(ctx); err != nil {
+	if err := b.probe(ctx); err != nil {
 		b.degrade(err)
 		return b.errs.Map(mq.OpOpen, "", "", err)
 	}
@@ -192,6 +205,56 @@ func (b *Backend) Ping(ctx context.Context) error {
 	return nil
 }
 
+// probe is Ping's round trip: the producer's NOP, or nsqlookupd's /ping when
+// the driver's own producer has no nsqd.
+func (b *Backend) probe(ctx context.Context) error {
+	if p, ok := b.prod.(*producer); ok && len(p.nsqds) == 0 && len(b.cfg.LookupdAddrs) > 0 {
+		return b.pingLookupd(ctx)
+	}
+	return b.prod.Ping(ctx)
+}
+
+// pingLookupd asks the next nsqlookupd in LookupdAddrs for GET /ping, the one
+// service a configuration with no nsqd talks to before its consumers find
+// one, so N calls reach each of N lookupds once. It goes over the admin
+// transport, which carries Config.TLS to an https:// entry, and without
+// AuthSecret, which this driver sends to nsqd alone. Such a Ping used to
+// answer CodeInvalidConfig for ever, so a readiness probe on it never passed.
+func (b *Backend) pingLookupd(ctx context.Context) error {
+	addrs := b.cfg.LookupdAddrs
+	u, err := lookupdPing(addrs[(b.lookupd.Add(1)-1)%uint64(len(addrs))])
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := b.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+	if resp.StatusCode/100 != 2 {
+		return errLookupdUnhealthy
+	}
+	return nil
+}
+
+// lookupdPing is the /ping URL of a LookupdAddrs entry: its scheme, http when
+// it has none as go-nsq reads it, its host, and nothing of its path.
+func lookupdPing(addr string) (string, error) {
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + addr
+	}
+	u, err := url.Parse(addr)
+	if err != nil {
+		return "", err
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/ping"}).String(), nil
+}
+
 // OpenSink opens a publication channel to one topic.
 func (b *Backend) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, error) {
 	if err := b.CheckOpen(ctx); err != nil {
@@ -203,6 +266,11 @@ func (b *Backend) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, err
 		// for a durable boundary to fail at construction rather than be
 		// given a weaker one silently.
 		return nil, errNoDurableConfirm
+	}
+	if p, ok := b.prod.(*producer); ok && len(p.nsqds) == 0 {
+		// A configuration with only lookupd addresses consumes and cannot
+		// publish, which a publisher learns when it opens.
+		return nil, errNoPublishAddress
 	}
 	topic, err := TopicOf(b.cfg.TopicPrefix, cfg.Topic)
 	if err != nil {

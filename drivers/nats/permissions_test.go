@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -317,6 +319,297 @@ func TestASubscriptionTheServerRefusesForItsLimitIsResourceExhausted(t *testing.
 			}
 			receiveOne(t, second, 5*time.Second)
 		})
+	}
+}
+
+// TestASubscriptionPastTheLimitIsRefusedWhileTheCallbacksAreBusy holds that a
+// consumer past the connection's subscription limit fails to open with a
+// retryable CodeResourceExhausted while nats.go's callback goroutine is held
+// by the connection's own error handler on a borrowed connection, or by
+// Hooks.OnReconnect, and that one opened once the connection is under its
+// limit opens at the first attempt. The driver counts these refusals in its
+// error handler, which runs on that goroutine behind the slow call, and it
+// gave the count one more round trip: the consumer opened with a nil error
+// and received nothing. nats.go's default error handler writes each error to
+// stderr, so a slow stderr was enough, and it made the handed-over half of
+// TestASubscriptionTheServerRefusesForItsLimitIsResourceExhausted flake.
+func TestASubscriptionPastTheLimitIsRefusedWhileTheCallbacksAreBusy(t *testing.T) {
+	for _, handedOver := range []bool{true, false} {
+		name := "behind the connection's own error handler"
+		if !handedOver {
+			name = "behind a reconnect hook"
+		}
+		t.Run(name, func(t *testing.T) {
+			srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, MaxSubs: 1})
+			if err != nil {
+				t.Fatalf("server: %v", err)
+			}
+			go srv.Start()
+			if !srv.ReadyForConnections(10 * time.Second) {
+				t.Fatal("the server did not become ready")
+			}
+			t.Cleanup(func() { srv.Shutdown(); srv.WaitForShutdown() })
+			cfg := nq.Config{Addrs: []string{srv.ClientURL()}}
+			var b *nq.Backend
+			inHook := make(chan struct{})
+			if handedOver {
+				// The first refusal's call to this handler holds the
+				// goroutine, as a log write to a slow sink does.
+				var refusals atomic.Int32
+				slow := func(_ *natsgo.Conn, _ *natsgo.Subscription, err error) {
+					if errors.Is(err, natsgo.ErrMaxSubscriptionsExceeded) && refusals.Add(1) == 1 {
+						time.Sleep(500 * time.Millisecond)
+					}
+				}
+				nc, err := natsgo.Connect(srv.ClientURL(), natsgo.ErrorHandler(slow))
+				if err != nil {
+					t.Fatalf("dialling: %v", err)
+				}
+				t.Cleanup(nc.Close)
+				if b, err = nq.BackendWithClient(t.Context(), nc, driverkit.ClientBorrowed, cfg); err != nil {
+					t.Fatalf("BackendWithClient: %v", err)
+				}
+			} else {
+				var once sync.Once
+				cfg.Hooks.OnReconnect = func(context.Context, mq.ReconnectEvent) {
+					once.Do(func() {
+						close(inHook)
+						time.Sleep(time.Second)
+					})
+				}
+				if b, err = nq.OpenBackend(t.Context(), cfg); err != nil {
+					t.Fatalf("open: %v", err)
+				}
+			}
+			t.Cleanup(func() { _ = b.Close() })
+			c := mq.NewClient(b)
+			first := consumerOn(t, c, "orders.one", "workers")
+			if !handedOver {
+				// The hook holds the goroutine from the reconnection on,
+				// while the attempts below are made.
+				if err := b.Conn().ForceReconnect(); err != nil {
+					t.Fatalf("ForceReconnect: %v", err)
+				}
+				select {
+				case <-inHook:
+				case <-time.After(10 * time.Second):
+					t.Fatal("no reconnection")
+				}
+			}
+			for i := range 3 {
+				h, err := c.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders.two", Subscription: "workers"})
+				if mq.CodeOf(err) != mq.CodeResourceExhausted || !mq.IsRetryable(err) {
+					if err == nil {
+						_ = h.Close()
+					}
+					t.Fatalf("attempt %d at a consumer past the connection's subscription limit = %v (code %v, retryable %v), want a retryable ResourceExhausted on open",
+						i+1, err, mq.CodeOf(err), mq.IsRetryable(err))
+				}
+			}
+			if err := first.Close(); err != nil {
+				t.Fatalf("closing the first consumer: %v", err)
+			}
+			second, err := c.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders.two", Subscription: "workers"})
+			if err != nil {
+				t.Fatalf("a consumer opened once the connection was under its subscription limit = %v (code %v)", err, mq.CodeOf(err))
+			}
+			t.Cleanup(func() { _ = second.Close() })
+			if err := c.Publish(t.Context(), "orders.two", &mq.Message{Body: []byte("x")}); err != nil {
+				t.Fatalf("Publish: %v", err)
+			}
+			receiveOne(t, second, 5*time.Second)
+		})
+	}
+}
+
+// limitBehindAHook dials a backend on a server that allows one subscription,
+// opens the consumer within that limit, and forces a reconnection whose
+// Hooks.OnReconnect, once, runs hook and then holds nats.go's callback
+// goroutine for hold. It returns once the hook has started; the reconnection
+// has cleared the connection's last error.
+func limitBehindAHook(t *testing.T, hold time.Duration, hook func(*mq.Client)) (*mq.Client, *mq.ConsumerHandle) {
+	t.Helper()
+	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, MaxSubs: 1})
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("the server did not become ready")
+	}
+	t.Cleanup(func() { srv.Shutdown(); srv.WaitForShutdown() })
+	inHook, hookDone := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var c *mq.Client
+	cfg := nq.Config{Addrs: []string{srv.ClientURL()}, Hooks: mq.Hooks{
+		OnReconnect: func(context.Context, mq.ReconnectEvent) {
+			once.Do(func() {
+				defer close(hookDone)
+				close(inHook)
+				if hook != nil {
+					hook(c)
+				}
+				time.Sleep(hold)
+			})
+		},
+	}}
+	b, err := nq.OpenBackend(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	c = mq.NewClient(b)
+	first := consumerOn(t, c, "orders.one", "workers")
+	if err := b.Conn().ForceReconnect(); err != nil {
+		t.Fatalf("ForceReconnect: %v", err)
+	}
+	select {
+	case <-inHook:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no reconnection")
+	}
+	// nats.go's callback goroutine outlives the test until the hook returns.
+	t.Cleanup(func() { <-hookDone })
+	return c, first
+}
+
+// TestALateCountDoesNotRefuseTheNextConsumer holds that a refusal the last
+// error answered is not counted against the next consumer. A consumer past
+// the limit, opened while a reconnect hook holds nats.go's callback
+// goroutine, is refused at once; the error handler's count of it comes when
+// the hook ends, and a consumer opened in between, within the limit since the
+// first closed, opens. It used to wait for that count, and one whose wait ran
+// out left it to the next consumer, which was refused.
+func TestALateCountDoesNotRefuseTheNextConsumer(t *testing.T) {
+	c, first := limitBehindAHook(t, time.Second, nil)
+	actx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	_, err := c.Consumer(actx, mq.ConsumerConfig{Topic: "orders.two", Subscription: "workers"})
+	cancel()
+	if mq.CodeOf(err) != mq.CodeResourceExhausted {
+		t.Fatalf("a consumer past the limit = %v (code %v), want ResourceExhausted", err, mq.CodeOf(err))
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("closing the first consumer: %v", err)
+	}
+	h, err := c.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders.two", Subscription: "workers"})
+	if err != nil {
+		t.Fatalf("a consumer within the limit, opened while the earlier refusal's count was late = %v (code %v)", err, mq.CodeOf(err))
+	}
+	_ = h.Close()
+}
+
+// TestAConsumerOpenedInsideTheReconnectHookIsAnsweredAtOnce holds that a
+// consumer past the limit, opened from inside Hooks.OnReconnect, is refused
+// without holding the hook: the reconnection cleared the connection's last
+// error, so the refusal is new and certain. It used to wait for the error
+// handler's count, which nats.go could only make once the hook returned, and
+// held the callback goroutine for the whole FlushTimeout.
+func TestAConsumerOpenedInsideTheReconnectHookIsAnsweredAtOnce(t *testing.T) {
+	var took time.Duration
+	var herr error
+	answered := make(chan struct{})
+	_, _ = limitBehindAHook(t, 0, func(c *mq.Client) {
+		defer close(answered)
+		start := time.Now()
+		h, err := c.Consumer(context.Background(), mq.ConsumerConfig{Topic: "orders.two", Subscription: "workers"})
+		took, herr = time.Since(start), err
+		if err == nil {
+			_ = h.Close()
+		}
+	})
+	<-answered
+	if mq.CodeOf(herr) != mq.CodeResourceExhausted || took > 2*time.Second {
+		t.Fatalf("a consumer past the limit opened from inside the reconnect hook = %v (code %v) after %v, want ResourceExhausted at once",
+			herr, mq.CodeOf(herr), took)
+	}
+}
+
+// TestACancelledConsumerEndsWithItsContextsError holds that a consumer whose
+// caller cancels while its open waits behind a reconnect hook fails with the
+// cancellation, not with a refusal: it used to answer a retryable
+// ResourceExhausted the caller had not met.
+func TestACancelledConsumerEndsWithItsContextsError(t *testing.T) {
+	c, _ := limitBehindAHook(t, 2*time.Second, nil)
+	// The first refusal is answered from the last error; the second waits.
+	if _, err := c.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders.two", Subscription: "workers"}); mq.CodeOf(err) != mq.CodeResourceExhausted {
+		t.Fatalf("a consumer past the limit = %v (code %v), want ResourceExhausted", err, mq.CodeOf(err))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(300*time.Millisecond, cancel)
+	_, err := c.Consumer(ctx, mq.ConsumerConfig{Topic: "orders.two", Subscription: "workers"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("a consumer cancelled while its open waited behind the hook = %v (code %v), want context.Canceled", err, mq.CodeOf(err))
+	}
+}
+
+// TestConcurrentOpensLeaveNoDebtThatHidesARefusal holds that two consumers
+// opened at once, with one subscription free and a last error the
+// reconnection has just cleared, leave nothing behind that hides a later
+// refusal: a consumer then opened past the limit, which repeats the last
+// error, is refused. Both opens could see the last error turn new for the one
+// refusal and both recorded a debt for its count, and the debt left over
+// swallowed the later refusal's count, so that consumer opened with a nil
+// error on a subscription the server had refused.
+func TestConcurrentOpensLeaveNoDebtThatHidesARefusal(t *testing.T) {
+	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, MaxSubs: 2})
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("the server did not become ready")
+	}
+	t.Cleanup(func() { srv.Shutdown(); srv.WaitForShutdown() })
+	b, err := nq.OpenBackend(t.Context(), nq.Config{Addrs: []string{srv.ClientURL()}})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	c := mq.NewClient(b)
+	_ = consumerOn(t, c, "orders.one", "workers")
+	open := func(topic string) (*mq.ConsumerHandle, error) {
+		return c.Consumer(t.Context(), mq.ConsumerConfig{Topic: topic, Subscription: "workers"})
+	}
+	for trial := 1; trial <= 40; trial++ {
+		reconnects := b.Reconnects()
+		if err := b.Conn().ForceReconnect(); err != nil {
+			t.Fatalf("ForceReconnect: %v", err)
+		}
+		for wait := time.Now().Add(5 * time.Second); b.Reconnects() == reconnects || !b.Conn().IsConnected(); time.Sleep(time.Millisecond) {
+			if time.Now().After(wait) {
+				t.Fatal("no reconnection")
+			}
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for _, topic := range []string{"orders.two", "orders.three"} {
+			wg.Go(func() {
+				<-start
+				if h, err := open(topic); err == nil {
+					_ = h.Close()
+				}
+			})
+		}
+		close(start)
+		wg.Wait()
+		// One within the limit, which a spare count may refuse once, and
+		// one past it, which must be refused.
+		within, err := open("orders.within")
+		if mq.CodeOf(err) == mq.CodeResourceExhausted {
+			within, err = open("orders.within")
+		}
+		if err != nil {
+			t.Fatalf("trial %d: a consumer within the limit: %v", trial, err)
+		}
+		past, err := open("orders.past")
+		_ = within.Close()
+		if err == nil {
+			_ = past.Close()
+			t.Fatalf("trial %d: a consumer past the limit opened with a nil error after two consumers had opened at once", trial)
+		}
+		if mq.CodeOf(err) != mq.CodeResourceExhausted {
+			t.Fatalf("trial %d: a consumer past the limit = %v (code %v), want ResourceExhausted", trial, err, mq.CodeOf(err))
+		}
 	}
 }
 

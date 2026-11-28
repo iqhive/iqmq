@@ -22,6 +22,9 @@ type asyncPub struct {
 	// subject is the subject the publication went to, which a schedule
 	// makes other than the sink's ([Backend.refuseAsync]).
 	subject string
+	// schedule reports a scheduled publication, whose receipt names no
+	// message ([sink.fillReceipt]).
+	schedule bool
 }
 
 // trackAsync records a publication before it is written.
@@ -70,7 +73,7 @@ func (b *Backend) onAsyncAck(_ js.JetStream, native *natsgo.Msg, ack *js.PubAck)
 	if pub == nil {
 		return
 	}
-	pub.sink.fillReceipt(pub.msg, ack)
+	pub.sink.fillReceipt(pub.msg, ack, pub.schedule)
 	pub.done(nil)
 }
 

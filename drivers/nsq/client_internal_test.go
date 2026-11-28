@@ -235,17 +235,30 @@ func TestClientConfigReturnsGoNsqsOwnRefusal(t *testing.T) {
 //
 // Publication goes to an nsqd directly. nsqlookupd is a discovery service for
 // CONSUMERS and cannot be published through, so a Config carrying only lookupd
-// addresses is legal — it consumes — and a producer built from it is refused
-// here rather than dialling something that cannot take a PUB.
+// addresses is legal (it consumes), and the producer built from it has no
+// nsqd and refuses every publication rather than dialling something that
+// cannot take a PUB. newProducer used to refuse the configuration itself, so
+// the consumer it is documented for could not be opened.
 func TestPublicationNeedsAnNsqdAddress(t *testing.T) {
 	t.Parallel()
-	_, err := newProducer(Config{LookupdAddrs: []string{"127.0.0.1:4161"}})
-	if !errors.Is(err, errNoPublishAddress) {
-		t.Fatalf("newProducer with no nsqd address reported %v, want errNoPublishAddress", err)
+	p, err := newProducer(Config{LookupdAddrs: []string{"127.0.0.1:4161"}}.resolve())
+	if err != nil {
+		t.Fatalf("newProducer with only a lookupd address: %v", err)
 	}
-	if code := mq.CodeOf(err); code != mq.CodeInvalidConfig {
-		t.Errorf("the refusal reports %v, want %v: this is a configuration that cannot be published through and "+
-			"not a broker that is down, and an operator who retries it waits for ever", code, mq.CodeInvalidConfig)
+	defer p.Close()
+	for name, publish := range map[string]func() error{
+		"Publish":         func() error { return p.Publish(context.Background(), "orders", []byte("x")) },
+		"MultiPublish":    func() error { return p.MultiPublish(context.Background(), "orders", [][]byte{[]byte("x")}) },
+		"DeferredPublish": func() error { return p.DeferredPublish(context.Background(), "orders", time.Second, []byte("x")) },
+	} {
+		err := publish()
+		if !errors.Is(err, errNoPublishAddress) {
+			t.Fatalf("%s with no nsqd address reported %v, want errNoPublishAddress", name, err)
+		}
+		if code := mq.CodeOf(err); code != mq.CodeInvalidConfig {
+			t.Errorf("%s's refusal reports %v, want %v: this is a configuration that cannot be published through and "+
+				"not a broker that is down, and an operator who retries it waits for ever", name, code, mq.CodeInvalidConfig)
+		}
 	}
 }
 

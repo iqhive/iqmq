@@ -62,6 +62,12 @@ type Backend struct {
 	// chain is the driver's handlers on a handed-over connection, which
 	// this backend is behind ([Backend.chainHandlers]); nil on a dialled one.
 	chain *chain
+	// calls follows nats.go's callback goroutine through the driver's
+	// handlers on the connection, the chain's on a handed-over one.
+	calls *callbacks
+	// betweenReads runs between a confirmation's two snapshot reads; nil
+	// outside the tests that widen that window.
+	betweenReads func()
 
 	// health is the reporter, held separately from BaseBackend's copy so that
 	// the asynchronous handlers can drive it before the base exists: a dial
@@ -222,6 +228,7 @@ func (b *Backend) factsOf(nc *natsgo.Conn, info *js.StreamInfo) streamFacts {
 		maxAge:            info.Config.MaxAge,
 		bounded:           info.Config.MaxMsgs > 0 || info.Config.MaxBytes > 0,
 		interest:          info.Config.Retention == js.InterestPolicy,
+		workQueue:         info.Config.Retention == js.WorkQueuePolicy,
 		duplicates:        info.Config.Duplicates,
 		doubleAck:         b.cfg.DoubleAck,
 	}

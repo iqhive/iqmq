@@ -86,7 +86,7 @@ func OpenBackend(ctx context.Context, cfg Config) (*Backend, error) {
 		return nil, err
 	}
 	resolved := cfg.resolve()
-	b := &Backend{cfg: resolved, errs: newErrorMapper()}
+	b := &Backend{cfg: resolved, errs: newErrorMapper(), calls: &callbacks{}}
 	b.health = driverkit.NewHealth(b.onHealth)
 	b.health.Connecting()
 	nc, err := connectWithin(ctx, resolved.Addrs, resolved.ConnectTimeout, b.connectOptions(resolved))

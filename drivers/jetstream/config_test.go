@@ -43,6 +43,10 @@ func TestConfigValidateRefusals(t *testing.T) {
 		{name: "password without a user", cfg: nq.Config{Password: dsn.Secret("p")}},
 		{name: "two credentials", cfg: nq.Config{Username: "u", Token: dsn.Secret("t")}},
 		{name: "insecure without tls", cfg: nq.Config{InsecureSkipVerify: true}},
+		{
+			name: "managed duplicate window past max age",
+			cfg:  nq.Config{SubjectPrefix: "acme", ManageStream: true, MaxAge: time.Minute, DuplicateWindow: 2 * time.Minute},
+		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			err := c.cfg.Validate()
@@ -68,6 +72,9 @@ func TestConfigValidateAccepts(t *testing.T) {
 		{Username: "u", Password: dsn.Secret("p"), TLS: &tls.Config{MinVersion: tls.VersionTLS12}, InsecureSkipVerify: true},
 		{DeadLetterTopic: "orders/dlq", DoubleAck: true, MaxDeliver: 5},
 		{Domain: "hub"},
+		{SubjectPrefix: "acme", ManageStream: true, MaxAge: time.Minute},
+		{SubjectPrefix: "acme", ManageStream: true, MaxAge: time.Minute, DuplicateWindow: time.Minute},
+		{Stream: "ORDERS", MaxAge: time.Minute, DuplicateWindow: 2 * time.Minute},
 	} {
 		if err := cfg.Validate(); err != nil {
 			t.Errorf("Validate(%+v): %v", cfg, err)

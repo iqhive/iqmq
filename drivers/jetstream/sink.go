@@ -101,7 +101,7 @@ func (s *sink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions)
 		// duplicate — which is what DedupKey exists for.
 		return s.failRequested(err)
 	}
-	s.fillReceipt(m, ack)
+	s.fillReceipt(m, ack, scheduled(o))
 	return nil
 }
 
@@ -154,7 +154,7 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 	// The client library holds this message until its PubAck, so the payload
 	// cannot stay the caller's.
 	msg.Data = s.copyBody(m.Body)
-	pub := &asyncPub{sink: s, msg: m, done: done, subject: msg.Subject}
+	pub := &asyncPub{sink: s, msg: m, done: done, subject: msg.Subject, schedule: scheduled(o)}
 	s.b.trackAsync(msg, pub)
 	if _, err := s.b.js.PublishMsgAsync(msg); err != nil {
 		if !s.b.untrackAsync(msg) {
@@ -229,7 +229,7 @@ func (s *sink) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.Publish
 			errs[i], failed = s.failBatched(ctx, wctx, before, fut, err), failed+1
 			continue
 		}
-		s.fillReceipt(ms[i], ack)
+		s.fillReceipt(ms[i], ack, scheduled(o))
 	}
 	if failed == 0 {
 		return nil
@@ -597,13 +597,21 @@ func ttlHeader(d time.Duration) string {
 // confirmation is reported as ConfirmDurable whatever the publisher asked for,
 // because that is what a PubAck IS on this broker: a driver that echoed
 // ConfirmAccepted back would be under-reporting its own guarantee.
-func (s *sink) fillReceipt(m *mq.Message, ack *js.PubAck) {
+//
+// A scheduled publication's receipt has no Sequence and no MessageID. Its
+// PubAck is the schedule's, which the server removes when the schedule fires,
+// storing the message it delivers under a sequence of its own, so the receipt
+// named a message no consumer is ever handed.
+func (s *sink) fillReceipt(m *mq.Message, ack *js.PubAck, schedule bool) {
 	if !s.receipt || m == nil || m.Receipt == nil || ack == nil {
 		return
 	}
-	m.Receipt.Sequence = ack.Sequence
 	m.Receipt.Confirmation = mq.ConfirmDurable
 	m.Receipt.ConfirmedAt = s.b.now()
+	if schedule {
+		return
+	}
+	m.Receipt.Sequence = ack.Sequence
 	m.Receipt.MessageID = ack.Stream + ":" + strconv.FormatUint(ack.Sequence, 10)
 }
 

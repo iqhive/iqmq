@@ -148,14 +148,13 @@ type producer struct {
 }
 
 // newProducer builds one go-nsq producer per configured nsqd address.
+//
+// A configuration with only lookupd addresses gets a producer with none,
+// which consumes and refuses every publication and Ping with
+// errNoPublishAddress: publication goes to an nsqd directly, and nsqlookupd
+// is a discovery service for consumers that cannot be published through.
+// Refusing here refused the configuration a consumer is documented to use.
 func newProducer(cfg Config) (*producer, error) {
-	if len(cfg.Addrs) == 0 {
-		// Publication goes to an nsqd directly; nsqlookupd is a discovery
-		// service for consumers and cannot be published through. A
-		// configuration with only lookupd addresses can consume, and this
-		// is where it finds out it cannot publish.
-		return nil, errNoPublishAddress
-	}
 	gc, err := clientConfig(cfg, 1, 0)
 	if err != nil {
 		return nil, err
@@ -234,6 +233,9 @@ func (p *producer) DeferredPublish(ctx context.Context, topic string, delay time
 func (p *producer) await(ctx context.Context, send func(*gonsq.Producer, chan *gonsq.ProducerTransaction) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if len(p.nsqds) == 0 {
+		return errNoPublishAddress
 	}
 	done := make(chan *gonsq.ProducerTransaction, 1)
 	if err := send(p.pick(), done); err != nil {

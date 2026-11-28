@@ -485,6 +485,59 @@ func TestReceiptCarriesTheStreamSequence(t *testing.T) {
 	}
 }
 
+// TestAScheduledPublicationsReceiptNamesNoMessage holds a scheduled
+// publication's receipt, synchronous, asynchronous or in a batch, to the
+// confirmation alone, with no Sequence and no MessageID. The PubAck is the
+// schedule's, which the server removes when it fires, storing the message it
+// delivers under a sequence of its own, so the receipt named a message no
+// consumer is handed.
+func TestAScheduledPublicationsReceiptNamesNoMessage(t *testing.T) {
+	c := openClient(t)
+	if !c.Capabilities().Has(mq.FeatureScheduledPublish) {
+		t.Skip("this server cannot schedule")
+	}
+	topic := newTopic("sched-receipt")
+	cons := consumerWith(t, c, mq.ConsumerConfig{Topic: topic, Subscription: "workers", Start: mq.StartEarliest(), Prefetch: 8})
+	p, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: topic, Receipts: true})
+	if err != nil {
+		t.Fatalf("opening a publisher with receipts: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+	delay := mq.Delay(300 * time.Millisecond)
+	receipts := make([]mq.PublishReceipt, 4)
+	ms := make([]*mq.Message, len(receipts))
+	for i := range ms {
+		ms[i] = &mq.Message{Body: []byte("x"), Receipt: &receipts[i]}
+	}
+	if err := p.Publish(t.Context(), ms[0], delay); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	done := make(chan mq.PublishResult, 1)
+	if err := p.PublishAsync(t.Context(), ms[1], func(r mq.PublishResult) { done <- r }, delay); err != nil {
+		t.Fatalf("PublishAsync: %v", err)
+	}
+	async := <-done
+	if async.Err != nil {
+		t.Fatalf("PublishAsync's outcome: %v", async.Err)
+	}
+	if err := p.PublishBatch(t.Context(), ms[2:], delay); err != nil {
+		t.Fatalf("PublishBatch: %v", err)
+	}
+	for i, r := range append(receipts, async.Receipt) {
+		if r.Sequence != 0 || r.MessageID != "" {
+			t.Errorf("scheduled publication %d's receipt names sequence %d (MessageID %q), the schedule's, which the server removes when it fires",
+				i, r.Sequence, r.MessageID)
+		}
+		if r.Confirmation != mq.ConfirmDurable || r.ConfirmedAt.IsZero() {
+			t.Errorf("scheduled publication %d's receipt does not carry its confirmation: %+v", i, r)
+		}
+	}
+	for range receipts {
+		d := receiveOne(t, cons, 10*time.Second)
+		_ = d.Ack()
+	}
+}
+
 // TestDeduplicationDiscardsARepeat holds the Nats-Msg-Id claim: the same key
 // inside the stream's duplicate window is stored once.
 func TestDeduplicationDiscardsARepeat(t *testing.T) {

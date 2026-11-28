@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	natsgo "github.com/nats-io/nats.go"
 
@@ -48,6 +49,12 @@ type Backend struct {
 	// chain is the driver's handlers on a handed-over connection, which
 	// this backend is behind ([Backend.chainHandlers]); nil on a dialled one.
 	chain *chain
+	// calls follows nats.go's callback goroutine through the driver's
+	// handlers on the connection, the chain's on a handed-over one.
+	calls *callbacks
+	// betweenReads runs between a confirmation's two snapshot reads; nil
+	// outside the tests that widen that window.
+	betweenReads func()
 
 	// health is the reporter, held separately from BaseBackend's copy so
 	// that the asynchronous handlers can drive it before the base exists:
@@ -255,7 +262,17 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 	if err := CheckQueue(cfg.Subscription); err != nil {
 		return nil, err
 	}
-	before, overLimit := b.nc.LastError(), b.overLimit.Load()
+	// The counts first, then the last error. A refusal heard between the two
+	// reads then shows in both or in the last error alone, never in the
+	// counts alone: read the other way round, such a refusal was in the
+	// snapshot while the last error still looked new, so the confirmation
+	// owed a count already heard, and the debt hid the next refusal, whose
+	// consumer opened with a nil error.
+	mark := b.mark()
+	if b.betweenReads != nil {
+		b.betweenReads()
+	}
+	before := b.nc.LastError()
 	src, err := b.newSource(cfg, subject, meta)
 	if err != nil {
 		return nil, err
@@ -266,7 +283,7 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 		_ = src.Close()
 		return nil, mq.ErrClosed
 	}
-	if err := b.confirmSubscription(ctx, before, overLimit, cfg.Topic, subject, cfg.Subscription); err != nil {
+	if err := b.confirmSubscription(ctx, before, mark, cfg.Topic, subject, cfg.Subscription); err != nil {
 		_ = src.Close()
 		return nil, err
 	}
@@ -296,7 +313,7 @@ func (b *Backend) adopt(src *source) bool {
 // it refused it because the subject has more tokens than its max_sub_tokens
 // allows, and with a retryable CodeResourceExhausted when it refused it
 // because the connection holds as many subscriptions as it allows. before is
-// the connection's last error, and overLimit the backend's count of the last
+// the connection's last error, and mark the backend's counts of the last
 // kind of refusal, from before the subscription was made.
 //
 // The refusal for tokens names the subject and no queue, so one of another
@@ -313,12 +330,16 @@ func (b *Backend) adopt(src *source) bool {
 // sent when the connection comes back, and a refusal of it reaches health
 // alone. A flush that fails leaves the subscription as it was, which nats.go
 // sends again on every reconnection.
-func (b *Backend) confirmSubscription(ctx context.Context, before error, overLimit uint64, topic, subject, queue string) error {
+func (b *Backend) confirmSubscription(ctx context.Context, before error, mark limitMark, topic, subject, queue string) error {
 	if !b.nc.IsConnected() || b.flush(ctx) != nil {
 		return nil
 	}
 	now := b.nc.LastError()
-	if b.refusedOverLimit(ctx, now, before, overLimit) {
+	refused, err := b.refusedOverLimit(ctx, now, before, mark)
+	if err != nil {
+		return b.errs.Map(mq.OpOpen, topic, queue, err)
+	}
+	if refused {
 		return b.errs.MapNet(mq.OpOpen, topic, queue, now, false)
 	}
 	if !errors.Is(now, natsgo.ErrPermissionViolation) || now == before { //nolint:errorlint // identity is what says the refusal is new
@@ -333,28 +354,179 @@ func (b *Backend) confirmSubscription(ctx context.Context, before error, overLim
 }
 
 // refusedOverLimit reports whether the server refused a subscription because
-// the connection held as many as it allows, after before and overLimit were
+// the connection held as many as it allows, after before and mark were
 // read ([Backend.confirmSubscription]); now is the connection's last error
-// once the flush after the subscription has returned.
+// once the flush after the subscription has returned. The error is the
+// caller's when it cancelled ctx while the answer was awaited.
 //
-// The refusal names no subscription, and nats.go keeps the sentinel
-// ErrMaxSubscriptionsExceeded itself as the last error, so a second refusal
-// reads exactly as the first did. A last error that is new says so, and
-// otherwise the count of these refusals the driver's error handler has heard
-// does ([Backend.onAsyncError]). nats.go queues the handler's call before it
-// reads the PONG but runs it on a goroutine of its own, so a count that has
-// not moved yet is read again after a second round trip. A refusal of another
-// subscription made at the same time is read as this one's, and on a
-// borrowed connection whose error handler the caller has replaced, only a
-// last error that is new says anything.
-func (b *Backend) refusedOverLimit(ctx context.Context, now, before error, overLimit uint64) bool {
+// nats.go handles the refusal on its reader goroutine before the PONG that
+// ends the flush, and what it does there is all a confirmation can see: it
+// sets the last error to the sentinel ErrMaxSubscriptionsExceeded and queues
+// a call of the error handler. Nothing else moves: no status, no statistic,
+// nothing on the subscription, and no API resets the last error, shows the
+// queue or adds to it. So a last error that is new says the refusal is this
+// one's, at once; the handler's count is still owed and is put down to it
+// when it comes ([Backend.owe]), so the next confirmation does not take it
+// for its own. From the second refusal on the sentinel is the same pointer
+// as before, and only the count the handler keeps can say
+// ([Backend.countHeard]). A refusal of another subscription made at the same
+// time is read as this one's, and on a borrowed connection whose error
+// handler the caller has replaced, only a last error that is new says
+// anything.
+func (b *Backend) refusedOverLimit(ctx context.Context, now, before error, mark limitMark) (bool, error) {
 	if !errors.Is(now, natsgo.ErrMaxSubscriptionsExceeded) {
-		return false
+		return false, nil
 	}
-	if now != before || b.overLimit.Load() != overLimit { //nolint:errorlint // identity is what says the refusal is new
-		return true
+	if now != before { //nolint:errorlint // identity is what says the refusal is new
+		b.owe(mark)
+		return true, nil
 	}
-	return b.flush(ctx) == nil && b.overLimit.Load() != overLimit
+	return b.countHeard(ctx, mark.unanswered)
+}
+
+// owe records that a confirmation answered a refusal before the error
+// handler counted it, so the count is put down to that refusal when it comes
+// ([Backend.countRefusal]). A count heard since mark owes nothing, paid
+// against a debt or not, and the debt is never more than one: two consumers
+// opened at once can both see the last error turn new for one refusal, and a
+// second debt for it swallowed the count of a later refusal, whose consumer
+// then opened with a nil error. A count left spare can at worst refuse a
+// later open once, retryably.
+func (b *Backend) owe(mark limitMark) {
+	b.limitMu.Lock()
+	defer b.limitMu.Unlock()
+	if b.heard == mark.heard {
+		b.owed = 1
+	}
+}
+
+// limitMark is the counts of subscription limit refusals a confirmation
+// starts from: those heard, and those of them no confirmation answered first.
+type limitMark struct {
+	heard, unanswered uint64
+}
+
+// mark reads the two counts together.
+func (b *Backend) mark() limitMark {
+	b.limitMu.Lock()
+	defer b.limitMu.Unlock()
+	return limitMark{heard: b.heard, unanswered: b.overLimit.Load()}
+}
+
+// countRefusal counts a subscription limit refusal the error handler heard,
+// unless a confirmation has answered it already ([Backend.owe]).
+func (b *Backend) countRefusal() {
+	b.limitMu.Lock()
+	defer b.limitMu.Unlock()
+	b.heard++
+	if b.owed > 0 {
+		b.owed--
+		return
+	}
+	b.overLimit.Add(1)
+}
+
+// refusalGrace is how long a confirmation waits for the error handler's
+// count once nats.go's callback goroutine is out of the driver's handlers and
+// the round trip after it has returned. The call is queued by then if the
+// server refused; the goroutine needs only a CPU to make it, and one round
+// trip was too short a wait on a loaded machine.
+const refusalGrace = 50 * time.Millisecond
+
+// countHeard reports whether the driver's error handler has counted a
+// subscription limit refusal past overLimit, or may yet when the wait ends.
+// The error is the caller's when it cancelled ctx.
+//
+// nats.go queues the handler's call before it reads the PONG of the flush
+// after the subscription, but runs its callbacks one at a time on a goroutine
+// of its own, so the call can wait behind a slow one (the connection's own
+// error handler on a borrowed connection, nats.go's default writing each
+// error to stderr, or Hooks.OnReconnect) or for a CPU. While the goroutine is
+// in one of the driver's handlers, which those run inside, the wait goes on.
+// Once it is out, a round trip and [refusalGrace] give it time to make the
+// call it may have queued, and a count that has still not moved is no. That
+// part is timing, not proof: a goroutine kept from running for longer still
+// misses the refusal, and every open in this state costs a healthy consumer
+// the grace. The wait ends at ctx's deadline, or after FlushTimeout without
+// one, and a goroutine still in the driver's handlers then is taken as a
+// refusal, which a retry gets past; its count is owed nothing, so it can
+// refuse the next open once. A callback the driver does not run (a
+// ConnectedCB, or the other NATS driver's handlers on a connection both use)
+// holds the goroutine unseen, and a consumer opened from inside a handler or
+// hook waits out the bound and is refused.
+func (b *Backend) countHeard(ctx context.Context, overLimit uint64) (bool, error) {
+	if _, ok := ctx.Deadline(); !ok && b.cfg.FlushTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.cfg.FlushTimeout)
+		defer cancel()
+	}
+	wctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	if !b.track(&cancel, "") {
+		return b.overLimit.Load() != overLimit, nil
+	}
+	defer b.untrack(&cancel)
+	var grace *time.Timer
+	defer func() {
+		if grace != nil {
+			grace.Stop()
+		}
+	}()
+	flushed := false
+	for {
+		busy, changed := b.calls.watch()
+		if b.overLimit.Load() != overLimit {
+			return true, nil
+		}
+		var expired <-chan time.Time
+		switch {
+		case busy:
+			flushed = false
+			if grace != nil {
+				grace.Stop()
+				grace = nil
+			}
+		case !flushed:
+			if err := b.flush(wctx); err != nil {
+				return b.overLimit.Load() != overLimit, cancelled(ctx)
+			}
+			flushed = true
+			continue
+		default:
+			if grace == nil {
+				grace = time.NewTimer(refusalGrace)
+			}
+			expired = grace.C
+		}
+		// A count that came as the grace or the deadline ran out is read
+		// again on the way out: select picks among ready cases at random.
+		select {
+		case <-changed:
+		case <-expired:
+			return b.overLimit.Load() != overLimit, nil
+		case <-wctx.Done():
+			if err := cancelled(ctx); err != nil {
+				return false, err
+			}
+			if errors.Is(context.Cause(wctx), errClosedMidWait) {
+				return false, nil
+			}
+			// Still behind a slow call, so the answer cannot be known.
+			// A consumer opened on a refused subscription receives
+			// nothing and says nothing, so it is refused, which a retry
+			// gets past.
+			return busy || b.overLimit.Load() != overLimit, nil
+		}
+	}
+}
+
+// cancelled is ctx's error when the caller cancelled it, and nil when it is
+// live or its deadline passed.
+func cancelled(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
+	return nil
 }
 
 // Conn returns the underlying connection, which is this driver's escape hatch

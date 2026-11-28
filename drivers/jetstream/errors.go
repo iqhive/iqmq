@@ -63,6 +63,9 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(js.ErrJetStreamNotEnabled, js.ErrJetStreamNotEnabledForAccount), Code: mq.CodeUnsupported},
 		{Match: driverkit.MatchIs(js.ErrMaximumConsumersLimit), Code: mq.CodeResourceExhausted},
 		{Match: driverkit.MatchIs(js.ErrConsumerDeleted), Code: mq.CodeNotFound, Retryable: true},
+		{Match: matchAPICode(jsErrCodeWQMultipleUnfiltered), Code: mq.CodeUnsupported},
+		{Match: matchAPICode(jsErrCodeWQNotUnique), Code: mq.CodeUnsupported},
+		{Match: matchAPICode(jsErrCodeWQNotDeliverAll), Code: mq.CodeUnsupported},
 	}
 	shape := []driverkit.Rule{
 		{Match: driverkit.MatchIs(natsgo.ErrBadSubject, natsgo.ErrInvalidMsg, natsgo.ErrInvalidArg), Code: mq.CodeInvalidArgument},
@@ -130,6 +133,18 @@ const jsErrCodeMsgTTLDisabled js.ErrorCode = 10166
 // that one before any I/O ([errTTLTooShort]), so this reaches a caller only
 // from a server that reads the header differently. It has no sentinel either.
 const jsErrCodeMsgTTLInvalid js.ErrorCode = 10165
+
+// The API errors the server refuses a consumer with when the stream's
+// work-queue retention will not take it: a second consumer with no filter, a
+// second whose filter overlaps another's, and one that does not start at the
+// first message. The stream's retention is what refuses, and no retry gets
+// past it, so each is Unsupported; they were Unknown. The client library has
+// no sentinels for them.
+const (
+	jsErrCodeWQMultipleUnfiltered js.ErrorCode = 10099
+	jsErrCodeWQNotUnique          js.ErrorCode = 10100
+	jsErrCodeWQNotDeliverAll      js.ErrorCode = 10101
+)
 
 // matchAPICode returns a [driverkit.Rule.Match] that matches a JetStream API
 // error code, which is the typed surface the client does expose for every server

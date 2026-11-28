@@ -3,6 +3,7 @@ package nsq_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -393,6 +394,85 @@ func TestStatsThatCannotBeParsedIsNotAnEmptyQueue(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "could not be parsed") {
 		t.Errorf("Stats over an unparseable /stats failed with %v, want the parse refusal", err)
+	}
+}
+
+// TestListTopicsAndStatsLeaveTheClientsOut holds ListTopics and Stats to a
+// /stats read that asks nsqd to leave out every client connection, which an
+// nsqd with 40,000 consumer connections puts past the 16 MiB the driver reads
+// when the request does not, and to a refusal that says an answer was too
+// large rather than that it could not be parsed. ListTopics failed with
+// "could not be parsed" (CodeUnknown) although the topic list was a few bytes.
+func TestListTopicsAndStatsLeaveTheClientsOut(t *testing.T) {
+	t.Parallel()
+	client := map[string]any{
+		"client_id": "consumer-host-0001", "hostname": "consumer-host-0001.example.internal", "version": "V2",
+		"remote_address": "10.20.30.40:51234", "state": 3, "ready_count": 128, "in_flight_count": 0,
+		"message_count": 123456789, "finish_count": 123456700, "requeue_count": 89, "connect_ts": 1795000000,
+		"sample_rate": 0, "deflate": false, "snappy": false, "user_agent": "go-nsq/1.2.0", "tls": true,
+		"tls_cipher_suite": "TLS_AES_128_GCM_SHA256", "tls_version": "TLS1.3", "tls_negotiated_protocol": "",
+		"authed": false,
+	}
+	clients := make([]map[string]any, 40000)
+	for i := range clients {
+		clients[i] = client
+	}
+	document := func(clients []map[string]any) []byte {
+		body, err := json.Marshal(map[string]any{
+			"version": "1.3.0", "health": "OK", "start_time": 1795000000,
+			"topics": []map[string]any{{
+				"topic_name": "orders", "depth": 0,
+				"channels": []map[string]any{{"channel_name": "workers", "depth": 2, "in_flight_count": 1, "clients": clients}},
+			}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	busy, lean := document(clients), document(nil)
+	if len(busy) <= 16<<20 {
+		t.Fatalf("the busy document is %d bytes, which the driver's 16 MiB read takes whole", len(busy))
+	}
+	for _, honours := range []bool{true, false} {
+		// nsqd 1.2.1 and later honour include_clients=false; earlier ones
+		// answer every client whatever the request says.
+		nsqd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if honours && r.URL.Query().Get("include_clients") == "false" {
+				_, _ = w.Write(lean)
+				return
+			}
+			_, _ = w.Write(busy)
+		}))
+		t.Cleanup(nsqd.Close)
+		admin := adminOver(t, strings.TrimPrefix(nsqd.URL, "http://"))
+		var got []string
+		var last error
+		for topic, err := range admin.ListTopics(t.Context()) {
+			if err != nil {
+				last = err
+				break
+			}
+			got = append(got, topic)
+		}
+		stats, serr := admin.Stats(t.Context(), "orders", "workers")
+		if honours {
+			if last != nil || len(got) != 1 || got[0] != "orders" {
+				t.Errorf("ListTopics over an nsqd with %d consumer connections yielded %v and %v (code %v), want [orders]",
+					len(clients), got, last, mq.CodeOf(last))
+			}
+			if serr != nil || stats.Depth.Value != 2 || stats.InFlight.Value != 1 {
+				t.Errorf("Stats over an nsqd with %d consumer connections = %+v, %v, want a depth of 2 and one in flight",
+					len(clients), stats, serr)
+			}
+			continue
+		}
+		for name, err := range map[string]error{"ListTopics": last, "Stats": serr} {
+			if mq.CodeOf(err) != mq.CodeResourceExhausted || !strings.Contains(fmt.Sprint(err), "larger than") {
+				t.Errorf("%s over an nsqd whose /stats is past the bound = %v (code %v), want a refusal that says it is too large",
+					name, err, mq.CodeOf(err))
+			}
+		}
 	}
 }
 

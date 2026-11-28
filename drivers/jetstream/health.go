@@ -44,7 +44,8 @@ func (b *Backend) onAsyncError(_ *natsgo.Conn, sub *natsgo.Subscription, err err
 		b.refuseAsync(err)
 	}
 	if errors.Is(err, natsgo.ErrMaxSubscriptionsExceeded) {
-		b.overLimit.Add(1)
+		b.countRefusal()
+		b.calls.wake()
 	}
 	if isSlowConsumer(err) {
 		b.slow.Add(1)
@@ -81,6 +82,8 @@ func (b *Backend) onDisconnect(_ *natsgo.Conn, err error) {
 // ack would have worked. What DOES make a token stale on this broker is a
 // redelivery of the same record, which source.go detects by stream sequence.
 func (b *Backend) onReconnect(nc *natsgo.Conn) {
+	b.calls.enter()
+	defer b.calls.leave()
 	n := int(b.reconnects.Add(1))
 	b.health.Ready()
 	if h := b.cfg.Hooks.OnReconnect; h != nil {
@@ -95,6 +98,61 @@ func (b *Backend) onReconnect(nc *natsgo.Conn) {
 // driverkit.Health, so a connection the server closed for good cannot be
 // reported Ready again by a late callback.
 func (b *Backend) onClosed(*natsgo.Conn) { b.health.Close() }
+
+// callbacks follows nats.go's callback goroutine through the driver's
+// handlers on one connection, for a confirmation waiting on a refusal that
+// goroutine has yet to count ([Backend.countHeard]). Hooks.OnReconnect, and on
+// a borrowed connection the connection's own handlers, run inside the
+// driver's handlers, and they are what can hold the goroutine.
+type callbacks struct {
+	mu sync.Mutex
+	// inside is how deep the goroutine is in the driver's handlers: a
+	// chain's handler calls a backend's.
+	inside int
+	// changed is closed when the goroutine enters a handler, leaves the
+	// last, or a refusal is counted; nil while nobody waits.
+	changed chan struct{}
+}
+
+func (c *callbacks) enter() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.inside++
+	c.wakeLocked()
+}
+
+func (c *callbacks) leave() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.inside--; c.inside == 0 {
+		c.wakeLocked()
+	}
+}
+
+// wake tells a waiting confirmation that a refusal has been counted.
+func (c *callbacks) wake() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.wakeLocked()
+}
+
+func (c *callbacks) wakeLocked() {
+	if c.changed != nil {
+		close(c.changed)
+		c.changed = nil
+	}
+}
+
+// watch reports whether the goroutine is in one of the driver's handlers,
+// and returns a channel closed at the next change.
+func (c *callbacks) watch() (busy bool, changed <-chan struct{}) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.changed == nil {
+		c.changed = make(chan struct{})
+	}
+	return c.inside > 0, c.changed
+}
 
 // onConsumeError is the JetStream consume loop's own error channel: a deleted
 // consumer, a leadership change, a missing heartbeat, a pull request the server
@@ -124,13 +182,21 @@ func (b *Backend) onConsumeError(src *source, err error) {
 // A handler the caller sets later replaces the chain's, and with it the
 // driver's half.
 func (b *Backend) chainHandlers(nc *natsgo.Conn) {
-	if _, ch := chains(nc); ch != nil && ch.join(b) {
-		b.chain = ch
-		return
+	// b.calls is set before a callback can reach b through the chain: the
+	// handlers use it, and a callback in between found it nil and ended the
+	// process.
+	if _, ch := chains(nc); ch != nil {
+		b.calls = ch.calls
+		if ch.join(b) {
+			b.chain = ch
+			return
+		}
 	}
+	b.calls = &callbacks{}
 	asyncErr, disconnect, reconnect, closed := nc.ErrorHandler(), nc.DisconnectErrHandler(), nc.ReconnectHandler(), nc.ClosedHandler()
 	ch := &chain{
 		nc:         nc,
+		calls:      b.calls,
 		backends:   []*Backend{b},
 		asyncErr:   asyncErr,
 		disconnect: disconnect,
@@ -167,7 +233,8 @@ func (b *Backend) chainHandlers(nc *natsgo.Conn) {
 // connection carries at most one chain of each NATS driver, and none once
 // their backends have closed.
 type chain struct {
-	nc *natsgo.Conn
+	nc    *natsgo.Conn
+	calls *callbacks
 	// The handlers the connection had when the chain was put in front of
 	// them, never written after.
 	asyncErr         natsgo.ErrHandler
@@ -361,6 +428,7 @@ func (ch *chain) serving() []*Backend {
 // The four handlers pass each event to every backend the chain serves whose
 // health is not closed, then to the connection's own handler. A backend's
 // health closes before it leaves, so no hook fires for an event after Close.
+// Each tells [callbacks] while it runs.
 
 func (ch *chain) onAsyncError(c *natsgo.Conn, sub *natsgo.Subscription, err error) {
 	var q chainQuestion
@@ -375,6 +443,8 @@ func (ch *chain) onAsyncError(c *natsgo.Conn, sub *natsgo.Subscription, err erro
 		ch.retireIfIdle()
 		return
 	}
+	ch.calls.enter()
+	defer ch.calls.leave()
 	for _, b := range ch.serving() {
 		if !b.health.Closed() {
 			b.onAsyncError(c, sub, err)
@@ -386,6 +456,8 @@ func (ch *chain) onAsyncError(c *natsgo.Conn, sub *natsgo.Subscription, err erro
 }
 
 func (ch *chain) onDisconnect(c *natsgo.Conn, err error) {
+	ch.calls.enter()
+	defer ch.calls.leave()
 	for _, b := range ch.serving() {
 		if !b.health.Closed() {
 			b.onDisconnect(c, err)
@@ -400,6 +472,8 @@ func (ch *chain) onDisconnect(c *natsgo.Conn, err error) {
 }
 
 func (ch *chain) onReconnect(c *natsgo.Conn) {
+	ch.calls.enter()
+	defer ch.calls.leave()
 	for _, b := range ch.serving() {
 		if !b.health.Closed() {
 			b.onReconnect(c)
@@ -411,6 +485,8 @@ func (ch *chain) onReconnect(c *natsgo.Conn) {
 }
 
 func (ch *chain) onClosed(c *natsgo.Conn) {
+	ch.calls.enter()
+	defer ch.calls.leave()
 	for _, b := range ch.serving() {
 		if !b.health.Closed() {
 			b.onClosed(c)
@@ -539,8 +615,14 @@ type counters struct {
 	deadLettered atomic.Uint64
 	bodyCopies   atomic.Uint64
 	// overLimit is how many subscriptions the server has refused because
-	// the connection held as many as it allows ([Backend.refusedOverLimit]).
+	// the connection held as many as it allows, less those a confirmation
+	// answered before the count ([Backend.refusedOverLimit]). heard counts
+	// every one, owed is whether an answer waits for its count (never more
+	// than one), and limitMu orders the three.
 	overLimit atomic.Uint64
+	limitMu   sync.Mutex
+	heard     uint64
+	owed      uint64
 }
 
 // consumeErrHandler adapts a source to the client library's consume error

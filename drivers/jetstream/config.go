@@ -174,7 +174,9 @@ type Config struct {
 	// in the dangerous direction.
 	MaxMsgSize int32
 	// DuplicateWindow is how long the stream remembers a Nats-Msg-Id for
-	// de-duplication. Zero means DefaultDuplicateWindow.
+	// de-duplication. Zero means DefaultDuplicateWindow, or MaxAge when that
+	// is shorter, as the server itself chooses. The server refuses a window
+	// longer than MaxAge, so under ManageStream Validate does too.
 	DuplicateWindow time.Duration
 	// SubjectPrefix is prepended to every mapped subject as its own token,
 	// which is how two iqmq deployments share one stream tree. Empty means
@@ -215,7 +217,10 @@ type Config struct {
 	ScheduleSubject string
 	// DisableSchedules refuses every scheduled publication whatever the
 	// server supports, for a deployment that does not want the driver
-	// writing to a second subject tree.
+	// writing to a second subject tree. Under ManageStream, a stream that
+	// already allows schedules keeps the flag, which the server cannot turn
+	// off, and this client writes none; Open reads the stream's info first
+	// to find out, so the user needs $JS.API.STREAM.INFO for it.
 	DisableSchedules bool
 	// DoubleAck makes a positive settlement a request/reply round trip, so
 	// that Ack returns only once the server has recorded it. It costs one
@@ -330,6 +335,12 @@ func (c Config) resolve() Config {
 	}
 	if c.DuplicateWindow == 0 {
 		c.DuplicateWindow = DefaultDuplicateWindow
+		if c.MaxAge > 0 && c.MaxAge < c.DuplicateWindow {
+			// As the server chooses. The two minutes alone made a managed
+			// stream with a shorter MaxAge fail to open, because the server
+			// refuses a window longer than MaxAge.
+			c.DuplicateWindow = c.MaxAge
+		}
 	}
 	if c.PublishAsyncMaxPending == 0 {
 		c.PublishAsyncMaxPending = DefaultPublishAsyncMaxPending
@@ -475,6 +486,9 @@ func (c Config) Validate() error {
 		return errNegativeDuration
 	case c.MaxPingsOut < 0:
 		return errPings
+	}
+	if c.ManageStream && c.MaxAge > 0 && c.DuplicateWindow > c.MaxAge {
+		return errDuplicateWindow
 	}
 	if c.APIPrefix != "" && c.Domain != "" {
 		return errPrefixAndDomain
@@ -682,6 +696,7 @@ var (
 	errAsyncPending        = errcode.New(errcode.InvalidConfig, "iqmq/jetstream: PublishAsyncMaxPending cannot be negative; the specification forbids an unbounded queue")
 	errNegativeDuration    = errcode.New(errcode.InvalidConfig, "iqmq/jetstream: a timeout cannot be negative")
 	errPings               = errcode.New(errcode.InvalidConfig, "iqmq/jetstream: MaxPingsOut cannot be negative")
+	errDuplicateWindow     = errcode.New(errcode.InvalidConfig, "iqmq/jetstream: DuplicateWindow cannot be longer than MaxAge on a stream the driver manages; the server refuses it")
 	errPrefixAndDomain     = errcode.New(errcode.InvalidConfig, "iqmq/jetstream: name an APIPrefix or a Domain, not both")
 	errPasswordWithoutUser = errcode.New(errcode.InvalidConfig, "iqmq/jetstream: a password needs a user name")
 	errTooManyCredentials  = errcode.New(errcode.InvalidConfig, "iqmq/jetstream: name a user, a token or a credentials file, not several")

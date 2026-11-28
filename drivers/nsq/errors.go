@@ -39,6 +39,9 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		// command the caller asked for was never written.
 		{Match: identifyBroken, Code: mq.CodeUnavailable, Retryable: true},
 		{Match: handshakeWriteFailed, Code: mq.CodeUnavailable, Retryable: true},
+		// A lookupd that answers /ping with a failure is as likely to
+		// recover as one that refuses the connection ([Backend.pingLookupd]).
+		{Match: lookupdUnhealthy, Code: mq.CodeUnavailable, Retryable: true},
 	}
 	auth := []driverkit.Rule{
 		{Match: protocolCode("E_AUTH_FAILED", "E_UNAUTHORIZED"), Code: mq.CodeUnauthorized},
@@ -176,6 +179,17 @@ const tlsNotNegotiated = "TLS required but not negotiated by nsqd"
 func identifyBroken(err error) bool {
 	var e gonsq.ErrIdentify
 	return errors.As(err, &e) && !identifyRefused(err)
+}
+
+// lookupdUnhealthy matches errLookupdUnhealthy itself. errors.Is would match
+// every Unavailable sentinel, because a sentinel compares by its code.
+func lookupdUnhealthy(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == errLookupdUnhealthy { //nolint:errorlint // identity, not the code, names this one
+			return true
+		}
+	}
+	return false
 }
 
 // authRefused matches nsqd refusing this client's AUTH secret, and an nsqd that

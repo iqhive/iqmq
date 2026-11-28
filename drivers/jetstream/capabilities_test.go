@@ -2,6 +2,7 @@ package jetstream_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +195,171 @@ func TestAStreamThatCannotHoldTheSchedulesDoesNotClaimThem(t *testing.T) {
 					err, mq.CodeOf(err))
 			}
 		})
+	}
+}
+
+// TestTheHistoryClaimsFollowTheStreamsRetention holds the replay, seek and
+// fan-out claims to the bound stream's retention, and the consumer `iqmq sub
+// --start earliest` opens (from the earliest message, requiring FeatureReplay
+// at least conditional) to every kind of stream. Limits retention claims them
+// natively, and a later subscription from the earliest message re-reads a
+// message another acknowledged. Interest retention claims replay and seek
+// conditionally: a later subscription reads the message another still holds
+// and not the one it acknowledged. Work-queue retention claims replay
+// conditionally, and refuses a start at a sequence and a second subscription
+// of a topic with ErrUnsupported. The claims were native on every stream,
+// and the work-queue refusals were CodeUnknown.
+func TestTheHistoryClaimsFollowTheStreamsRetention(t *testing.T) {
+	cli := []mq.Requirement{mq.RequireAtLeast(mq.FeatureReplay, mq.Conditional)}
+	for _, c := range []struct {
+		name                 string
+		retention            sjs.RetentionPolicy
+		replay, seek, fanOut mq.Level
+		kept                 uint64
+		reread               []string
+	}{
+		{"limits", sjs.LimitsPolicy, mq.Native, mq.Native, mq.Native, 2, []string{"acknowledged", "held"}},
+		{"interest", sjs.InterestPolicy, mq.Conditional, mq.Conditional, mq.Native, 1, []string{"held"}},
+		{"work queue", sjs.WorkQueuePolicy, mq.Conditional, mq.Unsupported, mq.Unsupported, 1, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			stream := provisionStream(t, func(cfg *sjs.StreamConfig) { cfg.Retention = c.retention })
+			cl := openOnStream(t, stream, func(cfg *nq.Config) { cfg.DoubleAck = true })
+			caps := cl.Capabilities()
+			for f, want := range map[mq.Feature]mq.Level{
+				mq.FeatureReplay: c.replay, mq.FeatureSeekByTime: c.seek, mq.FeatureSeekBySequence: c.seek, mq.FeatureFanOut: c.fanOut,
+			} {
+				s := caps.Support(f)
+				if s.Level != want {
+					t.Errorf("%v is claimed at %v on a stream with %s retention, want %v", f, s.Level, c.name, want)
+				}
+				if s.Level == mq.Conditional && s.Note == "" {
+					t.Errorf("%v is conditional on a stream with %s retention with no condition", f, c.name)
+				}
+			}
+
+			topic := newTopic("retention")
+			first, err := cl.Consumer(t.Context(), mq.ConsumerConfig{Topic: topic, Subscription: "first", Start: mq.StartEarliest(), Requirements: cli, Prefetch: 1})
+			if err != nil {
+				t.Fatalf("the consumer iqmq sub --start earliest opens, on a stream with %s retention: %v", c.name, err)
+			}
+			t.Cleanup(func() { _ = first.Close() })
+			publish(t, cl, topic, &mq.Message{Body: []byte("acknowledged")})
+			d := receiveOne(t, first, 5*time.Second)
+			if err := d.Ack(); err != nil {
+				t.Fatalf("Ack: %v", err)
+			}
+			publish(t, cl, topic, &mq.Message{Body: []byte("held")})
+			_ = receiveOne(t, first, 5*time.Second)
+			if c.seek == mq.Unsupported {
+				seek, err := cl.Consumer(t.Context(), mq.ConsumerConfig{Topic: newTopic("seek"), Subscription: "seek", Start: mq.StartAtSequence(1)})
+				if err == nil {
+					_ = seek.Close()
+				}
+				if !errors.Is(err, mq.ErrUnsupported) {
+					t.Errorf("a subscription from a sequence on a stream with %s retention = %v (code %v), want ErrUnsupported",
+						c.name, err, mq.CodeOf(err))
+				}
+			}
+			// The stream removes an acknowledged message after the ack's
+			// reply, so the later subscription waits for that.
+			waitForStreamMessages(t, stream, c.kept)
+			later, err := cl.Consumer(t.Context(), mq.ConsumerConfig{Topic: topic, Subscription: "later", Start: mq.StartEarliest(), Requirements: cli})
+			if c.fanOut == mq.Unsupported {
+				if err == nil {
+					_ = later.Close()
+				}
+				if !errors.Is(err, mq.ErrUnsupported) {
+					t.Fatalf("a second subscription of a topic on a stream with %s retention = %v (code %v), want ErrUnsupported",
+						c.name, err, mq.CodeOf(err))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("a second subscription of a topic on a stream with %s retention: %v", c.name, err)
+			}
+			t.Cleanup(func() { _ = later.Close() })
+			var got []string
+			for {
+				d, ok := tryReceive(t, later, 2*time.Second)
+				if !ok {
+					break
+				}
+				got = append(got, string(d.Body))
+				_ = d.Ack()
+			}
+			if !slices.Equal(got, c.reread) {
+				t.Errorf("a later subscription from the earliest message on a stream with %s retention read %q, want %q", c.name, got, c.reread)
+			}
+		})
+	}
+}
+
+// waitForStreamMessages waits until the stream holds n messages.
+func waitForStreamMessages(t *testing.T, stream string, n uint64) {
+	t.Helper()
+	jsc, err := sjs.New(natsConn(t))
+	if err != nil {
+		t.Fatalf("jetstream context: %v", err)
+	}
+	s, err := jsc.Stream(t.Context(), stream)
+	if err != nil {
+		t.Fatalf("stream %s: %v", stream, err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		info, err := s.Info(t.Context())
+		if err != nil {
+			t.Fatalf("stream info: %v", err)
+		}
+		if info.State.Msgs == n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stream %s holds %d messages, want %d", stream, info.State.Msgs, n)
+		}
+	}
+}
+
+// TestAManagedStreamWithAShortMaxAgeOpens holds ManageStream to a stream whose
+// MaxAge is under the default two-minute duplicate window and whose
+// configuration names no window: the window is the MaxAge, as the server
+// would choose. The driver sent two minutes, which the server refuses as
+// longer than MaxAge, and Open failed with CodeUnknown.
+func TestAManagedStreamWithAShortMaxAgeOpens(t *testing.T) {
+	b := openBackend(t, func(cfg *nq.Config) { cfg.MaxAge = time.Minute })
+	if facts := b.Facts(); !strings.Contains(facts, "duplicates=1m0s") {
+		t.Errorf("the managed stream's duplicate window is not its MaxAge of 1m: %s", facts)
+	}
+}
+
+// TestDisableSchedulesReopensAStreamTheDriverCreatedWithThem holds
+// DisableSchedules to this client alone on a stream the driver manages and
+// created with schedules: the stream keeps AllowMsgSchedules, which the
+// server cannot turn off, and the client opens and claims no scheduled
+// publication. The update asked to turn the flag off, the server refused it,
+// and Open failed with CodeUnknown.
+func TestDisableSchedulesReopensAStreamTheDriverCreatedWithThem(t *testing.T) {
+	cfg := baseConfig(t)
+	first, err := nq.OpenBackend(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("opening the managed stream with schedules on: %v", err)
+	}
+	if !strings.Contains(first.Facts(), "allowmsgschedules=true") {
+		_ = first.Close()
+		t.Skip("this server does not keep schedules")
+	}
+	_ = first.Close()
+	cfg.DisableSchedules = true
+	c, err := nq.Open(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("reopening the managed stream with DisableSchedules: %v (code %v)", err, mq.CodeOf(err))
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	if c.Capabilities().Has(mq.FeatureScheduledPublish) {
+		t.Error("a client with DisableSchedules claims FeatureScheduledPublish")
+	}
+	if err := c.Publish(t.Context(), newTopic("sched"), &mq.Message{Body: []byte("x")}, mq.Delay(time.Second)); !errors.Is(err, mq.ErrUnsupported) {
+		t.Errorf("a scheduled publication with DisableSchedules = %v (code %v), want ErrUnsupported", err, mq.CodeOf(err))
 	}
 }
 

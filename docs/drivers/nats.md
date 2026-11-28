@@ -224,12 +224,32 @@ account's or the user's limit) fails the same way, with a retryable
 `CodeResourceExhausted`. It used to open with a nil error and receive nothing,
 so everything published to its topic for its queue group was lost while the
 application believed its consumer was running. That refusal names no
-subscription, and nats.go keeps it as the same error every time, so after the
-first one the driver tells a new refusal from an old one by counting what its
-error handler hears. nats.go runs the handler on a goroutine of its own, so
-from the first refusal on, every consumer that opens without being refused
-pays a second round trip, until the connection's last error changes (a
-reconnection clears it). A refusal of another
+subscription, and nats.go keeps it as the same error every time: the last
+error is the same sentinel, and nothing else nats.go records when it reads the
+refusal (no status, no statistic, nothing on the subscription) moves. So the
+first refusal after the last error was something else is answered at once,
+and after that the driver tells a new refusal from an old one by counting
+what its error handler hears. nats.go runs every handler and hook one at a
+time on a goroutine of its own, so the count can wait behind a slow one (on a
+borrowed connection, the connection's own error handler, which runs after the
+driver's, and nats.go's default writes each error to stderr; or
+`Hooks.OnReconnect`), or for a CPU on a loaded machine. The driver used to
+give the count one more round trip, and a consumer past the limit opened with
+a nil error whenever that goroutine was late. Now, from the second refusal
+on, every consumer that opens waits while that goroutine is inside one of the
+driver's handlers or hooks, then pays a second round trip and 50 ms more for
+the goroutine to make its call, until the connection's last error changes (a
+reconnection clears it). The 50 ms is timing, not proof: a goroutine kept
+from running for longer can still miss a refusal, and every consumer that
+opens without being refused in that state pays it. The wait ends at the
+context's deadline, or after `FlushTimeout` without one, and a goroutine
+still in the driver's handlers then is read as a refusal, which a retry gets
+past; if that refusal was real, its count, when it comes, can refuse the next
+open once, retryably. A context you cancel ends the wait with its own error.
+A consumer you open from inside a handler or hook while the last error was
+already such a refusal waits out the bound and is refused, and a callback the
+driver does not run (a `ConnectedCB`, or the other NATS driver's handlers on
+a connection both use) can still hold the goroutine unseen. A refusal of another
 subscription made on the connection at the same moment is read as this one's,
 which a retry gets past. On a borrowed connection whose error handler you have
 replaced, the driver sees only the first of a run of these refusals.
@@ -615,6 +635,8 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestAPublicationThePermissionsRefuseIsForbidden` | a publication or a request the server discards for permissions is a definite `Forbidden`, a request ends when the refusal arrives, and a stale refusal is not read as a new one |
 | `TestASubscriptionThePermissionsRefuseIsForbidden` | a consumer of a topic the server will not let it subscribe to fails to open with a definite `Forbidden` |
 | `TestASubscriptionTheServerRefusesForItsLimitIsResourceExhausted` | a consumer past the connection's subscription limit fails to open with a retryable `ResourceExhausted` at every attempt, dialled or handed over, and one opened once a subscription has closed receives |
+| `TestASubscriptionPastTheLimitIsRefusedWhileTheCallbacksAreBusy` | the same refusal at every attempt while nats.go's callback goroutine is held by a borrowed connection's own error handler or by `Hooks.OnReconnect`, and a consumer opened once a subscription has closed opens at the first attempt and receives |
+| `TestALimitRefusalWhileABackendOpensIsNotACrash` | subscription limit refusals on a borrowed connection while backends open and close on it neither race with the opening nor end the process |
 | `TestASubscriptionWithMoreTokensThanTheServerAllowsIsInvalidArgument` | a consumer of a subject with more tokens than the server's `max_sub_tokens` fails to open with a definite `InvalidArgument`, and one within the limit receives |
 | `TestATLSHandshakeTheLinkCutIsRetryable` | a TLS handshake a reset or `Open`'s deadline ends is retryable, and one a certificate refuses, or the server closes once it is done, is not |
 | `TestAReplyToUnderTheSubjectPrefixIsAnswered` / `TestANativeResponderAnswersAPrefixedReplyTo` / `TestTheReqReplyPackageWorksUnderASubjectPrefix` / `TestAReplyToTooLongForThePrefixIsRefused` | the reply-to is a topic under the prefix, for an iqmq responder and a native one |

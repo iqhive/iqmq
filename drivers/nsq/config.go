@@ -121,7 +121,8 @@ type Config struct {
 	// Addrs are the nsqd TCP addresses. Publication always goes directly to
 	// one of these — nsqlookupd is a discovery service for CONSUMERS and
 	// cannot be published through — so a configuration with no Addrs can
-	// consume and not publish, and Validate says so.
+	// consume and not publish: it opens, a publisher and a publication fail
+	// with a definite CodeInvalidConfig, and Ping asks a lookupd instead.
 	//
 	// They are dial addresses, so an IPv6 zone takes a plain "%" here,
 	// "[fe80::1%eth0]:4150", unlike LookupdAddrs and AdminAddrs.

@@ -61,6 +61,19 @@ own the stream says so, and then gets the stream the configuration describes
 (`StreamSubjects`, `Storage`, `Replicas`, `MaxAge`, `MaxMsgs`, `MaxBytes`,
 `MaxMsgSize`, `DuplicateWindow`).
 
+A `DuplicateWindow` left at zero is two minutes, or `MaxAge` when that is
+shorter, as the server itself chooses. The server refuses a window longer than
+`MaxAge`, so under `ManageStream` `Validate` refuses one too, with
+`CodeInvalidConfig`. The driver used to send two minutes whatever `MaxAge`
+said, and a managed stream with a shorter `MaxAge` failed to open with
+`CodeUnknown`. The server cannot turn a stream's `AllowMsgSchedules` off either,
+so `DisableSchedules` on a managed stream that already allows schedules leaves
+the flag where it is and only stops this client writing them; reopening such a
+stream with it used to fail the same way. To find the flag, `Open` reads the
+stream's info first in that configuration, so the user then needs permission
+for `$JS.API.STREAM.INFO.<stream>` as well as for creating and updating it; a
+refusal there fails `Open` with a definite `CodeForbidden`.
+
 `ManageStream` needs either a `SubjectPrefix` or an explicit `StreamSubjects`.
 The guess that suggests itself — `>`, every subject — is not merely broad:
 JetStream **refuses** a stream that captures every subject unless it is also
@@ -73,6 +86,27 @@ A publication to a subject the bound stream does not capture is refused with
 server drops it and tells nobody. The subject list is read at
 `Open`; a stream reconfigured underneath a running client is not noticed until
 the next one.
+
+**The stream's retention decides the history and fan-out claims**, read at
+`Open` as the subject list is. Limits retention, the default and what
+`ManageStream` creates, keeps a delivered message until a limit removes it, so
+`FeatureReplay`, `FeatureSeekByTime`, `FeatureSeekBySequence` and
+`FeatureFanOut` are native. Interest retention removes a message once every
+consumer that had interest in it has acknowledged it, and stores none that no
+consumer filters, so a subscription from the earliest message, a time or a
+sequence reads only what the stream still holds, and the three history claims
+are conditional, with that as the note. Work-queue retention removes a message
+once it is acknowledged, lets only one consumer filter a subject, and takes
+only a consumer that starts at the first message. There `FeatureReplay` is
+conditional (a subscription from the earliest message reads what the queue
+still holds, and nothing acknowledged is re-read), a start at a time or a
+sequence is refused, so the two seek claims are withdrawn, and a second
+subscription of a topic is refused, so `FeatureFanOut` is withdrawn too. The
+claims used to be native on every stream. A consumer the server refuses for
+work-queue retention fails to open with a definite `ErrUnsupported`, where it
+was `CodeUnknown`, so on a work-queue stream a consumer opens only with
+`Start: mq.StartEarliest()`, which is what `iqmq sub --start earliest` asks
+for.
 
 **A JetStream API request the server refuses for permissions fails with a
 definite `CodeForbidden`.** Binding or creating the stream at `Open`, and
@@ -279,6 +313,10 @@ publication retains nothing and copies nothing.
 `FeatureReceipts` is native: a receipt carries the stream sequence, the
 confirmation boundary (always `ConfirmDurable`, because that is what a PubAck
 *is* here), the confirmation time and `<stream>:<sequence>` as the identifier.
+A scheduled publication's receipt carries the boundary and the time and no
+sequence or identifier. Its PubAck is the schedule's, which the server removes
+when it fires, storing the message it delivers under a sequence of its own, so
+the receipt used to name a message no consumer is handed.
 
 ## Consume path
 
@@ -350,9 +388,31 @@ which is where a refusal shows, as `drivers/nats` does for a subscription, with
 its limits: it costs one round trip while the connection is up, and none while
 it is not (a refusal then reaches health alone); a subscription limit refusal
 names no subscription, so nats.go keeps it as the same error every time and
-from the first one on every consumer that opens pays a second round trip until
-the connection's last error changes; and on a borrowed connection whose error
+after the first one every consumer that opens pays more (below) until the
+connection's last error changes; and on a borrowed connection whose error
 handler you have replaced, the driver sees only the first of a run of them.
+nats.go records nothing else when it reads the refusal (no status, no
+statistic, nothing on the subscription), so the first refusal after the last
+error was something else is answered at once, and after that the driver
+counts the refusals in its error handler, which nats.go runs one at a time
+with every other handler and hook on a goroutine of its own. The count can
+wait behind a slow one (on a borrowed connection the connection's own error
+handler, and nats.go's default writes each error to stderr; or
+`Hooks.OnReconnect`), or for a CPU on a loaded machine. It used to get one
+more round trip, and a consumer past the limit opened with a nil error
+whenever that goroutine was late. Now the open waits while that goroutine is
+inside one of the driver's handlers or hooks, then pays a second round trip
+and 50 ms more, up to the context's deadline or `PublishTimeout` without one.
+The 50 ms is timing, not proof: a goroutine kept from running for longer can
+still miss a refusal, and a consumer that opens without being refused in that
+state pays it. A goroutine still in the driver's handlers when the wait ends
+is read as a refusal, which a retry gets past, and if that refusal was real,
+its count can refuse the next open once, retryably. A context you cancel ends
+the wait with its own error. A consumer you open from inside a handler or
+hook while the last error was already such a refusal waits out the bound and
+is refused, and a callback the driver does not run (a `ConnectedCB`, or the
+other NATS driver's handlers on a connection both use) can still hold the
+goroutine unseen.
 Neither refusal names the consumer, so another consumer opened on the
 connection at the same moment can be refused for it: one past the limit
 (retryable, which a retry gets past), or one the same permissions refuse.
@@ -1147,6 +1207,8 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestDoubleNakIsNotABackgroundFailure` | a clean Close does not degrade the client's health, and a nak that failed for another reason still does |
 | `TestConsumerShapeIsThePlansShape` | the server's own view of the durable: pull, explicit, `MaxAckPending` = prefetch, one filter subject |
 | `TestCapabilityClaimsFollowTheStream` | the version matrix from one server: the claims flip with the stream's flags, in both directions |
+| `TestAManagedStreamWithAShortMaxAgeOpens` / `TestDisableSchedulesReopensAStreamTheDriverCreatedWithThem` | a managed stream whose `MaxAge` is under two minutes opens with that as its duplicate window, and `DisableSchedules` reopens a managed stream created with schedules, which keeps the flag, and refuses a scheduled publication with `ErrUnsupported` |
+| `TestAScheduledPublicationsReceiptNamesNoMessage` | a scheduled publication's receipt, synchronous, asynchronous or in a batch, carries its confirmation and no sequence or identifier |
 | `TestMessageTTLIsRefusedWithoutTheStreamFlag` / `TestScheduledPublicationIsRefusedWithoutTheStreamFlag` | a withdrawn claim refuses the control before any I/O |
 | `TestAStreamThatCannotHoldTheSchedulesDoesNotClaimThem` | the scheduled-publication claim follows the subjects schedules are written to, two tokens under the root and every value of the counter |
 | `TestScheduleSubjectIsASibling` | a pattern that can match a schedule subject, a literal counter included, is refused, and one that cannot is not |
@@ -1184,6 +1246,9 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestADeadLetterCopyThePermissionsRefuseIsForbidden` / `TestADeadLetterCopyWhoseConsumerListIsRefusedIsForbidden` / `TestAnUndecodableMessageWhoseCopyIsRefusedDoesNotHoldUpTheSubscription` | a dead-letter copy the server discards for permissions, or the consumer list it is checked against on a stream with interest retention, fails `Reject` with a definite `Forbidden` and leaves the delivery settleable, and holds up the messages behind an undecodable one only until the refusal arrives |
 | `TestAJetStreamAPIRequestThePermissionsRefuseIsForbidden` | `Open` and a consumer whose JetStream API request the server refuses fail with a definite `Forbidden` when the refusal arrives, under a `Domain` the server owns or another one too, and a refused create still binds to a durable that exists, while a durable the user may not read fails with that refusal |
 | `TestAConsumerWhosePullOrSubscriptionThePermissionsRefuseIsForbidden` / `TestAConsumerTheServerWillNotSubscribeForItsLimitIsResourceExhausted` | a consumer whose pull or inbox subscription the permissions refuse fails to open with a definite `Forbidden`, and one past the connection's subscription limit with a retryable `ResourceExhausted` at every attempt, dialled or handed over; one opened once a consumer has closed receives |
+| `TestAConsumerPastTheLimitIsRefusedWhileTheCallbacksAreBusy` | the limit refusal at every attempt while nats.go's callback goroutine is held by a borrowed connection's own error handler or by `Hooks.OnReconnect`, and a consumer opened once a consumer has closed opens at the first attempt and receives |
+| `TestTheHistoryClaimsFollowTheStreamsRetention` | the history and fan-out claims follow the stream's retention: native on limits, where a later subscription re-reads an acknowledged message; conditional on interest, where it reads only the message still held; on a work queue `FeatureReplay` conditional and a start at a sequence and a second subscription refused with `ErrUnsupported`; and the consumer `iqmq sub --start earliest` opens on all three |
+| `TestALimitRefusalWhileABackendOpensIsNotACrash` | subscription limit refusals on a borrowed connection while backends open and close on it neither race with the opening nor end the process |
 | `TestARefusalOfTheLocalAPIDoesNotEndARequestToAnotherDomain` | under a `Domain` the server does not own, its refusal of another request to its own API for a stream of the same name does not end this request |
 | `TestAReplyToUnderTheSubjectPrefixIsAnswered` / `TestAReplyToTooLongForThePrefixIsRefused` / `TestAnInboxReplyToIsCarriedBare` | a reply topic is a topic under the prefix, whatever its first token, and an inbox stays bare |
 | `TestTypedInsecureSkipVerifyIsHonoured` | a typed `Config` skips verification as its DSN does, without writing to the caller's `tls.Config` |

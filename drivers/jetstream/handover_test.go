@@ -244,6 +244,62 @@ func reconnectDepth(t *testing.T, nc *natsgo.Conn, d stackDepth) int {
 	}
 }
 
+// TestALimitRefusalWhileABackendOpensIsNotACrash holds that subscription
+// limit refusals reported on a handed-over connection while backends open
+// and close on it neither race with the opening nor end the process. The
+// backend was in the chain, or the chain's handlers on the connection, before
+// the backend had the tracker its handlers use, and a refusal in between
+// dereferenced nil on nats.go's callback goroutine.
+func TestALimitRefusalWhileABackendOpensIsNotACrash(t *testing.T) {
+	srv, err := server.NewServer(&server.Options{
+		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		JetStream: true, StoreDir: t.TempDir(), MaxSubs: 2,
+	})
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("the server did not become ready")
+	}
+	t.Cleanup(func() { srv.Shutdown(); srv.WaitForShutdown() })
+	nc, err := natsgo.Connect(srv.ClientURL(), natsgo.ErrorHandler(func(*natsgo.Conn, *natsgo.Subscription, error) {}))
+	if err != nil {
+		t.Fatalf("dialling: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	cfg := nq.Config{Addrs: []string{srv.ClientURL()}, Stream: "LIMIT", SubjectPrefix: "limit", ManageStream: true}
+	// The first open makes nats.go's reply subscription, and one more
+	// subscription brings the connection to its limit.
+	b, err := nq.BackendWithClient(t.Context(), nc, driverkit.ClientBorrowed, cfg)
+	if err != nil {
+		t.Fatalf("BackendWithClient: %v", err)
+	}
+	_ = b.Close()
+	if _, err := nc.Subscribe("held", func(*natsgo.Msg) {}); err != nil {
+		t.Fatalf("subscribing up to the limit: %v", err)
+	}
+	var stop atomic.Bool
+	refusing := make(chan struct{})
+	go func() {
+		defer close(refusing)
+		for !stop.Load() {
+			if s, err := nc.Subscribe("refused", func(*natsgo.Msg) {}); err == nil {
+				_ = s.Unsubscribe()
+			}
+		}
+	}()
+	t.Cleanup(func() { stop.Store(true); <-refusing })
+
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		b, err := nq.BackendWithClient(t.Context(), nc, driverkit.ClientBorrowed, cfg)
+		if err != nil {
+			t.Fatalf("BackendWithClient: %v", err)
+		}
+		_ = b.Close()
+	}
+}
+
 // TestClosedBackendsDoNotDeepenTheConnectionsHandlers holds that a backend
 // closed on a borrowed connection leaves nothing in the chain of handlers an
 // event runs through. Every backend ever opened on the connection left a

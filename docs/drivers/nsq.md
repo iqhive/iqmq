@@ -238,7 +238,13 @@ addresses never learns about an nsqd that joins the cluster later, so on a
 cluster a direct connection silently consumes a *subset* of the topic.
 With one nsqd the two are equivalent and the direct form is
 one fewer moving part. Publication always goes to `Config.Addrs`: nsqlookupd is
-a discovery service for consumers and cannot be published through.
+a discovery service for consumers and cannot be published through. A
+configuration with only `LookupdAddrs` opens and consumes, and a publisher
+fails to open with a definite `CodeInvalidConfig`. Such a configuration used to
+fail at `Open`. It has no nsqd to probe, so its `Ping` asks the next lookupd for
+`GET /ping`, over the admin transport (so `Config.TLS` reaches an `https://`
+entry) and without `AuthSecret`, which goes to nsqd alone; a lookupd that does
+not answer it fails `Ping` with `CodeUnavailable` and makes health `Degraded`.
 
 ## Ack / nack / extend mapping
 
@@ -554,7 +560,17 @@ close time was never affected.
 The consequence is stated rather than hidden: **go-nsq offers no reconnection
 callback**, so the specification's `OnReconnect` has only one source on this driver — a
 `Ping` that succeeds after a failure. It is coarse, and a caller that never
-calls `Ping` never sees one. `Backend.Health()` is what
+calls `Ping` never sees one.
+
+**`Ping` cannot see an nsqd that has stopped answering.** It writes a `NOP` to
+the next nsqd, connecting first if it has to, and nsqd never answers a `NOP`,
+so a `Ping` proves the connection can be made and written to. Against an nsqd
+that hangs, or a proxy that stalls, on a connection that stays up, `Ping`
+passes and health stays `Ready` until `Config.ReadTimeout` (60s by default)
+closes the connection, while each publication waits out its context and fails
+as ambiguous. A producer connection has no command nsqd answers without a side
+effect, and nsqd's HTTP `/ping` is on a port a deployment need not expose, so
+the driver does not probe it. `Backend.Health()` is what
 carries the state, and `Backend.Reconnects()` and
 `Backend.DegradedTransitions()` are the numbers.
 
@@ -686,6 +702,14 @@ whose `AdminAddrs` name a subset of its nsqd instances gets a partial answer.
 `QueueStats.Lag` is never known: a channel holds what has not been finished and
 keeps nothing else, so there is no position in a log to be behind. The specification makes
 that an unknown rather than a zero.
+
+`ListTopics` and `Stats` read `/stats`, and the driver reads at most 16 MiB of
+any answer. They ask nsqd to leave out each channel's client connections and
+its memory figures, which nsqd 1.2.1 and later do. Each connection costs about
+470 bytes, so on an nsqd with some 36,000 consumer connections the whole
+document passed the bound and `ListTopics` failed with `CodeUnknown`, "could
+not be parsed". An older nsqd ignores the request, and an answer past the
+bound now fails with `CodeResourceExhausted`, saying it is too large.
 
 The HTTP requests go over a transport of the backend's own, cloned from
 `http.DefaultTransport` when the backend opens: a proxy or dialer an application

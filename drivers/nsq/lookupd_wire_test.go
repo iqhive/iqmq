@@ -5,7 +5,10 @@ import (
 	"context"
 	"crypto/tls"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -248,4 +251,58 @@ func firstLine(b []byte) string {
 		b = b[:120]
 	}
 	return string(b)
+}
+
+// TestALookupdOnlyConfigurationConsumesAndCannotPublish holds Config.Addrs'
+// promise that a configuration with only lookupd addresses consumes and does
+// not publish: it opens, a consumer opens through discovery, and a publisher
+// is refused with a definite InvalidConfig. Its Ping asks the lookupd for
+// /ping, passing while the lookupd answers and failing, with health degraded,
+// once it does not. OpenBackend refused the configuration, so the consumer it
+// is documented for could not be built, and then Ping answered InvalidConfig
+// whatever the lookupd did.
+func TestALookupdOnlyConfigurationConsumesAndCannotPublish(t *testing.T) {
+	var healthy atomic.Bool
+	healthy.Store(true)
+	lookupd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ping" {
+			if !healthy.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("OK"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"channels":[],"producers":[]}`))
+	}))
+	t.Cleanup(lookupd.Close)
+	c, err := nq.Open(t.Context(), nq.Config{LookupdAddrs: []string{lookupd.URL + "/lookup"}})
+	if err != nil {
+		t.Fatalf("Open of a configuration with only LookupdAddrs: %v (code %v)", err, mq.CodeOf(err))
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	h, err := c.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders", Subscription: "workers"})
+	if err != nil {
+		t.Fatalf("a consumer of a configuration with only LookupdAddrs: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Close() })
+	if _, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders"}); mq.CodeOf(err) != mq.CodeInvalidConfig || mq.IsRetryable(err) {
+		t.Errorf("a publisher of a configuration with only LookupdAddrs = %v (code %v, retryable %v), want a definite InvalidConfig",
+			err, mq.CodeOf(err), mq.IsRetryable(err))
+	}
+	if err := c.Ping(t.Context()); err != nil {
+		t.Errorf("Ping of a configuration with only LookupdAddrs, whose lookupd answers /ping: %v (code %v)", err, mq.CodeOf(err))
+	}
+	if st := c.Health().State; st == mq.HealthDegraded {
+		t.Errorf("health is %v after a Ping the lookupd answered", st)
+	}
+	healthy.Store(false)
+	if err := c.Ping(t.Context()); mq.CodeOf(err) != mq.CodeUnavailable || !mq.IsRetryable(err) {
+		t.Errorf("Ping of a configuration with only LookupdAddrs, whose lookupd fails /ping = %v (code %v, retryable %v), want a retryable Unavailable",
+			err, mq.CodeOf(err), mq.IsRetryable(err))
+	}
+	if st := c.Health().State; st != mq.HealthDegraded {
+		t.Errorf("health is %v after a Ping the lookupd failed, want degraded", st)
+	}
 }

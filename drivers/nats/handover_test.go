@@ -410,6 +410,53 @@ func TestASlowConsumerWhileABackendOpensIsNotARace(t *testing.T) {
 	}
 }
 
+// TestALimitRefusalWhileABackendOpensIsNotACrash holds that subscription
+// limit refusals reported on a handed-over connection while backends open
+// and close on it neither race with the opening nor end the process. The
+// backend was in the chain, or the chain's handlers on the connection, before
+// the backend had the tracker its handlers use, and a refusal in between
+// dereferenced nil on nats.go's callback goroutine.
+func TestALimitRefusalWhileABackendOpensIsNotACrash(t *testing.T) {
+	srv, err := server.NewServer(&server.Options{Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, MaxSubs: 1})
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	go srv.Start()
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("the server did not become ready")
+	}
+	t.Cleanup(func() { srv.Shutdown(); srv.WaitForShutdown() })
+	nc, err := natsgo.Connect(srv.ClientURL(), natsgo.ErrorHandler(func(*natsgo.Conn, *natsgo.Subscription, error) {}))
+	if err != nil {
+		t.Fatalf("dialling: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	if _, err := nc.Subscribe("held", func(*natsgo.Msg) {}); err != nil {
+		t.Fatalf("subscribing up to the limit: %v", err)
+	}
+	// Every subscription past the limit is refused with an -ERR, and each
+	// refusal reaches the chain's handler.
+	var stop atomic.Bool
+	refusing := make(chan struct{})
+	go func() {
+		defer close(refusing)
+		for !stop.Load() {
+			if s, err := nc.Subscribe("refused", func(*natsgo.Msg) {}); err == nil {
+				_ = s.Unsubscribe()
+			}
+		}
+	}()
+	t.Cleanup(func() { stop.Store(true); <-refusing })
+
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		b, err := nq.BackendWithClient(t.Context(), nc, driverkit.ClientBorrowed, nq.Config{Addrs: []string{srv.ClientURL()}})
+		if err != nil {
+			t.Fatalf("BackendWithClient: %v", err)
+		}
+		_ = b.Close()
+	}
+}
+
 // stackDepth reports, once, how deep the stack of the handler that calls it is.
 type stackDepth chan int
 

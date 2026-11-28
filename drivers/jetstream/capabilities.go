@@ -39,6 +39,9 @@ type streamFacts struct {
 	maxAge   time.Duration
 	bounded  bool
 	interest bool
+	// workQueue reports work-queue retention, which removes a message once
+	// it is acknowledged and lets one consumer filter a subject.
+	workQueue bool
 	// duplicates is the stream's Nats-Msg-Id de-duplication window.
 	duplicates time.Duration
 	// deadLetter is the subject Reject routes to, or empty. deadLetterHeard
@@ -132,15 +135,45 @@ func capabilities(f streamFacts) (mq.Capabilities, error) {
 	b.Native(mq.FeatureExtendLease, mq.ScopeTopic)
 	b.Native(mq.FeatureConsumerGroups, mq.ScopeGroup)
 	b.Native(mq.FeatureDurableSubscriptions, mq.ScopeGroup)
-	b.Native(mq.FeatureFanOut, mq.ScopeTopic)
-	b.Native(mq.FeatureReplay, mq.ScopeTopic)
-	b.Native(mq.FeatureSeekByTime, mq.ScopeTopic)
-	b.Native(mq.FeatureSeekBySequence, mq.ScopeTopic)
 	b.Native(mq.FeatureNativeHeaders, mq.ScopeTopic)
 	b.Native(mq.FeatureDuplicateHeaders, mq.ScopeTopic)
 	b.Native(mq.FeatureBatchReceive, mq.ScopeTopic)
 	b.Native(mq.FeatureWildcardSubscribe, mq.ScopeTopic)
 	b.Native(mq.FeatureReceipts, mq.ScopeTopic)
+
+	// History and fan-out are the stream's retention. Limits retention keeps
+	// what was delivered until a limit removes it, so the claims are native.
+	// Interest retention removes a message once every consumer that had
+	// interest in it has acknowledged it, and stores none that no consumer
+	// filters, so a subscription from the earliest message, a time or a
+	// sequence reads only what the stream still holds: conditional.
+	// Work-queue retention removes a message once it is acknowledged, lets
+	// one consumer filter a subject, and refuses a consumer that does not
+	// start at the first message, so the earliest message is the one start
+	// that works and reads what the queue holds, a time or a sequence is
+	// refused (ErrUnsupported), and so is a second subscription of a topic.
+	// The claims were native on every stream.
+	const (
+		interestHolds = "the stream has interest retention, which removes a message once every consumer that had interest in it has acknowledged it and stores none that no consumer filters, so a subscription reads only what the stream still holds from "
+		queueHolds    = "the stream has work-queue retention, which removes a message once it is acknowledged, so a subscription from the earliest message reads what the queue still holds and nothing acknowledged is re-read; it is the one start such a stream takes"
+	)
+	switch {
+	case f.workQueue:
+		b.Conditional(mq.FeatureReplay, mq.ScopeTopic, queueHolds)
+		b.Unsupported(mq.FeatureSeekByTime)
+		b.Unsupported(mq.FeatureSeekBySequence)
+		b.Unsupported(mq.FeatureFanOut)
+	case f.interest:
+		b.Conditional(mq.FeatureReplay, mq.ScopeTopic, interestHolds+"the earliest message")
+		b.Conditional(mq.FeatureSeekByTime, mq.ScopeTopic, interestHolds+"the time")
+		b.Conditional(mq.FeatureSeekBySequence, mq.ScopeTopic, interestHolds+"the sequence")
+		b.Native(mq.FeatureFanOut, mq.ScopeTopic)
+	default:
+		b.Native(mq.FeatureReplay, mq.ScopeTopic)
+		b.Native(mq.FeatureSeekByTime, mq.ScopeTopic)
+		b.Native(mq.FeatureSeekBySequence, mq.ScopeTopic)
+		b.Native(mq.FeatureFanOut, mq.ScopeTopic)
+	}
 
 	// A nack with a delay is `-NAK {"delay":n}`, which the server honours
 	// itself: the message becomes deliverable again when the delay is up and
@@ -329,6 +362,7 @@ func describeFacts(f streamFacts) string {
 		" maxage=" + f.maxAge.String() +
 		" bounded=" + strconv.FormatBool(f.bounded) +
 		" interest=" + strconv.FormatBool(f.interest) +
+		" workqueue=" + strconv.FormatBool(f.workQueue) +
 		" duplicates=" + f.duplicates.String() +
 		" maxpayload=" + strconv.FormatInt(f.maxPayload, 10) +
 		" maxmsgsize=" + strconv.FormatInt(f.maxMsgSize, 10) +

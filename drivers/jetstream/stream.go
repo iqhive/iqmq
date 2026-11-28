@@ -2,6 +2,7 @@ package jetstream
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	js "github.com/nats-io/nats.go/jetstream"
@@ -37,7 +38,24 @@ func (b *Backend) ensureStream(ctx context.Context) (js.Stream, *js.StreamInfo, 
 	err := b.apiRequest(ctx, b.apiPatterns("STREAM.*."+b.cfg.Stream), func(ctx context.Context) error {
 		var err error
 		if b.cfg.ManageStream {
-			stream, err = b.js.CreateOrUpdateStream(ctx, b.streamConfig())
+			cfg := b.streamConfig()
+			if !cfg.AllowMsgSchedules {
+				// DisableSchedules acts on this client alone. The server
+				// refuses an update that turns AllowMsgSchedules off, so a
+				// stream that has it keeps it, and Open of a stream the
+				// driver had created with it failed with CodeUnknown. The
+				// read is a STREAM.INFO request, which a user allowed to
+				// create and update streams and not to read them is
+				// refused, as apiRequest reports.
+				existing, err := b.js.Stream(ctx, b.cfg.Stream)
+				switch {
+				case err == nil:
+					cfg.AllowMsgSchedules = existing.CachedInfo().Config.AllowMsgSchedules
+				case !errors.Is(err, js.ErrStreamNotFound):
+					return err
+				}
+			}
+			stream, err = b.js.CreateOrUpdateStream(ctx, cfg)
 		} else {
 			stream, err = b.js.Stream(ctx, b.cfg.Stream)
 		}
@@ -133,11 +151,12 @@ func streamBound(n int64) int64 {
 
 // deliverPolicy maps the start positions onto a consumer's delivery policy.
 //
-// Every one of the four is reachable on this broker, which is what makes
-// FeatureReplay, FeatureSeekByTime and FeatureSeekBySequence native claims rather
-// than refusals. The policy only decides where a consumer with no committed
-// position BEGINS: a durable that already has an ack floor resumes from it,
-// which is what a durable subscription means.
+// Every one of the four is reachable on a stream with limits retention, which
+// is what makes FeatureReplay, FeatureSeekByTime and FeatureSeekBySequence
+// native claims there rather than refusals ([capabilities]). The policy only
+// decides where a consumer with no committed position BEGINS: a durable that
+// already has an ack floor resumes from it, which is what a durable
+// subscription means.
 func deliverPolicy(start mq.StartPosition) (js.DeliverPolicy, uint64, *time.Time, error) {
 	switch start.Resolve().Kind() {
 	case mq.StartKindLatest:
