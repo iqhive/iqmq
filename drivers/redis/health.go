@@ -38,7 +38,8 @@ import (
 // which is running the hook, so it would never return. Telling the two
 // causes apart would need the transition's cause, which the health
 // reporter's callback does not carry, and running the hook anywhere else
-// would need a goroutine of its own.
+// would need a goroutine of its own. The Ready an open ends in is not a
+// return and calls nothing (see onHealth).
 //
 // rueidis owns its own reconnection loop and reports nothing back, so a lost
 // link shows here as the failure of whatever command met it rather than as a

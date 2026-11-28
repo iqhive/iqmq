@@ -117,8 +117,60 @@ func (c *commander) Do(ctx context.Context, cmd streams.Cmd) (streams.Value, err
 	if !cmd.Valid() {
 		return streams.Nil(), errBadCommand
 	}
-	return convert(c.client.Do(ctx, c.build(cmd)))
+	v, err := convert(c.client.Do(ctx, c.build(cmd)))
+	return v, c.unfollowed(err)
 }
+
+// unfollowed is err as the driver reports it, with a redirect a single-node
+// client met made a definite invalid-configuration failure.
+//
+// A cluster client follows MOVED and ASK itself, so one that reaches the
+// driver is a slot still moving, which the error table makes Unavailable and
+// retryable. Any other rueidis client follows neither: the server is a Redis
+// Cluster node, and every command for a slot it does not own fails the same
+// way however often it is repeated. It was reported as retryable, and a
+// caller retried it for good. rueidis builds such a client from one address
+// of a cluster when the topology read fails (see [OpenBackend]), and a caller
+// builds one with ForceSingleClient.
+func (c *commander) unfollowed(err error) error {
+	if err == nil || c.client.Mode() == rueidis.ClientModeCluster {
+		return err
+	}
+	re, ok := rueidis.IsRedisErr(err)
+	if !ok {
+		return err
+	}
+	to, moved := re.IsMoved()
+	if !moved {
+		if to, moved = re.IsAsk(); !moved {
+			return err
+		}
+	}
+	return &redirectError{to: to, err: err}
+}
+
+// redirectError is a redirect a single-node client cannot follow.
+//
+// Its text does not begin with the reply's first word, because the error
+// table matches MOVED and ASK and would make it retryable again. The reply is
+// what it wraps.
+type redirectError struct {
+	to  string
+	err error
+}
+
+func (e *redirectError) Error() string {
+	return "iqmq/redis: the server is a Redis Cluster node and redirected the command to " + e.to +
+		", which this single-node rueidis client cannot follow, so no repeat can succeed: rueidis builds a " +
+		"single-node client from one address of a cluster when it cannot read the cluster's slots, so let this " +
+		"user run CLUSTER SLOTS (CLUSTER SHARDS on Redis 8), or do not build the client with ForceSingleClient"
+}
+
+// Code is CodeInvalidConfig: the client is the wrong kind for the server.
+func (e *redirectError) Code() errcode.Code { return errcode.InvalidConfig }
+
+// Unwrap is the server's reply.
+func (e *redirectError) Unwrap() error { return e.err }
 
 // DoMulti pipelines cmds and returns one result per command, in order.
 //
@@ -134,7 +186,7 @@ func (c *commander) DoMulti(ctx context.Context, cmds []streams.Cmd) ([]streams.
 	if err != nil {
 		return nil, err
 	}
-	return toResults(len(cmds), c.client.DoMulti(ctx, built...)), nil
+	return c.toResults(len(cmds), c.client.DoMulti(ctx, built...)), nil
 }
 
 // DoPinned is DoMulti on a dedicated connection.
@@ -153,7 +205,7 @@ func (c *commander) DoPinned(ctx context.Context, cmds []streams.Cmd) ([]streams
 	}
 	var out []streams.Result
 	err = c.client.Dedicated(func(dc rueidis.DedicatedClient) error {
-		out = toResults(len(cmds), dc.DoMulti(ctx, built...))
+		out = c.toResults(len(cmds), dc.DoMulti(ctx, built...))
 		return nil
 	})
 	return out, err
@@ -173,7 +225,7 @@ func (c *commander) buildAll(cmds []streams.Cmd) ([]rueidis.Completed, error) {
 }
 
 // toResults converts a pipeline's replies, one Result per command.
-func toResults(n int, replies []rueidis.RedisResult) []streams.Result {
+func (c *commander) toResults(n int, replies []rueidis.RedisResult) []streams.Result {
 	out := make([]streams.Result, n)
 	for i := range out {
 		if i >= len(replies) {
@@ -181,7 +233,7 @@ func toResults(n int, replies []rueidis.RedisResult) []streams.Result {
 			continue
 		}
 		v, err := convert(replies[i])
-		out[i] = streams.Result{Value: v, Err: err}
+		out[i] = streams.Result{Value: v, Err: c.unfollowed(err)}
 	}
 	return out
 }

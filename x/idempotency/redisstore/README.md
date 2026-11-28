@@ -67,8 +67,9 @@ new, and four things shorten the effective window:
   Nothing reports an eviction: the claim is gone and the key reads as first.
   This is the most likely way for the store to be quietly worthless, and the
   operator usually chose the policy for a cache. Put the claims on their own
-  instance or logical database (`Options.DB`), set `RequireSafeEviction`, and
-  alert on `evicted_keys`.
+  instance (a logical database, `Options.DB`, shares its instance's memory and
+  policy), set `RequireSafeEviction`, and alert on `evicted_keys`. A Redis
+  Cluster has only database 0, so `Open` with `Options.DB` set fails there.
 - **Failover.** Replication is asynchronous. A primary that accepts a claim and
   dies before its replica has it promotes a replica that never saw the key.
   `WAIT` narrows that window; it does not close it. Redis Cluster is the same.

@@ -197,6 +197,53 @@ func TestHealthIsReadyAgainAfterABackgroundFailure(t *testing.T) {
 	})
 }
 
+// scriptLoadRefused is the in-memory server with SCRIPT LOAD refused, as a
+// restricted ACL refuses it.
+type scriptLoadRefused struct{ *fakestreams.Server }
+
+func (s scriptLoadRefused) Do(ctx context.Context, c streams.Cmd) (streams.Value, error) {
+	if strings.EqualFold(c.Tokens[0], "SCRIPT") {
+		return streams.Nil(), errors.New("NOPERM User iqmq has no permissions to run the 'script|load' command")
+	}
+	return s.Server.Do(ctx, c)
+}
+
+// TestOnReconnectDoesNotFireAsTheBackendOpens: Hooks.OnReconnect is a driver
+// reporting a reconnection, and each return to Ready calls it. The first
+// Ready, at open, called it too, and so did the Ready after the Degraded a
+// refused SCRIPT LOAD reports at open, so a caller counting reconnections
+// counted one for every backend it opened.
+func TestOnReconnectDoesNotFireAsTheBackendOpens(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		refuse bool
+	}{
+		{"a server that answers", false},
+		{"a server that refuses SCRIPT LOAD", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var n atomic.Int32
+			srv := fakestreams.New(fakestreams.Options{Version: "7.4.2", AOF: true})
+			var cmder streams.Commander = srv
+			if tc.refuse {
+				cmder = scriptLoadRefused{srv}
+			}
+			b, err := rd.BackendWithCommander(t.Context(), cmder, driverkit.ClientOwned, rd.Config{
+				AutoCreate: true, Clock: fakeClock{srv},
+				Hooks: mq.Hooks{OnReconnect: func(context.Context, mq.ReconnectEvent) { n.Add(1) }},
+			})
+			if err != nil {
+				t.Fatalf("BackendWithCommander: %v", err)
+			}
+			defer func() { _ = b.Close() }()
+			if got := n.Load(); got != 0 || b.Health().State != mq.HealthReady {
+				t.Errorf("opening a backend called Hooks.OnReconnect %d times (health %v), with nothing to reconnect",
+					got, b.Health().State)
+			}
+		})
+	}
+}
+
 // TestHealthStaysDegradedWhileAnySourceIsFailing is two sources on one
 // backend, one of them failing.
 //

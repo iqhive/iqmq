@@ -183,6 +183,31 @@ func TestOneAddressOfAClusterIsACluster(t *testing.T) {
 	}
 }
 
+// clusterProfileRelease is the first release of drivers/redis whose profile
+// asks the client whether it is a cluster's.
+const clusterProfileRelease = "v1.1.5"
+
+// TestOneAddressOfAClusterIsReportedAsACluster: the cluster client this driver
+// dials for one address of a cluster is a cluster's, and the backend says so.
+// The profile's Cluster was len(Config.Addrs) > 1, so Backend.Profile and
+// Info().Profile reported a cluster found from one address as standalone.
+func TestOneAddressOfAClusterIsReportedAsACluster(t *testing.T) {
+	if v, old := driversRedisBefore(t, clusterProfileRelease); old {
+		t.Skipf("drivers/redis %s predates the profile that asks the client (%s)", v, clusterProfileRelease)
+	}
+	seed, fake, _ := serveCluster(t)
+	cfg := baseConfig(fake)
+	cfg.Addrs = []string{seed}
+	b, err := goredis.OpenBackend(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("OpenBackend with one cluster seed: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if _, _, _, cluster := b.Profile(); !cluster || !strings.HasSuffix(b.Info().Profile, "-cluster") {
+		t.Errorf("one address of a cluster: Profile cluster=%v, Info().Profile=%q, want a cluster", cluster, b.Info().Profile)
+	}
+}
+
 // TestARedirectASingleNodeClientCannotFollowIsInvalidConfig: a single-node
 // go-redis client handed to the driver for a cluster node cannot follow a
 // MOVED, so the redirect fails every command for that slot whatever is

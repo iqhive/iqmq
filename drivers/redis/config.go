@@ -88,8 +88,11 @@ type Config struct {
 	// cluster entry point; several are a cluster's seed nodes.
 	//
 	// Cluster and standalone are not configured differently here: rueidis
-	// discovers a cluster from its seeds. What DOES differ is what a topic
-	// costs — see [streams.Keys] — and the driver page says so.
+	// discovers a cluster from its seeds, when the user may read the
+	// cluster's slots (CLUSTER SLOTS, or CLUSTER SHARDS on Redis 8). From one
+	// address it otherwise builds a single-node client, which [Open] refuses
+	// on a cluster node. What DOES differ is what a topic costs (see
+	// [streams.Keys]), and the driver page says so.
 	Addrs []string
 	// Username and Password are the ACL credentials. A password with no
 	// username is Redis's legacy `requirepass`, which is accepted.

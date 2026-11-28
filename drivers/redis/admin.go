@@ -364,6 +364,16 @@ func (a *admin) Purge(ctx context.Context, topic, sub string) error {
 // field that can be unknown: Redis reports it as nil after an XDEL or an
 // XTRIM made the count unreliable, Redis 6.2 does not report it at all, and
 // Limit[T] is how "the broker did not say" is reported rather than as a zero.
+//
+// A message parked for a delayed redelivery (the zsetmover strategy) is
+// waiting too, and it is in neither figure: the park acknowledged it in the
+// stream. The topic's sorted sets hold the parked messages of every one of
+// its subscriptions, and telling this one's apart would mean reading every
+// member, bodies and all, so while they hold anything Depth and Lag are
+// unknown. Whether they do is one ZCARD per shard in the same pipeline, and a
+// ZCARD that fails, the ACL's refusal included, leaves them unknown too. Stats
+// used to report a subscription whose messages were all parked as a known
+// zero.
 func (a *admin) Stats(ctx context.Context, topic, sub string) (mq.QueueStats, error) {
 	keys, err := a.b.cfg.keysFor(topic)
 	if err != nil {
@@ -373,23 +383,32 @@ func (a *admin) Stats(ctx context.Context, topic, sub string) (mq.QueueStats, er
 	if err != nil {
 		return mq.QueueStats{}, err
 	}
-	cmds := make([]streams.Cmd, 0, keys.Shards)
+	cmds := make([]streams.Cmd, 0, 2*keys.Shards)
 	for i := range keys.Shards {
 		cmds = append(cmds, streams.Cmd{
 			Tokens:   []string{"XINFO", "GROUPS", keys.Stream(i)},
 			KeyStart: 2, KeyCount: 1,
 		})
 	}
+	for i := range keys.Shards {
+		cmds = append(cmds, streams.ZCard(keys.Delayed(i)))
+	}
 	results, err := a.b.cmder.DoMulti(ctx, cmds)
 	if err != nil {
 		return mq.QueueStats{}, a.b.errs.Map(mq.OpAdmin, topic, sub, err)
 	}
 	var (
-		pending, lag int64
-		lagKnown     = true
-		found        bool
+		pending, lag  int64
+		lagKnown      = true
+		found, parked bool
 	)
-	for _, res := range results {
+	for i, res := range results {
+		if i >= keys.Shards {
+			if !parkedNone(res) {
+				parked = true
+			}
+			continue
+		}
 		if res.Err != nil {
 			if noStream(res.Err) {
 				continue
@@ -416,12 +435,25 @@ func (a *admin) Stats(ctx context.Context, topic, sub string) (mq.QueueStats, er
 	if !found {
 		return mq.QueueStats{}, a.b.errs.Map(mq.OpAdmin, topic, sub, streams.ErrNoStream)
 	}
+	if parked {
+		lag, lagKnown = 0, false
+	}
 	stats := mq.QueueStats{
 		Depth:    mq.Limit[int64]{Value: lag, Known: lagKnown},
 		InFlight: mq.Limit[int64]{Value: pending, Known: true},
 		Lag:      mq.Limit[int64]{Value: lag, Known: lagKnown},
 	}
 	return stats, nil
+}
+
+// parkedNone reports whether a ZCARD of a delayed set answered zero, which is
+// the one answer that says nothing is parked there.
+func parkedNone(res streams.Result) bool {
+	if res.Err != nil {
+		return false
+	}
+	n, err := streams.ParseCount(res.Value)
+	return err == nil && n == 0
 }
 
 // groupRow reads one XINFO GROUPS row: its name, its pending count, its lag,

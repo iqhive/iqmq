@@ -397,7 +397,11 @@ clear `Dialer` there too.
 
 **One address of a Redis Cluster is a cluster.** `Config.Addrs` says one
 address is a standalone server or a cluster entry point, and `redis` finds the
-cluster from it. go-redis does not: `NewUniversalClient` makes one address a
+cluster from it when the user may read the cluster's slots. When the ACL keeps
+them from the user, `redis` refuses the open, or, for a user it does not let
+run `INFO` either, keeps a single-node client and fails each redirect as
+`InvalidConfig` (see [`redis`](redis.md#config-dsn)). go-redis does not:
+`NewUniversalClient` makes one address a
 single-node client unless `IsClusterMode` is set, and that client cannot
 follow `MOVED`. So `Open` and `OpenBackend` ask the one address `INFO cluster`
 first, on the single-node client that serves it otherwise, and a node that

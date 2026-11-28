@@ -332,7 +332,9 @@ func nearDeadline(ctx context.Context) bool {
 // ends, closing the read's connection, when the context has no deadline;
 // under a deadline it runs the read on its connection without watching the
 // context, and go-redis never watches it, so then the read returns when its
-// block does and Close waits for it (see awaitRead).
+// block does and Close waits for it (see awaitRead). On rueidis a deadline
+// further off than the read is hidden from it, so that the client watches
+// the context (see watchable).
 func (s *source) read(ctx context.Context) ([]streams.Delivery, error) {
 	ctx, ok := s.startRead(ctx)
 	if !ok {
@@ -353,10 +355,42 @@ func (s *source) startRead(ctx context.Context) (context.Context, bool) {
 	if s.closed.Load() {
 		return nil, false
 	}
+	block := s.cons.Config().Block
+	if s.b.watchesCancel {
+		ctx = watchable(ctx, block)
+	}
 	ctx, s.endRead = context.WithCancel(ctx)
-	s.readDue = time.Now().Add(s.cons.Config().Block + answerWithin)
+	s.readDue = time.Now().Add(block + answerWithin)
 	return ctx, true
 }
+
+// watchable is ctx as a read on rueidis that blocks up to block should carry
+// it: without its deadline when the read is due back well before it.
+//
+// rueidis ends a blocking read as its context ends only when the context has
+// no deadline (see read). So a Fetch cancelled under a distant deadline, such
+// as the CLI's --timeout or --idle, waited out its whole block, and the first
+// Ctrl-C of a bounded `iqmq sub redis://` took up to Config.Block to stop it
+// where an unbounded one stopped at once. A deadline further off than the
+// block and answerWithin bounds nothing the block does not, and the read still
+// ends when it passes, rueidis watching its Done, which is ctx's. A nearer one
+// is kept, because the read's block is fitted inside it
+// ([streams.Consumer.Read]); a cancellation then waits no longer than the
+// deadline would have. go-redis watches no context, and the deadline is what
+// bounds its socket, so a read on it keeps the deadline.
+func watchable(ctx context.Context, block time.Duration) context.Context {
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > block+answerWithin {
+		return noDeadline{ctx}
+	}
+	return ctx
+}
+
+// noDeadline is a context without its parent's deadline. Everything else,
+// Done and Err included, is the parent's.
+type noDeadline struct{ context.Context }
+
+// Deadline reports none.
+func (noDeadline) Deadline() (time.Time, bool) { return time.Time{}, false }
 
 // readDone records that the read has returned, and tells finishClose if it
 // is waiting for it.

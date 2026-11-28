@@ -43,10 +43,11 @@
 //     operator usually chose the policy for a cache. Every `volatile-*`
 //     policy is no better here: it evicts only keys with a TTL, and every
 //     claim has one. Use `noeviction` on the instance, or a separate
-//     instance or logical database (see [Options.DB]), and alert on
-//     `evicted_keys`. [Store.EvictionPolicy] reads the running server's
-//     policy so a program can refuse to start on a wrong one, and
-//     [Options.RequireSafeEviction] makes [Open] do exactly that.
+//     instance (a logical database, [Options.DB], shares its instance's
+//     memory and policy), and alert on `evicted_keys`.
+//     [Store.EvictionPolicy] reads the running server's policy so a program
+//     can refuse to start on a wrong one, and [Options.RequireSafeEviction]
+//     makes [Open] do exactly that.
 //
 //  3. **Failover.** Redis replication is asynchronous. A primary that accepts
 //     a Claim and dies before the replica has it promotes a replica that

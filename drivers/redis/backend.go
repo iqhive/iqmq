@@ -43,6 +43,11 @@ type Backend struct {
 	// command. It is false for rueidis and true for go-redis, and the reason
 	// is the client library's retention behaviour rather than a preference.
 	alias bool
+	// watchesCancel is whether the client ends a blocking read as a
+	// deadline-less context ends: rueidis does, and go-redis never watches
+	// a context, so only a read on rueidis has a distant deadline hidden
+	// from it (see watchable).
+	watchesCancel bool
 
 	// health is the reporter, held separately from BaseBackend's copy so
 	// that a dial that fails can report Degraded before the base exists.
@@ -51,6 +56,10 @@ type Backend struct {
 	// health update can tell another loop changed them while it ran. See
 	// followLoops.
 	healthGen atomic.Uint64
+	// opened is set once init has made the backend Ready. The transitions
+	// before it are the open's own, and none of them is a reconnection
+	// (see onHealth).
+	opened atomic.Bool
 
 	// mu guards the open children. A backend closes what it opened, which is the obligation and the reason a parked Fetch is woken rather than
 	// left holding a goroutine after Close.
@@ -87,6 +96,7 @@ func (b *Backend) init(ctx context.Context, cmder streams.Commander, native any,
 	// WRAPPED commander deliberately -- the wrapper is what every command
 	// goes through, so it is the thing whose retention behaviour matters.
 	b.alias = streams.AliasesArgs(b.cmder)
+	_, b.watchesCancel = cmder.(*commander)
 	b.clock = b.cfg.Clock
 	b.srcs, b.sinks = map[*source]struct{}{}, map[*sink]struct{}{}
 	profile, err := b.probe(ctx)
@@ -99,12 +109,12 @@ func (b *Backend) init(ctx context.Context, cmder streams.Commander, native any,
 		// opening would advertise at-least-once delivery on a server that
 		// cannot provide it.
 		//
-		// But a version this driver could not PARSE is not the same as a
+		// But a version this driver could not PARSE, or one the server
+		// would not give (see versionWithheld), is not the same as a
 		// version that is too old, and refusing both would lock the driver
 		// out of every managed Redis that hides INFO behind an ACL. So an
-		// unparseable version falls back to asking the server directly
-		// whether XAUTOCLAIM exists, which is the fact the floor is really
-		// about.
+		// unknown version falls back to asking the server directly whether
+		// XAUTOCLAIM exists, which is the fact the floor is really about.
 		if profile.Major != 0 || profile.Minor != 0 {
 			return errServerTooOld(profile.Version)
 		}
@@ -138,6 +148,7 @@ func (b *Backend) init(ctx context.Context, cmder streams.Commander, native any,
 	}
 	b.BaseBackend = base
 	b.health.Ready()
+	b.opened.Store(true)
 	return nil
 }
 
@@ -149,17 +160,48 @@ func (b *Backend) init(ctx context.Context, cmder streams.Commander, native any,
 // server keeps across a restart). A driver that guessed either would
 // advertise a durable boundary it cannot define.
 func (b *Backend) probe(ctx context.Context) (serverProfile, error) {
-	p := serverProfile{Cluster: len(b.cfg.Addrs) > 1}
+	var p serverProfile
 	if info, ok := b.cmder.(streams.ServerInfo); ok {
 		version, software, err := info.ServerVersion(ctx)
-		if err != nil {
+		switch {
+		case err == nil:
+			p.Version, p.Software = version, software
+			p.Major, p.Minor = parseVersion(version)
+		case !versionWithheld(err):
 			return serverProfile{}, b.errs.Map(mq.OpOpen, "", "", err)
 		}
-		p.Version, p.Software = version, software
-		p.Major, p.Minor = parseVersion(version)
 	}
+	p.Cluster = b.onCluster(ctx)
 	p.AOF, p.Volatile = b.probePersistence(ctx)
 	return p, nil
+}
+
+// versionWithheld reports whether err is a server declining to say what it
+// is: the ACL refusing INFO (a managed Redis often keeps it from application
+// users), or INFO renamed away. The open then goes on without a version, as
+// for an INFO that names none, and asks XAUTOCLAIM itself (see init). The
+// refusal used to fail the open, so such a user could not open at all. Only
+// a reply about INFO itself counts: a cluster client that could not read the
+// cluster's slots answers INFO with that refusal, and fails the open.
+func versionWithheld(err error) bool {
+	return refusesCommand("info")(err) || unknownCommand("INFO")(err)
+}
+
+// onCluster reports whether the backend is on a Redis Cluster: several
+// addresses, or a client that addresses a cluster's nodes ([nodeLister],
+// which answers nil and no error for a client that is not a cluster's). It
+// was the address count alone, so a cluster the client found from one
+// address was reported as standalone.
+func (b *Backend) onCluster(ctx context.Context) bool {
+	if len(b.cfg.Addrs) > 1 {
+		return true
+	}
+	nl, ok := b.cmder.(nodeLister)
+	if !ok {
+		return false
+	}
+	nodes, err := nl.Nodes(ctx)
+	return err != nil || len(nodes) > 0
 }
 
 // probePersistence reads `CONFIG GET appendonly` and, on a server that
@@ -205,6 +247,16 @@ func (b *Backend) configGet(ctx context.Context, name string) (string, bool) {
 // consumer group) and one that does not answers "unknown command". Nothing is
 // created, nothing is claimed, and the question is answered by the server
 // rather than by a version string it may not be willing to give.
+//
+// Only "unknown command" is a server without it. Redis finds the command and
+// the user's right to run it before it checks the keys, so a refusal of the
+// probe's key is a server that has the command and a user that may run it.
+// Any other failure is the open's, with its own code: a LOADING server, a
+// timeout, and the ACL refusing XAUTOCLAIM itself, which is Forbidden,
+// because a user that may not run the reclaim loop has nothing that
+// redelivers. Every answer but success and NOGROUP used to be read as "no
+// XAUTOCLAIM", and the open was refused as a server older than 6.2, for good,
+// though the server had the command.
 func (b *Backend) probeXAutoClaim(ctx context.Context) (bool, error) {
 	cmd, err := streams.XAutoClaim(streams.XAutoClaimArgs{
 		Key:      "{iqmq-xautoclaim-probe}",
@@ -218,12 +270,12 @@ func (b *Backend) probeXAutoClaim(ctx context.Context) (bool, error) {
 	}
 	_, err = b.cmder.Do(ctx, cmd)
 	switch {
-	case err == nil:
+	case err == nil, streams.IsNoGroup(err), refusesKey(err):
 		return true, nil
-	case streams.IsNoGroup(err):
-		return true, nil
+	case unknownCommand("XAUTOCLAIM")(err):
+		return false, nil
 	}
-	return false, nil
+	return false, b.errs.Map(mq.OpOpen, "", "", err)
 }
 
 // loadScripts sends every script body once, so that the hot paths use

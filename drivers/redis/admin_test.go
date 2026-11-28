@@ -384,6 +384,91 @@ func TestAnUnknownLagIsReportedAsUnknownAndNotAsZero(t *testing.T) {
 	}
 }
 
+// zcardRefused is the in-memory Redis with ZCARD refused, as an ACL that
+// does not list it refuses it.
+type zcardRefused struct{ *fakestreams.Server }
+
+func (s zcardRefused) DoMulti(ctx context.Context, cs []streams.Cmd) ([]streams.Result, error) {
+	out, err := s.Server.DoMulti(ctx, cs)
+	for i, c := range cs {
+		if i < len(out) && strings.EqualFold(c.Tokens[0], "ZCARD") {
+			out[i] = streams.Result{Value: streams.Nil(), Err: errors.New("NOPERM User iqmq has no permissions to run the 'zcard' command")}
+		}
+	}
+	return out, err
+}
+
+// TestStatsDoesNotCallParkedRedeliveriesAKnownZero: a nack with a delay under
+// the zsetmover strategy acknowledges the entry and parks it in the topic's
+// sorted set until it is due. The message is waiting, and Stats, which reads
+// only XINFO GROUPS, reported Depth 0, Lag 0 and InFlight 0 as known figures
+// for a subscription whose messages were all parked. The sets belong to the
+// topic, not to one subscription, so while they hold anything Depth and Lag
+// are unknown, and so they are when the server will not say whether they do.
+func TestStatsDoesNotCallParkedRedeliveriesAKnownZero(t *testing.T) {
+	open := func(t *testing.T, cmder streams.Commander, srv *fakestreams.Server) (*rig, mq.Admin, mq.Sink, mq.Source) {
+		t.Helper()
+		b, err := rd.BackendWithCommander(t.Context(), cmder, driverkit.ClientOwned, rd.Config{
+			AutoCreate: true, Clock: fakeClock{srv}, ClaimInterval: time.Hour,
+			Nack: streams.ZSetMover, MoverInterval: time.Hour,
+		})
+		if err != nil {
+			t.Fatalf("BackendWithCommander: %v", err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		r := &rig{srv: srv, b: b, ctx: t.Context()}
+		sink, src := r.openPair(t)
+		return r, adminOf(t, r), sink, src
+	}
+	t.Run("parked messages", func(t *testing.T) {
+		srv := fakestreams.New(fakestreams.Options{Version: "7.4.2", AOF: true})
+		r, adm, sink, src := open(t, srv, srv)
+		stats, err := adm.Stats(r.ctx, testTopic, testSub)
+		if err != nil {
+			t.Fatalf("Stats: %v", err)
+		}
+		if !stats.Depth.Known || stats.Depth.Value != 0 || !stats.Lag.Known {
+			t.Fatalf("Stats of an empty subscription with nothing parked: Depth %+v, Lag %+v, want a known 0",
+				stats.Depth, stats.Lag)
+		}
+		const n = 3
+		for range n {
+			if err := sink.Publish(r.ctx, &mq.Message{Topic: testTopic, Body: []byte("retry me later")}, nil); err != nil {
+				t.Fatalf("Publish: %v", err)
+			}
+		}
+		for range n {
+			d := fetchOne(t, r.ctx, src)
+			if err := src.Settler().Nack(r.ctx, &d, mq.NackOptions{Action: mq.NackActionRequeue, Delay: time.Hour}); err != nil {
+				t.Fatalf("Nack with a delay: %v", err)
+			}
+		}
+		stats, err = adm.Stats(r.ctx, testTopic, testSub)
+		if err != nil {
+			t.Fatalf("Stats: %v", err)
+		}
+		if stats.Depth.Known || stats.Lag.Known {
+			t.Errorf("%d messages parked for a delayed redelivery: Depth %+v, Lag %+v, want both unknown",
+				n, stats.Depth, stats.Lag)
+		}
+		if !stats.InFlight.Known || stats.InFlight.Value != 0 {
+			t.Errorf("InFlight %+v, want a known 0: a parked message has been settled", stats.InFlight)
+		}
+	})
+	t.Run("ZCARD refused by the ACL", func(t *testing.T) {
+		srv := fakestreams.New(fakestreams.Options{Version: "7.4.2", AOF: true})
+		r, adm, _, _ := open(t, zcardRefused{srv}, srv)
+		stats, err := adm.Stats(r.ctx, testTopic, testSub)
+		if err != nil {
+			t.Fatalf("Stats: %v", err)
+		}
+		if stats.Depth.Known || stats.Lag.Known || !stats.InFlight.Known {
+			t.Errorf("a server that will not say whether anything is parked: Depth %+v, Lag %+v, InFlight %+v, "+
+				"want Depth and Lag unknown and InFlight known", stats.Depth, stats.Lag, stats.InFlight)
+		}
+	})
+}
+
 // TestDeletingASubscriptionOnATopicThatIsNotThereIsSuccess.
 //
 // XGROUP DESTROY answers 0 destroyed groups for a group missing from a

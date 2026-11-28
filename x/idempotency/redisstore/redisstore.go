@@ -124,9 +124,11 @@ type Options struct {
 	// run time takes a conversion, `dsn.Secret(os.Getenv("REDIS_PASSWORD"))`.
 	Username string
 	Password dsn.Secret
-	// DB selects a logical database, which is the cheapest way to keep claim
-	// keys away from a cache that is configured to evict (see the package
-	// documentation). It is ignored by Redis Cluster, which has one.
+	// DB selects a logical database. It keeps claim keys apart from other
+	// keys, not from eviction: every database of an instance shares its
+	// memory and its maxmemory-policy (see the package documentation). A
+	// Redis Cluster has only database 0 and refuses to select any other, so
+	// on a cluster leave it at zero: [Open] with it set fails there.
 	DB int
 	// DialTimeout bounds the connection. Zero takes five seconds.
 	DialTimeout time.Duration

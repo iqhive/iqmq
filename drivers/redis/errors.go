@@ -235,6 +235,37 @@ func phrase(phrases ...string) func(error) bool {
 	})
 }
 
+// refusesCommand matches the ACL's refusal of the command name (lower case,
+// as Redis words it): Redis 7's "NOPERM User u has no permissions to run the
+// 'name' command" and 6.2's "NOPERM this user has no permissions to run the
+// 'name' command or its subcommand". It reads how the reply ends, which the
+// user's name, earlier in it, cannot change.
+func refusesCommand(name string) func(error) bool {
+	want := "to run the '" + name + "' command"
+	return reply(func(body string) bool {
+		return strings.HasPrefix(body, "NOPERM ") &&
+			(strings.HasSuffix(body, want) || strings.HasSuffix(body, want+" or its subcommand"))
+	})
+}
+
+// refusesKey matches the ACL's refusal of a key a command names: Redis 7's
+// "NOPERM No permissions to access a key" and 6.2's "NOPERM this user has no
+// permissions to access one of the keys used as arguments".
+var refusesKey = phrase("NOPERM No permissions to access a key",
+	"NOPERM this user has no permissions to access one of the keys")
+
+// unknownCommand matches the reply to a command the server does not have,
+// naming name: "unknown command 'NAME', with args beginning with: ...", or
+// with the name in backticks as older servers word it, in the case the
+// client sent it.
+func unknownCommand(name string) func(error) bool {
+	return reply(func(body string) bool {
+		rest, ok := strings.CutPrefix(body, "unknown command ")
+		return ok && len(rest) > len(name)+1 && strings.EqualFold(rest[1:1+len(name)], name) &&
+			rest[1+len(name)] == rest[0]
+	})
+}
+
 // reply is a rule matcher that asks match of the body of each server reply
 // err carries: err's own text first, then what it wraps (the context a
 // settlement adds to a reply), but not past an error that already carries a
@@ -398,4 +429,6 @@ var (
 		"iqmq/redis: the subscription has no dead-letter destination, so a Reject has nowhere to route")
 	errExtendTooLong = errcode.New(errcode.InvalidArgument,
 		"iqmq/redis: the extension is longer than the source's AckDeadline; it resets the entry's idle clock, and the reclaim sweep takes the entry back one AckDeadline after that")
+	errClusterUnread = errcode.New(errcode.InvalidConfig,
+		"iqmq/redis: the server is a Redis Cluster node, and rueidis built a single-node client for its one address, which cannot follow a redirect to another master: rueidis does that when it cannot read the cluster's slots, as when the ACL refuses this user CLUSTER SLOTS (CLUSTER SHARDS on Redis 8), so let the user run them")
 )

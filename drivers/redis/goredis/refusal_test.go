@@ -16,7 +16,9 @@ import (
 	"github.com/iqhive/iqmq/driverkit"
 	rd "github.com/iqhive/iqmq/drivers/redis"
 	"github.com/iqhive/iqmq/drivers/redis/goredis"
+	"github.com/iqhive/iqmq/internal/streams"
 	"github.com/iqhive/iqmq/internal/streams/fakestreams"
+	"github.com/iqhive/iqmq/internal/streams/respsrv"
 )
 
 // refusalRulesRelease is the first release of drivers/redis whose error table
@@ -199,4 +201,75 @@ func TestAnACLRefusalInsideAScriptIsForbidden(t *testing.T) {
 		t.Errorf("an acknowledgement refused inside its script is %v (code %v, retryable %v, ambiguous %v), "+
 			"want a definite, final CodeForbidden", err, mq.CodeOf(err), mq.IsRetryable(err), mq.IsAmbiguous(err))
 	}
+}
+
+// infoRefusalRelease is the first release of drivers/redis that opens for a
+// user the ACL refuses INFO, and refuses one it refuses XAUTOCLAIM.
+const infoRefusalRelease = "v1.1.5"
+
+// aclRefused is the in-memory server as a user the ACL refuses the commands
+// verbs meets it, every time, in Redis 7's words.
+type aclRefused struct {
+	*fakestreams.Server
+	verbs []string
+}
+
+func (s aclRefused) Do(ctx context.Context, c streams.Cmd) (streams.Value, error) {
+	for _, verb := range s.verbs {
+		if strings.EqualFold(c.Tokens[0], verb) {
+			return streams.Nil(), errors.New("NOPERM User iqmq has no permissions to run the '" +
+				strings.ToLower(verb) + "' command")
+		}
+	}
+	return s.Server.Do(ctx, c)
+}
+
+// TestAUserTheACLRefusesINFOOpens is drivers/redis's
+// TestAServerWhoseACLRefusesINFOStillOpens over go-redis: a managed Redis
+// often keeps INFO from application users, and the open then asks XAUTOCLAIM
+// instead. It returned the refusal of INFO, so such a user could not open at
+// all. A user the ACL refuses XAUTOCLAIM as well cannot run the reclaim loop,
+// and is refused as Forbidden.
+func TestAUserTheACLRefusesINFOOpens(t *testing.T) {
+	if v, old := driversRedisBefore(t, infoRefusalRelease); old {
+		t.Skipf("drivers/redis %s opens for a user the ACL refuses INFO from %s on", v, infoRefusalRelease)
+	}
+	open := func(t *testing.T, verbs ...string) (*rd.Backend, error) {
+		t.Helper()
+		fake := fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})
+		srv, err := respsrv.Serve(aclRefused{fake, verbs}, respsrv.Options{Version: "7.4.2"})
+		if err != nil {
+			t.Fatalf("respsrv.Serve: %v", err)
+		}
+		t.Cleanup(func() { _ = srv.Close() })
+		cfg := baseConfig(fake)
+		cfg.Addrs = []string{srv.Addr()}
+		return goredis.OpenBackend(t.Context(), cfg)
+	}
+	t.Run("INFO refused", func(t *testing.T) {
+		b, err := open(t, "INFO")
+		if err != nil {
+			t.Fatalf("a user the ACL refuses INFO: open = %v (code %v)", err, mq.CodeOf(err))
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		sink, err := b.OpenSink(t.Context(), mq.SinkConfig{Topic: testTopic})
+		if err != nil {
+			t.Fatalf("OpenSink: %v", err)
+		}
+		defer func() { _ = sink.Close() }()
+		if err := sink.Publish(t.Context(), &mq.Message{Topic: testTopic, Body: []byte("x")}, nil); err != nil {
+			t.Errorf("Publish: %v", err)
+		}
+	})
+	t.Run("INFO and XAUTOCLAIM refused", func(t *testing.T) {
+		b, err := open(t, "INFO", "XAUTOCLAIM")
+		if err == nil {
+			_ = b.Close()
+			t.Fatal("a user the ACL refuses XAUTOCLAIM opened a backend nothing redelivers on")
+		}
+		if mq.CodeOf(err) != mq.CodeForbidden || mq.IsRetryable(err) {
+			t.Errorf("open = %v (code %v, retryable %v), want a definite CodeForbidden",
+				err, mq.CodeOf(err), mq.IsRetryable(err))
+		}
+	})
 }

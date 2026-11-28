@@ -3,9 +3,11 @@ package redis
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/redis/rueidis"
 
@@ -17,8 +19,10 @@ import (
 // Open dials Redis and returns a client.
 //
 // It performs three pieces of I/O and creates no topology unless
-// [Config.AutoCreate] says it may: the connection, the version probe (which
-// decides three capability claims) and one SCRIPT LOAD per script. The
+// [Config.AutoCreate] says it may: the connection (with an INFO cluster, and
+// on a cluster node a CLUSTER SLOTS, when rueidis built a single-node client;
+// see clusterUnread), the version probe
+// (which decides three capability claims) and one SCRIPT LOAD per script. The
 // configuration is validated before the dial, so a typo is an immediate
 // refusal rather than a five-second timeout.
 func Open(ctx context.Context, cfg Config) (*mq.Client, error) {
@@ -49,6 +53,10 @@ func Open(ctx context.Context, cfg Config) (*mq.Client, error) {
 // rueidis offers no way to turn this off for one command, and the driver
 // cannot see the setting on a client it is handed. The client the driver
 // dials itself sets no lifetime.
+//
+// A client built with ForceSingleClient for a node of a Redis Cluster cannot
+// follow a redirect, so a command for a slot another master owns fails as a
+// definite CodeInvalidConfig.
 func OpenWithClient(ctx context.Context, client rueidis.Client, own driverkit.Ownership, cfg Config) (*mq.Client, error) {
 	b, err := BackendWithClient(ctx, client, own, cfg)
 	if err != nil {
@@ -99,13 +107,63 @@ func OpenBackend(ctx context.Context, cfg Config) (*Backend, error) {
 		return nil, b.errs.Map(mq.OpOpen, "", "", err)
 	}
 	cmder := &commander{client: client}
-	if err := b.init(ctx, cmder, client, driverkit.ClientOwned); err != nil {
+	if err = clusterUnread(ctx, cmder); err != nil {
+		err = b.errs.Map(mq.OpOpen, "", "", err)
+	} else {
+		err = b.init(ctx, cmder, client, driverkit.ClientOwned)
+	}
+	if err != nil {
 		client.Close()
 		b.health.Degraded(err)
 		b.health.Close()
 		return nil, err
 	}
 	return b, nil
+}
+
+// clusterUnread is the open's refusal of a single-node client rueidis built
+// for a Redis Cluster node, or nil.
+//
+// rueidis builds a cluster client from one address when the node answers its
+// read of the cluster's slots (CLUSTER SLOTS, or CLUSTER SHARDS on Redis 8),
+// and a single-node client, without a word, when that read fails with an
+// error naming the cluster, as an ACL's refusal of CLUSTER does (rueidis
+// v1.0.79). That client cannot follow a MOVED, so the open succeeded and every
+// topic on another master's slots failed. So a single-node client asks its
+// address INFO cluster, as drivers/redis/goredis asks it, and when the node
+// answers cluster_enabled:1 it asks CLUSTER SLOTS itself:
+//
+//   - the ACL refusing it is the reason, and the open is refused with that
+//     refusal, Forbidden, as goredis refuses the same user;
+//   - an answer means rueidis could not read the slots for a reason the
+//     driver does not see (the ACL refusing CLUSTER SHARDS, which rueidis
+//     asks on Redis 8), and the open is refused as invalid configuration;
+//   - any other failure (an unknown command, "command is not allowed") is a
+//     node that shows its slots to no client, such as a proxy that routes
+//     every command itself, and the client stays.
+//
+// A server that does not answer INFO, or a user the ACL does not let run it,
+// keeps the client too. A redirect a kept client meets fails as invalid
+// configuration ([commander.unfollowed]).
+func clusterUnread(ctx context.Context, c *commander) error {
+	if c.client.Mode() == rueidis.ClientModeCluster {
+		return nil
+	}
+	v, err := c.Do(ctx, streams.Cmd{Tokens: []string{"INFO", "cluster"}})
+	if err != nil {
+		return nil
+	}
+	if text, _ := v.Str(); !strings.Contains(text, "cluster_enabled:1") {
+		return nil
+	}
+	_, err = c.Do(ctx, streams.Cmd{Tokens: []string{"CLUSTER", "SLOTS"}})
+	switch {
+	case err == nil:
+		return errClusterUnread
+	case code("NOPERM")(err):
+		return fmt.Errorf("%w: %w", errClusterUnread, err)
+	}
+	return nil
 }
 
 // BackendWithClient is [OpenWithClient] without the client wrapper. What
@@ -223,8 +281,13 @@ func tlsOf(cfg Config) *tls.Config {
 // the same gap `drivers/nats` recorded: the SPI gives a
 // backend no hook surface, so the reconnection event a driver produces has
 // nowhere to go but the health state machine and a hook the CONFIG carried in.
+//
+// The Ready the open ends in is not a reconnection, nor is the one after the
+// Degraded a refused SCRIPT LOAD reports during it (loadScripts), so neither
+// calls the hook. Both did, and a caller counting reconnections counted one
+// for every backend it opened.
 func (b *Backend) onHealth(snap mq.HealthSnapshot) {
-	if b.cfg.Hooks.OnReconnect == nil {
+	if b.cfg.Hooks.OnReconnect == nil || !b.opened.Load() {
 		return
 	}
 	if snap.State == mq.HealthReady {
