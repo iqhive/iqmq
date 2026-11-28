@@ -3,7 +3,7 @@ module github.com/iqhive/iqmq/codec/avro
 go 1.27.3
 
 require (
-	github.com/iqhive/avro/v2 v2.37.0
+	github.com/iqhive/avro/v2 v2.37.1
 	github.com/iqhive/iqmq v1.1.4
 )
 
