@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/go-amqp"
+	"github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	amq "github.com/iqhive/iqmq/drivers/activemq"

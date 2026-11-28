@@ -7,7 +7,7 @@ import (
 	"github.com/iqhive/iqmq/internal/activemq"
 )
 
-// amqp10 is the AMQP 1.0 arm, over `github.com/Azure/go-amqp`,
+// amqp10 is the AMQP 1.0 arm, over `github.com/iqhive/go-amqp`,
 // and the reference kind.
 //
 // It is the default because criterion is read on feature
@@ -246,7 +246,7 @@ func (p amqp10) Support(b activemq.Broker, f mq.Feature) mq.Support {
 	// SOURCE filter, and `go-amqp` does not expose one.
 	case mq.FeatureServerFilter:
 		return unsupportedBecause(
-			"an AMQP 1.0 subscription filter is a filter-set on the link's source, which github.com/Azure/go-amqp does not expose; the STOMP arm's `selector` header is what this driver pair has instead, and it works on Classic only",
+			"an AMQP 1.0 subscription filter is a filter-set on the link's source, which github.com/iqhive/go-amqp does not expose; the STOMP arm's `selector` header is what this driver pair has instead, and it works on Classic only",
 		)
 
 	// --- The rest.

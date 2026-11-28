@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/drivers/amqp10/internal/client"

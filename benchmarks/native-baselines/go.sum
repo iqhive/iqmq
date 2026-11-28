@@ -19,8 +19,6 @@ github.com/AdaLogics/go-fuzz-headers v0.0.0-20240806141605-e8a1dd7889d6 h1:He8af
 github.com/AdaLogics/go-fuzz-headers v0.0.0-20240806141605-e8a1dd7889d6/go.mod h1:8o94RPi1/7XTJvwPpRSzSUedZrtlirdB3r9Z20bi2f8=
 github.com/AthenZ/athenz v1.12.51 h1:ZUevJT9XaVg5BQ5G0dhDnCvfgubXd1aoYeeU2GuBFzY=
 github.com/AthenZ/athenz v1.12.51/go.mod h1:7dbXwnU3J+HTQgTVoWl3aAmLdtNeI7HIFYQtAsJl8Hs=
-github.com/Azure/go-amqp v1.7.0 h1:9VlH/LEWr386XWWJRNON0eslFqSClYBXP4HewvIqkDQ=
-github.com/Azure/go-amqp v1.7.0/go.mod h1:pCJaHsvRlmmFUpxyQbh2qPkUFqYJeRBTqJSHKJadvPg=
 github.com/Azure/go-ansiterm v0.0.0-20261013165250-51075c6ea6bc h1:58s5YzGPNAP7+e1uemaL0ax/NPSeJOHdRpRIowd+JDk=
 github.com/Azure/go-ansiterm v0.0.0-20261013165250-51075c6ea6bc/go.mod h1:DMNF6Kxv+EcuUvVuNkvC3f+BjEEmc/Fn9aU+qiD8zpU=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
@@ -181,6 +179,8 @@ github.com/hashicorp/go-uuid v1.0.2/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/b
 github.com/hashicorp/go-uuid v1.0.3/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
 github.com/hashicorp/go-uuid v1.0.4 h1:ZrN80XjMzpRYk+2FxMDy2A2zz0d5QjJ7GMFSkZLj12A=
 github.com/hashicorp/go-uuid v1.0.4/go.mod h1:x2Ds7vSkQ2n/yQj8Synnxmt0zt1l26uCAjxIhChisLU=
+github.com/iqhive/go-amqp v1.8.0 h1:T7o6FNrNqCuX06Sz3rHIiCx2e2jlpNdpN+riQQMxylc=
+github.com/iqhive/go-amqp v1.8.0/go.mod h1:GJqBoEIfKXnzxWLTQfmnG5wRxLacc0YZZZmcmT1OzuY=
 github.com/iqhive/go-nsq v1.2.0 h1:1LtIlfs436u+wuzcnzH3UUF8cLmWh87drMxNbfj9H3s=
 github.com/iqhive/go-nsq v1.2.0/go.mod h1:lEdjwACdbvBwUr5YIlye6FDsgvxrP6f/NO8wyS39vq4=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=

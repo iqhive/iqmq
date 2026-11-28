@@ -5,7 +5,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
@@ -1148,7 +1148,7 @@ func decodeMaps(dst *mq.Message, src *amqp.Message, p Profile) (lossy int) {
 // annotationKey renders an annotation's key as a header name.
 //
 // An AMQP annotation key is a symbol or a ulong, and go-amqp decodes a symbol
-// into either [github.com/Azure/go-amqp.Symbol] or a string depending on how
+// into either [github.com/iqhive/go-amqp.Symbol] or a string depending on how
 // the peer encoded it, so both are accepted. A ulong key is legal and has no
 // portable name.
 func annotationKey(k any) (string, bool) {

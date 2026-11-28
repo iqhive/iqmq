@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Azure/go-amqp"
+	"github.com/iqhive/go-amqp"
 )
 
 // FuzzFakePeer holds the scripted peer to the invariants every critical test in

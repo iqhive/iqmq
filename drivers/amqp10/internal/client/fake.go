@@ -5,7 +5,7 @@ import (
 	"errors"
 	"sync"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 )
 
 // Compile-time proof that the fake is a complete implementation of the seam and

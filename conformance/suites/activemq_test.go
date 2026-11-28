@@ -34,7 +34,7 @@ const activemqPrefix = "iqmq."
 // It is not the image's default, and the reason is a failure worth
 // reading: the default is `artemis`, which is also this driver's PROFILE NAME,
 // so `secrets/redaction` failed on `DriverInfo` -- the string
-// "activemq artemis github.com/Azure/go-amqp v1.7.0 2.44.0" contains the
+// "activemq artemis github.com/iqhive/go-amqp v1.8.0 2.44.0" contains the
 // credential. Nothing leaked and the check was right anyway: a password that
 // is a word the driver says about itself cannot be told from one it leaked,
 // and a deployment using it cannot audit its own logs.

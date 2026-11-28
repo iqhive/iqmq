@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/Azure/go-amqp"
+	"github.com/iqhive/go-amqp"
 
 	"github.com/iqhive/iqmq/drivers/amqp10/internal/client"
 	"github.com/iqhive/iqmq/internal/errcode"

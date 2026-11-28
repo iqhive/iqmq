@@ -11,7 +11,7 @@ import (
 //
 // go-amqp does not reconnect. It has no reconnect option, no retry policy and
 // no re-attach: a connection whose TCP stream dies closes
-// [github.com/Azure/go-amqp.Conn.Done], every session and link on it starts
+// [github.com/iqhive/go-amqp.Conn.Done], every session and link on it starts
 // failing, and that is the end of it. So this core genuinely owns the dial loop
 // — which is what [github.com/iqhive/iqmq/driverkit.Reconnector] was designed
 // for and, as recorded in the maintenance notes, what no real client library had

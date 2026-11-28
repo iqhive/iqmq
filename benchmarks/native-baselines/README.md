@@ -29,7 +29,7 @@ nativebench/ shared shape: sizes, ops, names, session interface, registry, facts
 | `rueidis` | rueidis | redis | redis |
 | `goredis` | go-redis/v9 | redis | redis |
 | `amqp091` | amqp091-go | rabbitmq | rabbitmq |
-| `goamqp` | Azure/go-amqp | artemis | activemq |
+| `goamqp` | iqhive/go-amqp | artemis | activemq |
 | `pubsub` | cloud.google.com/go/pubsub/v2 | pubsub emulator | gcppubsub |
 | `sqs` | aws-sdk-go-v2 service/sqs | elasticmq | sqs |
 | `pulsar` | pulsar-client-go | pulsar | pulsar |

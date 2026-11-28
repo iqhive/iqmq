@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	rmq10 "github.com/iqhive/iqmq/drivers/rabbitmq/amqp10"

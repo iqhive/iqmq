@@ -1,7 +1,7 @@
 package amqp10
 
 import (
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 
 	"github.com/iqhive/iqmq/internal/errcode"
 )
@@ -76,7 +76,7 @@ type ConsumerOptions struct {
 	// ConsumerConfig can name a topic and a subscription, and a selector is
 	// the broker's own expression language.
 	//
-	// [github.com/Azure/go-amqp.NewSelectorFilter] builds the standard
+	// [github.com/iqhive/go-amqp.NewSelectorFilter] builds the standard
 	// `apache.org:selector-filter:string`, which both Artemis and RabbitMQ 4
 	// understand. A peer that cannot honour a filter DETACHES the link, so a
 	// filter this broker does not have is a refusal at the first fetch rather

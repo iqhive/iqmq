@@ -3,7 +3,7 @@ package amqp10
 import (
 	"errors"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
@@ -15,11 +15,11 @@ import (
 // # What the rules are driven by
 //
 // Every predicate below matches a value go-amqp really produces: an
-// [github.com/Azure/go-amqp.Error] carrying one of the protocol's own condition
+// [github.com/iqhive/go-amqp.Error] carrying one of the protocol's own condition
 // symbols, or one of the three transport wrappers
-// ([github.com/Azure/go-amqp.ConnError],
-// [github.com/Azure/go-amqp.SessionError],
-// [github.com/Azure/go-amqp.LinkError]). Not one of them matches a string.
+// ([github.com/iqhive/go-amqp.ConnError],
+// [github.com/iqhive/go-amqp.SessionError],
+// [github.com/iqhive/go-amqp.LinkError]). Not one of them matches a string.
 //
 // # Order
 //
@@ -389,7 +389,7 @@ func IsTransportGone(err error) bool { return isTransportGone(err) }
 //
 // It exists because the three non-accepting outcomes are three different
 // answers and a caller acts on the difference, which a bare error string would
-// lose. The peer's own [github.com/Azure/go-amqp.Error] stays underneath for
+// lose. The peer's own [github.com/iqhive/go-amqp.Error] stays underneath for
 // errors.As, so a rejection's condition is still the thing this core's rule
 // table classifies on.
 type OutcomeError struct {

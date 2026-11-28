@@ -75,7 +75,7 @@ func Clients() []Client {
 			Confirmation: "publisher confirm (basic.ack) on a durable quorum queue",
 		},
 		{
-			Slug: "goamqp", Module: "github.com/Azure/go-amqp", Version: "v1.7.0",
+			Slug: "goamqp", Module: "github.com/iqhive/go-amqp", Version: "v1.8.0",
 			Broker: "artemis", Driver: "activemq",
 			Confirmation: "AMQP 1.0 settled disposition from the broker (Sender.Send)",
 		},

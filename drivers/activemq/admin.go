@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Azure/go-amqp"
+	"github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	core "github.com/iqhive/iqmq/drivers/amqp10"

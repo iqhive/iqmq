@@ -39,7 +39,6 @@ require (
 	cloud.google.com/go/pubsub/v2 v2.8.0 // indirect
 	dario.cat/mergo v1.0.2 // indirect
 	github.com/AthenZ/athenz v1.12.51 // indirect
-	github.com/Azure/go-amqp v1.7.0 // indirect
 	github.com/Azure/go-ansiterm v0.0.0-20261013165250-51075c6ea6bc // indirect
 	github.com/DataDog/zstd v1.5.7 // indirect
 	github.com/Microsoft/go-winio v0.6.4 // indirect
@@ -85,6 +84,7 @@ require (
 	github.com/googleapis/gax-go/v2 v2.27.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.33.0 // indirect
 	github.com/hamba/avro/v2 v2.31.0 // indirect
+	github.com/iqhive/go-amqp v1.8.0 // indirect
 	github.com/iqhive/go-nsq v1.2.0 // indirect
 	github.com/iqhive/iqmq/drivers/amqp10 v1.1.4 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect

@@ -9,7 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/dsn"
@@ -26,12 +26,12 @@ const CoreName = "iqmq/amqp10"
 // wraps, which the specification asks a driver to report.
 const (
 	// ClientModule is the go-amqp module path.
-	ClientModule = "github.com/Azure/go-amqp"
+	ClientModule = "github.com/iqhive/go-amqp"
 	// ClientVersion is the version this core is built and tested against. It
 	// is a constant rather than a build-info lookup because a driver's own
 	// report must not depend on whether it was built with module
 	// information.
-	ClientVersion = "v1.7.0"
+	ClientVersion = "v1.8.0"
 )
 
 // DefaultPort is the port an address that names none is dialled on: 5672 for

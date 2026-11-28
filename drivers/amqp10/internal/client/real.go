@@ -3,7 +3,7 @@ package client
 import (
 	"context"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 )
 
 // Compile-time proof that go-amqp satisfies the seam. Asserting it here is what

@@ -8,7 +8,7 @@
 // It is SHARED because there are two RabbitMQ drivers: `drivers/rabbitmq`
 // speaks AMQP 0-9-1 through github.com/rabbitmq/amqp091-go and
 // `drivers/rabbitmq/amqp10` speaks AMQP 1.0 through `drivers/amqp10` over
-// github.com/Azure/go-amqp (the driver documentation). A caller
+// github.com/iqhive/go-amqp (the driver documentation). A caller
 // who moves between them must find the same exchange, the same quorum queue
 // and the same dead-letter route, or the two profiles are two topologies
 // wearing one name — so the naming lives once, here, and neither driver owns

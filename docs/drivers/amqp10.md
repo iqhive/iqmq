@@ -20,7 +20,29 @@ wire.
 
 | Client | Pinned version | What it gives |
 |---|---|---|
-| github.com/Azure/go-amqp | see `drivers/amqp10/go.mod` | connection, session, sender and receiver links, dispositions, manual credit |
+| github.com/iqhive/go-amqp | see `drivers/amqp10/go.mod` | connection, session, sender and receiver links, dispositions, manual credit |
+
+The client is iqhive's fork of github.com/Azure/go-amqp, under its own module
+path. Its v1.8.0 is upstream's main at 50f41d0 plus one fix: upstream's
+v1.7.0, the latest release, stores a decoded map key in a Go map without
+checking that Go can hash it, so a message whose annotations, footer or body
+map has a list, a binary, or a described type holding one as a key panicked in
+the client's receiver goroutine, which no caller can recover, and one such
+message from any producer the broker relays ended the consumer's process. The
+fork refuses such a key as a decoding error, which closes the link. The fix is
+offered upstream (Azure/go-amqp#390), and the driver moves back to upstream once
+a release carries it.
+
+Upstream's main also brings three changes v1.7.0 did not have. A received frame
+larger than the connection's `Config.MaxFrameSize` (64 KiB by default) is a
+connection error; a conforming peer never sends one, and a large message still
+arrives split across frames of that size. A value nested more than 64 levels
+deep (lists, maps, arrays, described types) is a decoding error, which closes
+the link, where it used to be decoded however deep it went. And a receiver's
+own message size limit is kept when the peer advertises none, which changes
+nothing here, since the driver sets none. A delivery go-amqp cannot decode,
+for either reason or for an unhashable key, is given back by the link's close
+and offered again; this driver never sees it to settle it.
 
 The native baseline for AMQP 1.0 lives with the profile that has a broker to
 measure against; this module measures the protocol mapping, which is variant

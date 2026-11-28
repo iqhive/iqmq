@@ -6,8 +6,8 @@
 // needs of a client library is six things — dial, session, sender, receiver,
 // disposition, close — and naming exactly those is what lets [Fake] be a
 // complete implementation rather than a stub with holes in it. The types that
-// cross the boundary are go-amqp's own ([github.com/Azure/go-amqp.Message],
-// [github.com/Azure/go-amqp.DeliveryState], the option structs and the error
+// cross the boundary are go-amqp's own ([github.com/iqhive/go-amqp.Message],
+// [github.com/iqhive/go-amqp.DeliveryState], the option structs and the error
 // types), because re-declaring them would mean maintaining a second copy of the
 // protocol's data model and would stop the driver's error table from being
 // driven by the values the client library really produces — which is increment
@@ -38,7 +38,7 @@ package client
 import (
 	"context"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 )
 
 // Dialer establishes connections. It is the one seam the driver's dial loop

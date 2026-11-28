@@ -53,7 +53,7 @@ two unrelated drivers.
 | `github.com/go-stomp/stomp/v3` | **v3.2.0** | the `RECEIPT` frame answering a `SEND` frame's `receipt` header |
 
 There is no native baseline for this client: `benchmarks/native-baselines/`
-measures `github.com/Azure/go-amqp` against the harness's `artemis` image, and a
+measures `github.com/iqhive/go-amqp` against the harness's `artemis` image, and a
 number taken from it is not comparable with this arm's, because the
 confirmation boundary is reached by a different mechanism. The specification's own
 benchmark measures what *is* honestly comparable without a broker — the cost of

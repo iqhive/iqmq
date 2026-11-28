@@ -14,11 +14,11 @@ import (
 // # Automatic and manual credit, and which this driver uses
 //
 // go-amqp offers two modes. With AUTOMATIC credit
-// ([github.com/Azure/go-amqp.ReceiverOptions.Credit] set to a positive number)
+// ([github.com/iqhive/go-amqp.ReceiverOptions.Credit] set to a positive number)
 // the library issues that much on attach and re-issues as messages are SETTLED,
 // counting settlement itself; the driver never writes a flow frame. With MANUAL
 // credit (Credit set to -1) the library issues nothing and
-// [github.com/Azure/go-amqp.Receiver.IssueCredit] and DrainCredit are the
+// [github.com/iqhive/go-amqp.Receiver.IssueCredit] and DrainCredit are the
 // driver's.
 //
 // This driver uses MANUAL credit, and the reason is the sticky unknown

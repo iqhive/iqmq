@@ -32,7 +32,7 @@ the settlement boundary it measures as well.
 
 | Baseline | Client | Pinned version | Confirmation boundary |
 |---|---|---|---|
-| `goamqp` | github.com/Azure/go-amqp | `github.com/Azure/go-amqp@v1.7.0` | AMQP 1.0 settled disposition from the broker (Sender.Send) |
+| `goamqp` | github.com/iqhive/go-amqp | `github.com/iqhive/go-amqp@v1.8.0` | AMQP 1.0 settled disposition from the broker (Sender.Send) |
 
 The configured harness images are
 **`apache/activemq-artemis:2.44.0-alpine`** and
@@ -65,7 +65,7 @@ Checked while building the native baselines and then re-checked against the
 pinned containers; re-verify when a pin moves. Three of the rows below changed
 when the measurements came in — see "What the measurements changed" underneath.
 
-- **Clients.** github.com/Azure/go-amqp is an actively maintained MIT-licensed AMQP 1.0 client and is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
+- **Clients.** github.com/iqhive/go-amqp, a fork of the actively maintained MIT-licensed AMQP 1.0 client github.com/Azure/go-amqp carrying one decoding fix, is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
   _Verified against: go-amqp v1.7.0 README.md and LICENSE; internal/activemq/protocol/stomp.go's measured FeatureServerFilter row._
 - **Routing type.** Artemis decides the routing type of an auto-created address from the link's capabilities: a sender or receiver that declares the "queue" capability gets an ANYCAST address and queue, and without it the broker falls back to its default-address-routing-type. That is how the goamqp baseline gets a queue to measure and it is not how this driver works: this driver creates no topology at all, expects auto-creation to be off, and states the routing type explicitly, because a multicast address with a durable queue per subscription is what fan-out needs and an anycast address is not.
   _Verified against: Artemis AMQP documentation; verified by the goamqp baseline's link options; drivers/activemq/admin.go's queueConfiguration._

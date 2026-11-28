@@ -118,7 +118,7 @@ func Facts() []Fact {
 		// ---- RabbitMQ --------------------------------------------------
 		{
 			Driver: "rabbitmq", Subject: "client",
-			Claim:  "github.com/rabbitmq/amqp091-go is the AMQP 0-9-1 client maintained by the RabbitMQ core team, and it is the client the baseline measures; RabbitMQ 4 also speaks AMQP 1.0 natively, for which github.com/Azure/go-amqp is the Go client.",
+			Claim:  "github.com/rabbitmq/amqp091-go is the AMQP 0-9-1 client maintained by the RabbitMQ core team, and it is the client the baseline measures; RabbitMQ 4 also speaks AMQP 1.0 natively, for which github.com/iqhive/go-amqp (a fork of github.com/Azure/go-amqp) is the Go client.",
 			Source: "amqp091-go v1.14.0 README.md; RabbitMQ 4 release notes",
 		},
 		{
@@ -134,7 +134,7 @@ func Facts() []Fact {
 
 		{
 			Driver: "activemq", Subject: "clients",
-			Claim:  "github.com/Azure/go-amqp is an actively maintained MIT-licensed AMQP 1.0 client and is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.",
+			Claim:  "github.com/iqhive/go-amqp, a fork of the actively maintained MIT-licensed AMQP 1.0 client github.com/Azure/go-amqp carrying one decoding fix, is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.",
 			Source: "go-amqp v1.7.0 README.md and LICENSE; internal/activemq/protocol/stomp.go's measured FeatureServerFilter row",
 		},
 		{

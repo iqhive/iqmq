@@ -1,4 +1,4 @@
-// Package goamqp measures github.com/Azure/go-amqp (AMQP 1.0) against the
+// Package goamqp measures github.com/iqhive/go-amqp (AMQP 1.0) against the
 // ActiveMQ Artemis container. It is the client the ActiveMQ driver will use
 // for Artemis and for ActiveMQ Classic's AMQP transport.
 //
@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	amqp "github.com/Azure/go-amqp"
+	amqp "github.com/iqhive/go-amqp"
 
 	"github.com/iqhive/iqmq/conformance/harness"
 

@@ -3,7 +3,7 @@ module github.com/iqhive/iqmq/drivers/amqp10
 go 1.27.3
 
 require (
-	github.com/Azure/go-amqp v1.7.0
+	github.com/iqhive/go-amqp v1.8.0
 	github.com/iqhive/iqmq v1.1.4
 	go.uber.org/goleak v1.3.0
 )

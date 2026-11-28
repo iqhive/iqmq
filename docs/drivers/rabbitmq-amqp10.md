@@ -13,7 +13,7 @@ gotchas" is why.
 ## Client & version policy
 
 The profile is built on `drivers/amqp10`, the shared AMQP 1.0 core, which wraps
-`github.com/Azure/go-amqp`. It has no native baseline of its own yet: the
+`github.com/iqhive/go-amqp`. It has no native baseline of its own yet: the
 `amqp091` baseline in `benchmarks/native-baselines/` measures the other
 protocol's client against the harness's `rabbitmq` image, and a number taken
 from it is not comparable with this profile's, because the confirmation
@@ -21,7 +21,7 @@ boundary is reached by a different mechanism.
 
 | Baseline | Client | Pinned version | Confirmation boundary |
 |---|---|---|---|
-| (none yet) | github.com/Azure/go-amqp | `github.com/Azure/go-amqp@v1.7.0` | would be: the peer's `accepted` disposition on a durable quorum queue |
+| (none yet) | github.com/iqhive/go-amqp | `github.com/iqhive/go-amqp@v1.8.0` | would be: the peer's `accepted` disposition on a durable quorum queue |
 
 **The version gate is this driver's headline behaviour.** `Open` refuses a
 broker that reports anything below **RabbitMQ 4.0** with `mq.ErrUnsupported`

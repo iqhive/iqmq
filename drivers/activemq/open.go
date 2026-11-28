@@ -3,7 +3,7 @@ package activemq
 import (
 	"context"
 
-	"github.com/Azure/go-amqp"
+	"github.com/iqhive/go-amqp"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
