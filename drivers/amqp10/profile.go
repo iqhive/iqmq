@@ -268,8 +268,9 @@ type Profile struct {
 	// caller's one is refused before any I/O with CodeInvalidArgument under
 	// MetadataNativeStrict, makes MetadataAdaptive carry the message in the
 	// envelope, and is dropped and counted under MetadataLenientDrop; and a
-	// delivery's own is left out of the headers it decodes to, in every mode.
-	// It is never asked about a name under the reserved iqmq- prefix, which is
+	// delivery's own is left out of the headers it decodes to, in every mode,
+	// and out of the copy a Reject publishes to DeadLetterAddress. It is
+	// never asked about a name under the reserved iqmq- prefix, which is
 	// this driver's own.
 	BrokerHeader func(key string) bool
 
@@ -665,8 +666,11 @@ type Facts struct {
 	// advertises no MaxMessageBytes. A test that builds facts of its own may
 	// set it.
 	MaxMessageBytes uint64
-	// Address is the address the probe link attached to, which is what a
-	// profile's own naming produced.
+	// Address is an address a profile's own naming produced, and empty
+	// means none. The core leaves it empty: it attaches no probe link, and
+	// the facts are read from the connection's OPEN before any link, so a
+	// profile hook that reads the facts (CheckBroker, Capabilities)
+	// sees it empty. A test that builds facts of its own may set it.
 	Address string
 }
 

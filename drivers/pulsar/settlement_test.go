@@ -785,3 +785,97 @@ func TestSettlingAnotherSourcesDeliveryIsRefused(t *testing.T) {
 		t.Fatalf("Ack: %v", err)
 	}
 }
+
+// answeringClient is a client whose consumers' AckID answers answer, once the
+// model broker has applied the acknowledgement when apply is set, and does
+// what it was asked while answer is nil.
+type answeringClient struct {
+	pulsarapi.Client
+	apply  bool
+	answer error
+}
+
+func (c *answeringClient) Subscribe(o pulsar.ConsumerOptions) (pulsar.Consumer, error) {
+	cons, err := c.Client.Subscribe(o)
+	if err != nil {
+		return nil, err
+	}
+	return &answeringConsumer{Consumer: cons, c: c}, nil
+}
+
+type answeringConsumer struct {
+	pulsar.Consumer
+	c *answeringClient
+}
+
+func (s *answeringConsumer) AckID(id pulsar.MessageID) error {
+	if s.c.answer == nil {
+		return s.Consumer.AckID(id)
+	}
+	if s.c.apply {
+		if err := s.Consumer.AckID(id); err != nil {
+			return err
+		}
+	}
+	return s.c.answer
+}
+
+// TestAnAcknowledgementWhoseAnswerIsLostIsUnknown: under
+// Config.AckWithResponse pulsar-client-go writes the acknowledgement and waits
+// for the broker's answer, and an answer that does not come is a plain
+// "request timed out", or "connection closed" when the connection goes first,
+// with no result code. Neither matched a rule, so the settlement was a
+// definite CodeUnknown and the delivery was made active again, although the
+// broker may have applied it: against Pulsar 4.2.4, paused during the wait, it
+// had, and a new consumer was redelivered only the message never acknowledged.
+// Such a failure is ErrSettlementUnknown, and a second settlement of the
+// delivery is refused the same way. A refusal the client makes before writing
+// (a closed consumer) and one the broker answers stay definite and leave the
+// delivery settleable.
+func TestAnAcknowledgementWhoseAnswerIsLostIsUnknown(t *testing.T) {
+	const topic = "persistent://public/default/lost"
+	for _, tc := range []struct {
+		name    string
+		answer  error
+		applied bool
+	}{
+		{"the answer timed out", errors.New("request timed out"), true},
+		{"the connection closed before the answer", errors.New("connection closed"), true},
+		{"the broker refused it", errors.New("ack response error: ConsumerNotFound: Consumer not found"), false},
+		{"the consumer had closed", errors.New("consumer state is closed"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := pulsarfake.New()
+			cl := &answeringClient{Client: server.Client()}
+			cfg := rigConfig(server)
+			cfg.AckWithResponse = true
+			b, err := pd.BackendWithClient(context.Background(), cl, driverkit.ClientOwned, cfg)
+			if err != nil {
+				t.Fatalf("BackendWithClient: %v", err)
+			}
+			t.Cleanup(func() { _ = b.Close() })
+			snk := sinkOf(t, b, "lost", mq.MetadataNativeStrict)
+			src := sourceOf(t, b, "lost", "workers", mq.MetadataNativeStrict, 4)
+			publish(t, snk, &mq.Message{Body: []byte("x")})
+			d := fetchOne(t, src)
+			cl.apply, cl.answer = tc.applied, tc.answer
+			err = src.Settler().Ack(context.Background(), &d)
+			if got := server.Stats(topic, "workers").Acked; (got == 1) != tc.applied {
+				t.Fatalf("the model broker acknowledged %d message(s); the case says applied=%v", got, tc.applied)
+			}
+			if mq.IsAmbiguous(err) != tc.applied || errors.Is(err, mq.ErrSettlementUnknown) != tc.applied {
+				t.Errorf("an Ack answered %q = %v (code %v, ambiguous %v), want unknown=%v", tc.answer, err, mq.CodeOf(err),
+					mq.IsAmbiguous(err), tc.applied)
+			}
+			cl.answer = nil
+			again := src.Settler().Ack(context.Background(), &d)
+			switch {
+			case tc.applied && !errors.Is(again, mq.ErrSettlementUnknown):
+				t.Errorf("a second Ack after the unknown one = %v (code %v), want ErrSettlementUnknown: the broker "+
+					"may hold the first", again, mq.CodeOf(again))
+			case !tc.applied && again != nil:
+				t.Errorf("a second Ack after the definite refusal = %v, want it settled", again)
+			}
+		})
+	}
+}

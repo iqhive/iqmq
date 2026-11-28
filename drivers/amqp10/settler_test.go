@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	amqp "github.com/Azure/go-amqp"
 
@@ -601,6 +603,123 @@ func TestSettlerDeadLetterCopyDropsTheDedupAndDelayKeys(t *testing.T) {
 	}
 	if got := m.ApplicationProperties[p.Dedup.Key]; got != "order-42" {
 		t.Errorf("building the copy changed the delivery's own %s to %v", p.Dedup.Key, got)
+	}
+}
+
+// TestANackReasonThatIsNotUTF8IsCleaned: NackOptions.Reason goes on the wire as
+// AMQP strings, the rejection's error description and the dead-letter copy's
+// AnnotationDeadLetterReason. go-amqp encodes a disposition inside the
+// connection's writer, where a string that is not UTF-8 ends the connection:
+// against Artemis 2.44.0 a Nack(drop) with such a reason failed LeaseLost, the
+// other delivery on the link was lost, and the client reconnected. A copy with
+// such an annotation failed to marshal, and the Nack failed on every retry. The
+// reason is diagnostics, so the settler cleans it, as the root's dead-letter
+// route cleans its own, and every path writes valid UTF-8 the library can
+// encode.
+func TestANackReasonThatIsNotUTF8IsCleaned(t *testing.T) {
+	const reason, cleaned = "bad \xff reason", "bad \uFFFD reason"
+	described := func(t *testing.T, e *amqp.Error) {
+		t.Helper()
+		if e == nil || !utf8.ValidString(e.Description) || !strings.HasSuffix(e.Description, ": "+cleaned) {
+			t.Errorf("the rejection's error is %+v, want a valid UTF-8 description ending %q", e, cleaned)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		action mq.NackAction
+	}{
+		{"Nack(drop)", mq.NackActionDrop},
+		{"Nack(deadletter) by the broker's own policy", mq.NackActionDeadLetter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := open(t, testProfile(), aq.Config{})
+			src := f.source(mq.SourceConfig{Prefetch: 2})
+			rcv, d := deliverAndFetch(t, f, src, "tag-1", "x")
+			if err := src.Settler().Nack(context.Background(), &d, mq.NackOptions{Action: tc.action, Reason: reason}); err != nil {
+				t.Fatalf("Nack: %v", err)
+			}
+			disps := rcv.Dispositions()
+			if len(disps) != 1 {
+				t.Fatalf("the peer received %+v, want one rejection", disps)
+			}
+			described(t, disps[0].Disposition.Error)
+		})
+	}
+	t.Run("Nack(deadletter) to the profile's address", func(t *testing.T) {
+		p := testProfile()
+		p.DeadLetterAddress = func(topic, sub string) (string, error) { return "DLQ." + topic, nil }
+		f := open(t, p, aq.Config{})
+		src := f.source(mq.SourceConfig{Prefetch: 2})
+		rcv, d := deliverAndFetch(t, f, src, "tag-1", "x")
+		if err := src.Settler().Nack(context.Background(), &d, mq.NackOptions{Action: mq.NackActionDeadLetter, Reason: reason}); err != nil {
+			t.Fatalf("Nack: %v", err)
+		}
+		var sent []*amqp.Message
+		for _, s := range f.peer.LastConn().Senders() {
+			if s.Address() == "DLQ.topic" {
+				sent = append(sent, s.Sent()...)
+			}
+		}
+		if len(sent) != 1 {
+			t.Fatalf("the dead-letter address received %d message(s), want 1", len(sent))
+		}
+		if got := sent[0].Annotations[aq.AnnotationDeadLetterReason]; got != cleaned {
+			t.Errorf("the copy's reason annotation is %q, want %q", got, cleaned)
+		}
+		if _, err := sent[0].MarshalBinary(); err != nil {
+			t.Errorf("go-amqp cannot marshal the dead-letter copy: %v", err)
+		}
+		disps := rcv.Dispositions()
+		if len(disps) != 1 {
+			t.Fatalf("the peer received %+v, want one rejection after the copy", disps)
+		}
+		described(t, disps[0].Disposition.Error)
+	})
+}
+
+// TestSettlerDeadLetterCopyDropsTheBrokersOwnNames is a delivery from a
+// foreign producer that set controls the broker acts on, dead-lettered on a
+// profile whose [aq.Profile.BrokerHeader] names them.
+//
+// The decode leaves such a name out of what a caller sees, because a forwarder
+// would publish it again, and the copy is such a forwarder: it kept every
+// application property and annotation but the profile's own dedup, delay and
+// attempt keys. drivers/activemq names ActiveMQ's controls, and a broker hands
+// them back as they were published (a caller's JMSXDeliveryCount among them),
+// so the copy published them again at the dead-letter address: Classic
+// delivers a publication with JMSXDeliveryCount 5 as attempt 5, and one with
+// AMQ_SCHEDULED_REPEAT 3 four times. Every other name is the message's and
+// stays.
+func TestSettlerDeadLetterCopyDropsTheBrokersOwnNames(t *testing.T) {
+	p := testProfile()
+	p.BrokerHeader = func(k string) bool {
+		return k == "JMSXDeliveryCount" || strings.HasPrefix(k, "AMQ_SCHEDULED_") || k == "x-opt-delivery-time"
+	}
+	m := message("tag-1", "poison")
+	m.ApplicationProperties = map[string]any{
+		"JMSXDeliveryCount": int32(5), "AMQ_SCHEDULED_REPEAT": int32(3), "AMQ_SCHEDULED_PERIOD": int64(200), "tenant": "acme",
+	}
+	m.Annotations = amqp.Annotations{"x-opt-delivery-time": int64(1), "x-opt-jms-dest": int64(0)}
+	cp := deadLetteredCopy(t, p, m)
+	for _, k := range []string{"JMSXDeliveryCount", "AMQ_SCHEDULED_REPEAT", "AMQ_SCHEDULED_PERIOD"} {
+		if v, ok := cp.ApplicationProperties[k]; ok {
+			t.Errorf("the copy carries the original's %s %v, which the broker acts on again at the dead-letter address", k, v)
+		}
+	}
+	if v, ok := cp.Annotations["x-opt-delivery-time"]; ok {
+		t.Errorf("the copy carries the original's x-opt-delivery-time %v, which the broker acts on again", v)
+	}
+	if got := cp.ApplicationProperties["tenant"]; got != "acme" {
+		t.Errorf("the copy's application property tenant is %v, want the original's acme", got)
+	}
+	if _, ok := cp.Annotations["x-opt-jms-dest"]; !ok {
+		t.Errorf("the copy lost the annotation x-opt-jms-dest, which this profile does not name: %v", cp.Annotations)
+	}
+	if got := m.ApplicationProperties["JMSXDeliveryCount"]; got != int32(5) {
+		t.Errorf("building the copy changed the delivery's own JMSXDeliveryCount to %v", got)
+	}
+	if _, ok := m.Annotations["x-opt-delivery-time"]; !ok {
+		t.Errorf("building the copy removed the delivery's own x-opt-delivery-time")
 	}
 }
 

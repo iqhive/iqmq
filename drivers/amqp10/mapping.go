@@ -122,11 +122,10 @@ type Mapper struct {
 	profile Profile
 	mode    mq.MetadataMode
 	env     *driverkit.Envelope
-	// portable is a MetadataPortableEnvelope envelope under MetadataAdaptive
-	// on a profile with a [Profile.MaxHeaderKeyBytes] or a
-	// [Profile.BrokerHeader], and nil otherwise: the one that wraps a message
-	// with a key the profile does not carry natively, which the kit's own
-	// adaptive Wrap does not know about ([Mapper.Encode]).
+	// portable is a MetadataPortableEnvelope envelope under MetadataAdaptive,
+	// and nil otherwise: the one that wraps a message with a key the profile
+	// does not carry natively, or a reserved header no AMQP string can hold,
+	// which the kit's own adaptive Wrap does not know about ([Mapper.Encode]).
 	portable *driverkit.Envelope
 	limits   mq.Limits
 	// durable is the AMQP header's `durable` flag every publication carries.
@@ -163,7 +162,7 @@ func newMapper(p Profile, mode mq.MetadataMode, caps mq.Capabilities, durable bo
 		return nil, err
 	}
 	m := &Mapper{profile: p, mode: mode, env: env, limits: caps.Limits(), durable: durable, clock: clock}
-	if mode == mq.MetadataAdaptive && (p.MaxHeaderKeyBytes > 0 || p.BrokerHeader != nil) {
+	if mode == mq.MetadataAdaptive {
 		m.portable, err = driverkit.NewEnvelope(driverkit.EnvelopeConfig{Mode: mq.MetadataPortableEnvelope, Capabilities: caps})
 		if err != nil {
 			return nil, err
@@ -295,14 +294,16 @@ func (m *Mapper) Encode(b *Buf, src *mq.Message, o *mq.PublishOptions) (*amqp.Me
 		if err != nil {
 			return nil, err
 		}
-		if wrapped == src && m.portable != nil && m.profileKey(src) {
+		if wrapped == src && m.portable != nil && (m.profileKey(src) || utf8Reserved(src) != nil) {
 			// The kit's adaptive Wrap envelopes what the capability table
 			// says this broker cannot carry, and a key over the profile's
 			// [Profile.MaxHeaderKeyBytes], or one its [Profile.BrokerHeader]
 			// reserves, is in no table, so it hands such a message back to go
-			// natively, which would leave the key out. Nothing else is
-			// enveloped here: a message the kit hands back for another reason
-			// goes natively, as it did before the bound.
+			// natively, which would leave the key out. Nor is a reserved
+			// header whose value no AMQP string can hold, which go-amqp
+			// would refuse to marshal. Nothing else is enveloped here: a
+			// message the kit hands back for another reason goes natively,
+			// as it did before the bound.
 			if wrapped, err = m.portable.Wrap(src); err != nil {
 				return nil, err
 			}
@@ -644,6 +645,9 @@ func (m *Mapper) CheckPublish(src *mq.Message, o *mq.PublishOptions) error {
 			return errDelayTooLong
 		case o.DedupKey != "" && !m.profile.Dedup.Supported():
 			return errNoDedup
+		case !utf8.ValidString(o.DedupKey):
+			// The key goes natively in every mode, as an AMQP string.
+			return errBinaryText
 		case o.PartitionSet:
 			// AMQP 1.0 has no partitions. A message GROUP is the closest
 			// thing and it is named rather than numbered, which is what
@@ -655,6 +659,9 @@ func (m *Mapper) CheckPublish(src *mq.Message, o *mq.PublishOptions) error {
 		return mq.ErrMessageTooLarge
 	}
 	if err := src.Headers.Validate(m.limits, false); err != nil && !onlyReservedHeaders(src, err) {
+		return err
+	}
+	if err := utf8Text(src); err != nil {
 		return err
 	}
 	switch m.mode {
@@ -683,10 +690,67 @@ func (m *Mapper) CheckPublish(src *mq.Message, o *mq.PublishOptions) error {
 		// Lenient drops what it cannot carry, so the only refusals left are
 		// the ones that are not about metadata at all: a header key that is
 		// not valid UTF-8 cannot be an AMQP property name, so there is
-		// nowhere to put it and nothing to drop it in favour of.
+		// nowhere to put it and nothing to drop it in favour of. A reserved
+		// header is a property and not a header, and is refused when it
+		// cannot be one, as a malformed expiry is.
 		return m.keysValid(src)
 	}
 	return errMetadataMode
+}
+
+// utf8Text refuses a text field of src that is not valid UTF-8: the message
+// ID and the five string properties. Natively each is an AMQP string, or a
+// symbol, which is narrower, and in the envelope each is a string as well, so
+// no mode can carry one. go-amqp refuses to marshal such a string inside
+// Sender.Send, before any frame, and Publish reported its plain error as
+// CodeUnknown; the envelope's check refused it with the CodeCorruptMessage of
+// received data it cannot read. The message is the caller's.
+//
+// It runs on every publication, so text that is all ASCII, which is nearly
+// all of it, is answered by one pass that ORs the bytes together: six calls
+// of utf8.ValidString cost a NativeStrict Encode of a message with no headers
+// about 45 percent, and the pass about half that.
+func utf8Text(src *mq.Message) error {
+	p := &src.Properties
+	text := [...]string{src.ID, p.CorrelationID, p.ContentType, p.ContentEncoding, p.ReplyTo, p.CausationID}
+	var or byte
+	for _, s := range text {
+		for i := range len(s) {
+			or |= s[i]
+		}
+	}
+	if or < utf8.RuneSelf {
+		return nil
+	}
+	for _, s := range text {
+		if !utf8.ValidString(s) {
+			return errBinaryText
+		}
+	}
+	return nil
+}
+
+// textReserved reports whether a header is one of the reserved headers that
+// stand for an AMQP string property ([HeaderTo], [HeaderSubject],
+// [HeaderReplyToGroupID], [HeaderCausationID]) with a value that is not valid
+// UTF-8, which natively is what [utf8Text] refuses. The envelope carries a
+// header's value as bytes, so the envelope modes carry it.
+func textReserved(k string, v []byte) bool {
+	switch k {
+	case HeaderTo, HeaderSubject, HeaderReplyToGroupID, HeaderCausationID:
+		return !utf8.Valid(v)
+	}
+	return false
+}
+
+// utf8Reserved refuses a message with a header [textReserved] reports.
+func utf8Reserved(src *mq.Message) error {
+	for k, v := range src.Headers.All() {
+		if textReserved(k, v) {
+			return errBinaryReservedHeader
+		}
+	}
+	return nil
 }
 
 // deliverAtPastMax reports whether a DeliverAt holds a publication back further
@@ -802,9 +866,10 @@ func utf8Keys(src *mq.Message) error {
 	return nil
 }
 
-// keysValid refuses a header key no AMQP section can name.
+// keysValid refuses a header key no AMQP section can name, and a reserved
+// header whose value its string property cannot hold ([textReserved]).
 func (m *Mapper) keysValid(src *mq.Message) error {
-	for k := range src.Headers.All() {
+	for k, v := range src.Headers.All() {
 		if k == "" {
 			return errEmptyHeaderKey
 		}
@@ -813,6 +878,9 @@ func (m *Mapper) keysValid(src *mq.Message) error {
 		}
 		if hasReservedPrefix(k) && !carriedReservedHeader(k) {
 			return errReservedHeaderName
+		}
+		if textReserved(k, v) {
+			return errBinaryReservedHeader
 		}
 	}
 	return nil
@@ -823,12 +891,18 @@ func (m *Mapper) keysValid(src *mq.Message) error {
 //
 // It is the question MetadataNativeStrict answers for itself and a caller may
 // want to ask first: a message with two headers under one key, a key that is
-// not valid UTF-8, a key longer than p's [Profile.MaxHeaderKeyBytes], or one
-// p's [Profile.BrokerHeader] reserves, has no native representation on this
-// broker and needs MetadataPortableEnvelope or MetadataAdaptive.
+// not valid UTF-8, a key longer than p's [Profile.MaxHeaderKeyBytes], one p's
+// [Profile.BrokerHeader] reserves, or a reserved header standing for a string
+// property whose value is not valid UTF-8, has no native representation on
+// this broker and needs MetadataPortableEnvelope or MetadataAdaptive. A message
+// ID or a string property that is not valid UTF-8 has no representation in
+// any mode, and every mode refuses it.
 func Representable(p Profile, msg *mq.Message) error {
 	if msg == nil {
 		return errNilMessage
+	}
+	if err := utf8Text(msg); err != nil {
+		return err
 	}
 	mp := &Mapper{profile: p}
 	return mp.representable(msg)
@@ -1235,6 +1309,10 @@ var (
 		"iqmq/amqp10: the header key is a name this broker reads or writes itself (Profile.BrokerHeader), which would be acted on rather than carried; MetadataPortableEnvelope and MetadataAdaptive carry it in the envelope")
 	errBinaryHeaderKey = errcode.New(errcode.InvalidArgument,
 		"iqmq/amqp10: an AMQP application-property name is a string, so a header key that is not valid UTF-8 has nowhere to go")
+	errBinaryText = errcode.New(errcode.InvalidArgument,
+		"iqmq/amqp10: an AMQP string is UTF-8, so a message ID, correlation ID, content type, content encoding, reply-to, causation ID or de-duplication key that is not valid UTF-8 has nowhere to go")
+	errBinaryReservedHeader = errcode.New(errcode.InvalidArgument,
+		"iqmq/amqp10: the reserved header stands for an AMQP string property, which is UTF-8, and its value is not valid UTF-8; MetadataPortableEnvelope and MetadataAdaptive carry it in the envelope")
 	errReservedHeaderName = errcode.New(errcode.InvalidArgument,
 		"iqmq/amqp10: the header key uses the reserved iqmq- prefix and is not one of the names this driver maps to an AMQP property (see ReservedHeader)")
 	errBadExpiryHeader = errcode.New(errcode.InvalidArgument,

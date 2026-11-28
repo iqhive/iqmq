@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"strings"
+	"unicode/utf8"
 
 	amqp "github.com/Azure/go-amqp"
 
@@ -119,6 +121,14 @@ func (s *settler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptio
 	if err != nil {
 		return err
 	}
+	// The reason goes on the wire as AMQP strings (rejectionError, and the
+	// dead-letter copy's annotation), and go-amqp encodes a disposition
+	// inside the connection's writer, where a string that is not UTF-8 ends
+	// the connection and every link on it: one caller's diagnostic text cost
+	// every delivery the connection held, measured on Artemis 2.44.0. It is
+	// diagnostics, so it is cleaned rather than refused, as the root's own
+	// dead-letter route cleans its failure.
+	o.Reason = strings.ToValidUTF8(o.Reason, string(utf8.RuneError))
 	switch o.Action {
 	case mq.NackActionRequeue:
 		return s.finish(ctx, d, h, mq.OpNack, s.requeue(o))
@@ -458,6 +468,7 @@ func (s *Source) deadLetter(ctx context.Context, d *mq.DriverDelivery, h *held, 
 	sctx, cancel := s.b.bound(ctx)
 	defer cancel()
 	copyMsg := deadLetterCopy(h.msg, o.Reason, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
+	dropReserved(copyMsg, s.b.profile.brokerHeader)
 	rec, err := link.snd.SendWithReceipt(sctx, copyMsg, nil)
 	if err != nil {
 		s.dropDeadLetterLink(ctx, link, err)
@@ -479,6 +490,43 @@ func (s *Source) deadLetter(ctx context.Context, d *mq.DriverDelivery, h *held, 
 		Outcome: client.OutcomeRejected,
 		Error:   rejectionError(deadLetterCondition, o.Reason),
 	})
+}
+
+// dropReserved leaves out of a dead-letter copy the application properties
+// and the message annotations whose names reserved reports, which is the
+// profile's [Profile.BrokerHeader]. The decode leaves them out of what a
+// caller sees because a forwarder would publish them again, and the copy is
+// such a forwarder: a foreign producer's `JMSXDeliveryCount` or
+// `AMQ_SCHEDULED_REPEAT`, which ActiveMQ hands back as it was published, had
+// the copy delivered at the dead-letter address as a later attempt (measured
+// on Classic 6.2.0: attempt 5), or delivered there again and again. Each map
+// is cloned before its first deletion, because a copy's sections are the
+// delivery's own wherever they can be.
+func dropReserved(out *amqp.Message, reserved func(string) bool) {
+	var props map[string]any
+	for k := range out.ApplicationProperties {
+		if reserved(k) {
+			if props == nil {
+				props = maps.Clone(out.ApplicationProperties)
+			}
+			delete(props, k)
+		}
+	}
+	if props != nil {
+		out.ApplicationProperties = props
+	}
+	var annos amqp.Annotations
+	for k := range out.Annotations {
+		if name, ok := annotationKey(k); ok && reserved(name) {
+			if annos == nil {
+				annos = maps.Clone(out.Annotations)
+			}
+			delete(annos, k)
+		}
+	}
+	if annos != nil {
+		out.Annotations = annos
+	}
 }
 
 // deadLetterFailed records a dead-letter route that failed before the original

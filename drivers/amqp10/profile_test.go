@@ -218,6 +218,38 @@ func TestProfileFactsAreThePeersOwnWords(t *testing.T) {
 	}
 }
 
+// TestProfileHooksSeeFactsAddressEmpty holds Facts.Address to its doc. The
+// field was documented as "the address the probe link attached to", and the
+// core attaches no probe link: the facts are read from the connection's OPEN,
+// so every hook that reads them saw it empty, and a third-party profile that
+// trusted the doc read nothing. The doc now says the core leaves it empty, and
+// a core that starts filling it has to say so there too.
+func TestProfileHooksSeeFactsAddressEmpty(t *testing.T) {
+	p := testProfile()
+	var seen []aq.Facts
+	check, claims := p.CheckBroker, p.Capabilities
+	p.CheckBroker = func(f aq.Facts) error {
+		seen = append(seen, f)
+		if check != nil {
+			return check(f)
+		}
+		return nil
+	}
+	p.Capabilities = func(f aq.Facts) []aq.Claim {
+		seen = append(seen, f)
+		return claims(f)
+	}
+	f := open(t, p, aq.Config{})
+	if len(seen) == 0 {
+		t.Fatal("no profile hook saw the facts")
+	}
+	for _, got := range append(seen, f.b.Facts()) {
+		if got.Address != "" {
+			t.Errorf("a profile hook saw Facts.Address %q; its doc says the core leaves it empty", got.Address)
+		}
+	}
+}
+
 // TestProfileInfoNamesTheProfileAndNotTheCore holds the identity: the name a
 // caller sees is the broker-specific module's, and the client library is
 // go-amqp.

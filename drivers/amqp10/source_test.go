@@ -130,7 +130,7 @@ func TestSourceReleasesWhatItCannotDecode(t *testing.T) {
 			d.Message.Body)
 	}
 	rcv := f.receiver(budget)
-	disps := rcv.Dispositions()
+	disps := waitDispositions(t, rcv, 1)
 	if len(disps) != 1 {
 		t.Fatalf("the peer received %d disposition(s), want one for the undecodable message: %+v", len(disps), disps)
 	}
@@ -372,6 +372,145 @@ func TestAMoveToTheBackOutlivesTheFetchThatStartedIt(t *testing.T) {
 	}
 }
 
+// endsOnTake is a fetch ctx whose deadline passes the moment the receiver has
+// handed its last delivery over: Err is nil while rcv still holds one and the
+// deadline's error once it holds none, which is a deadline that falls between
+// Receive returning and the disposition being written. It reports a deadline,
+// so the driver's bound keeps it rather than adding one of its own.
+type endsOnTake struct {
+	context.Context
+	rcv  *client.FakeReceiver
+	done chan struct{}
+}
+
+func (c *endsOnTake) Deadline() (time.Time, bool) { return time.Now().Add(time.Hour), true }
+func (c *endsOnTake) Done() <-chan struct{}       { return c.done }
+func (c *endsOnTake) Err() error {
+	if c.rcv.Queued() == 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// TestAnUndecodableDeliveryIsSettledWhenItsFetchEnds: the zero rule and
+// UndecodableRejected settled the delivery under the fetch's ctx. go-amqp's
+// connection writer drops a frame whose ctx has ended, as the fake does, so a
+// fetch whose deadline passed between Receive and the disposition sent
+// nothing: the broker held the delivery acquired by a live link that had
+// already forgotten it, and offered it to nobody until the link detached. The
+// disposition is the driver's own, sent under the backend's lifetime and the
+// driver's bound, as a move to the back already was.
+func TestAnUndecodableDeliveryIsSettledWhenItsFetchEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		rule aq.UndecodableRule
+		want client.Outcome
+	}{
+		{"the zero rule", aq.UndecodableNotHere, client.OutcomeModified},
+		{"UndecodableRejected", aq.UndecodableRejected, client.OutcomeRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testProfile()
+			p.Undecodable = tc.rule
+			f := open(t, p, aq.Config{})
+			src := f.source(mq.SourceConfig{Prefetch: 4})
+			go func() { f.receiver(budget).Deliver(message("first", "readable")) }()
+			d := fetchOne(t, src, budget)
+			if err := src.Settler().Ack(context.Background(), &d); err != nil {
+				t.Fatalf("Ack: %v", err)
+			}
+			rcv := f.receiver(budget)
+			rcv.Deliver(&amqp.Message{DeliveryTag: []byte("bad"), Sequence: [][]any{{int64(1)}}})
+			ctx := &endsOnTake{Context: context.Background(), rcv: rcv, done: make(chan struct{})}
+			n, err := src.Fetch(ctx, make([]mq.DriverDelivery, 4))
+			if n != 0 || src.Undecodable() != 1 {
+				t.Fatalf("Fetch = %d, %v with %d undecodable; want the undecodable delivery taken and none handed over",
+					n, err, src.Undecodable())
+			}
+			// The first delivery's acceptance, and the give-back off the fetch.
+			disps := waitDispositions(t, rcv, 2)
+			var got []client.Dispositioned
+			for _, disp := range disps {
+				if disp.Tag == "bad" {
+					got = append(got, disp)
+				}
+			}
+			if len(got) != 1 || got[0].Disposition.Outcome != tc.want {
+				t.Fatalf("the undecodable delivery was settled %+v, want one %v: its fetch's deadline passed before "+
+					"the disposition was written, and the broker holds it acquired by this link until the link detaches",
+					got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAFetchThatGivesBackADeliveryReturnsAtItsDeadline: what a fetch gives back
+// it settles under the backend's lifetime (kp11-4), and that settlement ran on
+// the fetch's goroutine. Under ReceiverSettleSecond go-amqp waits for the
+// broker's confirming disposition, so a broker slow to answer held a Fetch
+// under a 200 ms deadline for the whole OperationTimeout (3 s here, 30 s by
+// default), where Config.OperationTimeout is never a second deadline on a
+// caller that has one. The give-back runs on a goroutine the source owns: the
+// Fetch returns at its deadline, the disposition still goes out once the
+// broker answers, and Close waits for it. The fake's HoldDispositions is
+// go-amqp under `second` while the confirmation has not come.
+func TestAFetchThatGivesBackADeliveryReturnsAtItsDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		settle aq.ReceiverSettleMode
+		rule   aq.UndecodableRule
+		want   client.Outcome
+	}{
+		{"second, the zero rule", aq.ReceiverSettleSecond, aq.UndecodableNotHere, client.OutcomeModified},
+		{"second, UndecodableRejected", aq.ReceiverSettleSecond, aq.UndecodableRejected, client.OutcomeRejected},
+		{"first, the zero rule", aq.ReceiverSettleFirst, aq.UndecodableNotHere, client.OutcomeModified},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testProfile()
+			p.Undecodable = tc.rule
+			f := open(t, p, aq.Config{ReceiverSettle: tc.settle, OperationTimeout: 3 * time.Second})
+			src := f.source(mq.SourceConfig{Prefetch: 4})
+			go func() { f.receiver(budget).Deliver(message("first", "readable")) }()
+			d := fetchOne(t, src, budget)
+			if err := src.Settler().Ack(context.Background(), &d); err != nil {
+				t.Fatalf("Ack: %v", err)
+			}
+			rcv := f.receiver(budget)
+			release := rcv.HoldDispositions()
+			defer release()
+			rcv.Deliver(&amqp.Message{DeliveryTag: []byte("bad"), Sequence: [][]any{{int64(1)}}})
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			began := time.Now()
+			n, err := src.Fetch(ctx, make([]mq.DriverDelivery, 4))
+			if took := time.Since(began); took > time.Second || n != 0 || src.Undecodable() != 1 {
+				t.Fatalf("Fetch under a 200 ms deadline that gave back an undecodable delivery = %d, %v after %v "+
+					"(undecodable %d), want none at its deadline", n, err, took.Round(time.Millisecond), src.Undecodable())
+			}
+			closed := make(chan error, 1)
+			go func() { closed <- src.Close() }()
+			select {
+			case err := <-closed:
+				t.Fatalf("Close returned (%v) while the give-back's disposition was still awaited", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			release()
+			if err := <-closed; err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			var got []client.Dispositioned
+			for _, disp := range rcv.Dispositions() {
+				if disp.Tag == "bad" {
+					got = append(got, disp)
+				}
+			}
+			if len(got) != 1 || got[0].Disposition.Outcome != tc.want {
+				t.Fatalf("the undecodable delivery was settled %+v, want one %v once the broker answered", got, tc.want)
+			}
+		})
+	}
+}
+
 // waitDispositions waits for the peer to have received n dispositions on rcv,
 // which a move to the back writes off the fetch, and returns them.
 func waitDispositions(tb testing.TB, rcv *client.FakeReceiver, n int) []client.Dispositioned {
@@ -403,7 +542,7 @@ func TestSourceRejectsWhatItCannotDecode(t *testing.T) {
 		rcv.Deliver(message("good", "readable"))
 	}()
 	d := fetchOne(t, src, budget)
-	disps := f.receiver(budget).Dispositions()
+	disps := waitDispositions(t, f.receiver(budget), 1)
 	if len(disps) != 1 || disps[0].Tag != "bad" || disps[0].Disposition.Outcome != client.OutcomeRejected {
 		t.Fatalf("the peer received %+v, want one `rejected` for the undecodable message", disps)
 	}

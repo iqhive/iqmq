@@ -687,6 +687,97 @@ func TestAKeyThatIsNotUTF8IsTheCallersMistakeInEveryMode(t *testing.T) {
 	}
 }
 
+// TestATextFieldThatIsNotUTF8IsTheCallersMistakeInEveryMode: an AMQP string
+// must be valid UTF-8, and go-amqp refuses to marshal one that is not inside
+// Sender.Send, before any frame is written. The mapping checked header keys
+// alone (kp10-5), so a message ID, a correlation ID, a reply-to, a causation
+// ID, one of the reserved headers that stand for a string property, or a
+// de-duplication key that is not UTF-8 reached go-amqp, and Publish failed
+// CodeUnknown "not a valid UTF-8 string"; under MetadataPortableEnvelope the
+// envelope's check refused it with the CodeCorruptMessage of received data it
+// cannot read. A caller who asked Representable first was told it maps. Each is
+// the caller's own message, refused with CodeInvalidArgument before any I/O.
+// The envelope carries a header value as bytes, so a reserved header goes in
+// it under the envelope modes; whatever a mode accepts, go-amqp can marshal.
+func TestATextFieldThatIsNotUTF8IsTheCallersMistakeInEveryMode(t *testing.T) {
+	const bad = "v\xff"
+	fields := []struct {
+		name string
+		set  func(m *mq.Message, o *mq.PublishOptions)
+		// header names a reserved header, which the envelope carries.
+		header bool
+	}{
+		{"ID", func(m *mq.Message, _ *mq.PublishOptions) { m.ID = bad }, false},
+		{"CorrelationID", func(m *mq.Message, _ *mq.PublishOptions) { m.Properties.CorrelationID = bad }, false},
+		{"ContentType", func(m *mq.Message, _ *mq.PublishOptions) { m.Properties.ContentType = bad }, false},
+		{"ContentEncoding", func(m *mq.Message, _ *mq.PublishOptions) { m.Properties.ContentEncoding = bad }, false},
+		{"ReplyTo", func(m *mq.Message, _ *mq.PublishOptions) { m.Properties.ReplyTo = bad }, false},
+		{"CausationID", func(m *mq.Message, _ *mq.PublishOptions) { m.Properties.CausationID = bad }, false},
+		{"DedupKey", func(_ *mq.Message, o *mq.PublishOptions) { o.DedupKey = bad }, false},
+		{aq.HeaderTo, func(m *mq.Message, _ *mq.PublishOptions) { m.Headers.Add(aq.HeaderTo, []byte(bad)) }, true},
+		{aq.HeaderSubject, func(m *mq.Message, _ *mq.PublishOptions) { m.Headers.Add(aq.HeaderSubject, []byte(bad)) }, true},
+		{aq.HeaderReplyToGroupID, func(m *mq.Message, _ *mq.PublishOptions) { m.Headers.Add(aq.HeaderReplyToGroupID, []byte(bad)) }, true},
+		{aq.HeaderCausationID, func(m *mq.Message, _ *mq.PublishOptions) { m.Headers.Add(aq.HeaderCausationID, []byte(bad)) }, true},
+	}
+	for _, mode := range []mq.MetadataMode{
+		mq.MetadataNativeStrict, mq.MetadataLenientDrop, mq.MetadataAdaptive, mq.MetadataPortableEnvelope,
+	} {
+		for _, f := range fields {
+			m, o := &mq.Message{Body: []byte("x")}, &mq.PublishOptions{}
+			f.set(m, o)
+			out, err := mapperFor(t, mode).Encode(aq.NewBuf(), m, o)
+			carried := f.header && (mode == mq.MetadataAdaptive || mode == mq.MetadataPortableEnvelope)
+			if !carried {
+				if mq.CodeOf(err) != mq.CodeInvalidArgument {
+					t.Errorf("%v, %s not UTF-8: Encode = %v (code %v), want CodeInvalidArgument before any I/O", mode, f.name,
+						err, mq.CodeOf(err))
+				}
+				continue
+			}
+			if err != nil {
+				t.Errorf("%v, %s not UTF-8: Encode = %v, want it carried in the envelope", mode, f.name, err)
+				continue
+			}
+			if _, merr := out.MarshalBinary(); merr != nil {
+				t.Errorf("%v, %s not UTF-8: Encode accepted it and go-amqp cannot marshal it: %v", mode, f.name, merr)
+				continue
+			}
+			var got mq.Message
+			if _, err := mapperFor(t, mode).Decode(&got, out); err != nil {
+				t.Errorf("%v, %s not UTF-8: the envelope does not decode: %v", mode, f.name, err)
+				continue
+			}
+			if v, _ := got.Headers.Get(f.name); string(v) != bad {
+				t.Errorf("%v, %s not UTF-8 came back as %q", mode, f.name, v)
+			}
+		}
+	}
+	// Text that is UTF-8 and not ASCII is carried in every mode.
+	for _, mode := range []mq.MetadataMode{
+		mq.MetadataNativeStrict, mq.MetadataLenientDrop, mq.MetadataAdaptive, mq.MetadataPortableEnvelope,
+	} {
+		m := &mq.Message{Body: []byte("x"), ID: "naïve-1", Properties: mq.Properties{CorrelationID: "ünï", ReplyTo: "rëplies"}}
+		out, err := mapperFor(t, mode).Encode(aq.NewBuf(), m, nil)
+		if err != nil {
+			t.Errorf("%v, text that is UTF-8 and not ASCII: Encode = %v, want it carried", mode, err)
+			continue
+		}
+		if _, err := out.MarshalBinary(); err != nil {
+			t.Errorf("%v, text that is UTF-8 and not ASCII: go-amqp cannot marshal it: %v", mode, err)
+		}
+	}
+	for _, f := range fields {
+		m := &mq.Message{Body: []byte("x")}
+		f.set(m, &mq.PublishOptions{})
+		if f.name == "DedupKey" {
+			continue
+		}
+		if err := aq.Representable(testProfile(), m); err == nil {
+			t.Errorf("Representable says a message whose %s is not UTF-8 maps natively", f.name)
+		}
+	}
+}
+
 // TestMappingRefusesControlsTheProfileCannotExpress is the specification's "enforced before
 // I/O", and it is the seam's test as much as the mapping's: the same message is
 // accepted by a profile that can express the control and refused by one that

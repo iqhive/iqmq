@@ -189,18 +189,31 @@ func FuzzBatchOutcome(f *testing.F) {
 				t.Fatalf("BatchSummary of an accepted batch = %v", summary)
 			}
 		case failed == len(out):
-			// One error only when it is every message's outcome: a batch
-			// in which some were refused and some may be in the log is
-			// answered per message, and is ambiguous.
-			amb, mixed := mq.IsAmbiguous(out[0]), false
+			// One error only when it is every message's outcome: all
+			// ambiguous, or all refused with one code and one
+			// retryability. A batch in which some were refused and some
+			// may be in the log is answered per message, and is
+			// ambiguous; so is one refused twice for two reasons, since a
+			// caller retries a retryable refusal and drops the rest
+			// (driverkit.CollapseBatch). kafka-go gives no never-attempted
+			// entries here, so the stopped-batch arm has nothing to mirror.
+			// The property used to compare the ambiguity alone, and the
+			// weekly campaign found [48 55]: Unknown and Forbidden.
+			amb, ambMixed, mixed := mq.IsAmbiguous(out[0]), false, false
 			for _, e := range out[1:] {
-				mixed = mixed || mq.IsAmbiguous(e) != amb
+				switch {
+				case mq.IsAmbiguous(e) != amb:
+					ambMixed = true
+				case !amb && (mq.CodeOf(e) != mq.CodeOf(out[0]) || mq.IsRetryable(e) != mq.IsRetryable(out[0])):
+					mixed = true
+				}
 			}
+			mixed = mixed || ambMixed
 			var be *mq.BatchError
 			if errors.As(summary, &be) != mixed {
 				t.Fatalf("BatchSummary of a wholly failed batch = %v: a *BatchError is right exactly when the outcomes differ (mixed=%v)", summary, mixed)
 			}
-			if mq.IsAmbiguous(summary) != (amb || mixed) {
+			if mq.IsAmbiguous(summary) != (amb || ambMixed) {
 				t.Fatalf("BatchSummary of a wholly failed batch = %v: IsAmbiguous = %v", summary, mq.IsAmbiguous(summary))
 			}
 		default:

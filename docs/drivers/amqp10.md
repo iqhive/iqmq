@@ -173,9 +173,26 @@ as a rejection, so a profile can choose instead:
 - `UndecodableRejected` rejects it, for a broker whose dead-letter policy
   routes a rejection.
 
+Whatever the rule, the disposition is the driver's own. It goes out on a
+goroutine the source owns, under the backend's lifetime and
+`Config.OperationTimeout`, and so does the `released` a source sends for a
+delivery its credit window or its token table has no room for. The fetch does
+not wait for it and returns at its own deadline; the delivery's slot in the
+credit window is freed once the disposition has gone, and the source's `Close`
+waits for it before it detaches the link. Up to v1.1.4 the default and
+`UndecodableRejected` settled under the fetch's context: go-amqp drops a frame
+whose context has ended, so a fetch whose deadline passed at that moment sent
+nothing, and the broker kept the delivery acquired by the live link until the
+link detached.
+
 `NackOptions.Reason` is transported on a rejection only, in the condition's
-description, because a dead-lettered message with no reason in it is a message
-somebody has to guess about.
+description (and, on the core's own dead-letter route, in the copy's
+`AnnotationDeadLetterReason`), because a dead-lettered message with no reason
+in it is a message somebody has to guess about. Both are AMQP strings, so a
+reason that is not valid UTF-8 has each invalid byte sequence replaced with
+U+FFFD first. Up to v1.1.4 it went to go-amqp as it was, which fails to encode
+the disposition inside the connection's writer: the connection closed, with
+every delivery and link on it.
 
 ## Ordering
 
@@ -236,7 +253,13 @@ Two shapes, and a profile picks one.
   (`Profile.Dedup`, `Profile.Delay`). The broker acts on those two again when
   the copy is published: a kept de-duplication key made a second
   subscription's copy of the same publication a duplicate at the dead-letter
-  address, and a kept delay held the copy back a second time. Its header is a
+  address, and a kept delay held the copy back a second time. It drops the
+  names `Profile.BrokerHeader` reserves as well, which the decode already
+  leaves out of what a caller sees: a broker hands a foreign producer's
+  control back as it was published, and a copy that kept a
+  `JMSXDeliveryCount` or an `AMQ_SCHEDULED_REPEAT` was delivered at the
+  dead-letter address as a later attempt, or delivered there again and again.
+  Its header is a
   fresh one that keeps the original's `durable`, `priority` and `ttl`, so its
   `delivery-count` starts at zero and its first delivery from the dead-letter
   address is attempt 1. A broker hands a header on as it was published until a
@@ -269,6 +292,23 @@ mode refuses it before any I/O with `CodeInvalidArgument`. Under
 `MetadataAdaptive` and `MetadataPortableEnvelope` it used to be refused with
 `CodeCorruptMessage`, the code for data received that cannot be read.
 
+The same goes for the text fields. The message ID, the correlation ID, the
+content type and encoding, the reply-to, the causation ID and a
+de-duplication key are AMQP strings (the content type and encoding are
+symbols, which are narrower), and they are strings in the envelope too. One
+that is not valid UTF-8 is refused in every mode before any I/O with
+`CodeInvalidArgument`, and `Representable` refuses it as well. It used to
+reach go-amqp, which refuses to marshal it, and Publish failed with
+`CodeUnknown` (`CodeCorruptMessage` under `MetadataPortableEnvelope`). A
+delivery whose message-id or correlation-id is an AMQP binary is handed over
+as those bytes, so publishing it again is refused when they are not UTF-8.
+The reserved headers that stand for a string property (`iqmq-amqp-to`,
+`iqmq-amqp-subject`, `iqmq-amqp-reply-to-group-id` and `iqmq-causation-id`)
+follow the rule natively: `MetadataNativeStrict` and `MetadataLenientDrop`
+refuse such a value with `CodeInvalidArgument`, and `MetadataAdaptive` and
+`MetadataPortableEnvelope` carry it in the envelope, which holds a header's
+value as bytes.
+
 Under `MetadataAdaptive` a message is also enveloped when its **body begins with
 the envelope's own magic** (`IQMQ` and a version byte), even if the native
 fields could carry everything else: the adaptive read side decides from the
@@ -276,9 +316,9 @@ body, so a native body that looks like an envelope would be claimed as one and
 refused. A non-iqmq consumer therefore reads such a body wrapped.
 
 The AMQP properties iqmq has no field for are reachable under the reserved
-`x-iqmq-` prefix: `x-iqmq-amqp-to`, `-amqp-subject`, `-amqp-user-id`,
+`iqmq-` prefix: `iqmq-amqp-to`, `-amqp-subject`, `-amqp-user-id`,
 `-amqp-absolute-expiry-time`, `-amqp-group-sequence`, `-amqp-reply-to-group-id`
-and `-amqp-first-acquirer`, plus `x-iqmq-causation-id` and `x-iqmq-key`, which
+and `-amqp-first-acquirer`, plus `iqmq-causation-id` and `iqmq-key`, which
 the protocol has no home for. Every other name under the prefix is refused in
 every metadata mode: a header the mapping does not consume would be published as
 an application property whose name claims to be iqmq's.
@@ -303,7 +343,8 @@ any I/O with `InvalidArgument` under `MetadataNativeStrict`, makes
 `MetadataAdaptive` carry the message in the envelope, and is dropped and
 counted under `MetadataLenientDrop`. A delivery's own entry under one is left
 out of the headers it decodes to, in every mode, so a consumer that forwards
-what it received does not publish the broker's controls again. The profile's
+what it received does not publish the broker's controls again, and the core's
+own dead-letter copy leaves it out too (see **Dead-letter queue**). The profile's
 own delay and de-duplication rules still write their keys, and a name under
 the reserved `iqmq-` prefix is the driver's and is never asked about.
 

@@ -541,6 +541,25 @@ client's grouping tracker and sent within `AckGroupingMaxTime`, and `Ack`
 returns once the client has taken it. With it on, every acknowledgement is a
 round trip the broker answers and `Ack` returns when the answer arrives.
 
+The round trip takes no context in pulsar-client-go and waits for the answer
+under `Config.OperationTimeout`, so the driver waits for it on a goroutine of
+the source's, no longer than the settlement's context and the source's
+`Close`. An `Ack`, a dropping `Nack`, or an `AckBatch` (one round trip per
+delivery) on a broker that answers nothing returns at its deadline with
+`ErrSettlementUnknown` and leaves the delivery unknown, because the
+acknowledgement may yet arrive. The source's `Close` waits for the round trip
+to end, no longer than `Config.OperationTimeout` once the consumer has
+closed: the client never answers an acknowledgement it takes after its
+consumer has closed, and the goroutine waiting for that one is left behind.
+An answer that never came is unknown too: the client reports it as a
+plain `request timed out`, or `connection closed`, and the broker may have
+applied the acknowledgement (against Pulsar 4.2.4, paused while the answer was
+awaited, it had). Only a refusal the client makes before writing, such as a
+closed consumer, and the broker's own refusal are definite, and leave the
+delivery settleable. Up to v1.1.4 such an `Ack` waited the whole
+`OperationTimeout` and an answer that never came was a definite
+`CodeUnknown`.
+
 **A delayed requeue through the retry topic and a dead-letter `Reject` wait
 under their context and `Close`.** Both hand the message to one of
 pulsar-client-go's routers over an unbuffered channel. A router that cannot
@@ -813,7 +832,11 @@ topic. Without one it is a partitioned-topic **metadata lookup** for a topic
 this backend already has a handle on, or `Config.PingTopic`; with neither it
 reports `ErrUnsupported`, because on a namespace with automatic creation a
 lookup for a topic nobody created is exactly the hidden topology creation 
-forbids.
+forbids. The lookup takes no context in pulsar-client-go, so it runs on a
+goroutine of the backend's and `Ping` waits for it no longer than its context:
+on a broker that answers nothing it returns `DeadlineExceeded` at its deadline,
+where it used to wait `Config.OperationTimeout`, and the backend's `Close` waits
+for the lookup to end.
 
 Since the client offers no reconnection callback, a successful `Ping` is the
 only reconnection the driver can see, and it counts one (`Reconnects`,

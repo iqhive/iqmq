@@ -2,8 +2,10 @@ package pulsar
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
@@ -61,7 +63,7 @@ func (s *settler) Ack(ctx context.Context, d *mq.DriverDelivery) error {
 	if err != nil {
 		return err
 	}
-	return s.finish(ref, s.src.cons.AckID(ref.id), mq.OpAck)
+	return s.ack(ctx, ref, mq.OpAck)
 }
 
 // Nack settles d negatively under o.
@@ -104,7 +106,7 @@ func (s *settler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptio
 		if err != nil {
 			return err
 		}
-		return s.finish(ref, s.src.cons.AckID(ref.id), mq.OpNack)
+		return s.ack(ctx, ref, mq.OpNack)
 	case mq.NackActionRequeue:
 	default:
 		return errNackAction
@@ -398,6 +400,95 @@ func (s *settler) NackBatch(ctx context.Context, ds []*mq.DriverDelivery, o mq.N
 	return batchResult(errs)
 }
 
+// ack writes the acknowledgement of a claimed delivery, which is what Ack and
+// a dropping Nack send, and records its outcome.
+//
+// Without [Config.AckWithResponse], AckID hands the acknowledgement to the
+// client's grouping tracker and returns. With it, AckID waits for the broker's
+// answer under the client's OperationTimeout and takes no context, so on a
+// broker that answers nothing an Ack outlived its deadline by that much, and an
+// AckBatch by that much per delivery. So the call runs on a goroutine of the
+// source's, waited for no longer than ctx and the source's Close, and a wait
+// given up leaves the delivery unknown with ErrSettlementUnknown: the
+// acknowledgement may yet reach the broker. The source's Close waits for the
+// goroutine, which ends within OperationTimeout, or with the close.
+//
+// One case does not end: pulsar-client-go never answers an acknowledgement it
+// queues after its consumer's events loop has handled the close, and its state
+// check passes until then. Close opens that race for a goroutine descheduled
+// across its first steps, and the client opens it whenever it closes the
+// consumer itself (a reconnection given up). So Close waits no longer than
+// OperationTimeout ([source.waitAcks]), and such a goroutine is the one leak
+// the library forces, as the dead-letter router's send is ([settler.deadLetter]).
+func (s *settler) ack(ctx context.Context, ref *delivery, op string) error {
+	src := s.src
+	if !src.b.cfg.AckWithResponse {
+		return s.finish(ref, src.cons.AckID(ref.id), op)
+	}
+	src.mu.Lock()
+	if src.closed.Load() {
+		src.mu.Unlock()
+		// Nothing was written, and the close gives the message back.
+		ref.state.CompareAndSwap(stateSettled, stateLost)
+		return mq.ErrLeaseLost
+	}
+	src.acking++
+	src.mu.Unlock()
+	done := make(chan struct{})
+	var err error
+	go func() {
+		defer src.ackDone()
+		err = src.cons.AckID(ref.id)
+		close(done)
+	}()
+	var gaveUp error
+	select {
+	case <-done:
+		return s.finish(ref, unanswered(err), op)
+	case <-ctx.Done():
+		gaveUp = errAckAbandoned
+	case <-src.done:
+		gaveUp = errAckClosed
+	}
+	select {
+	case <-done:
+		// The answer arrived as the wait ended, and it is the outcome.
+		return s.finish(ref, unanswered(err), op)
+	default:
+	}
+	ref.state.Store(stateUnknown)
+	return gaveUp
+}
+
+// unanswered marks an AckID failure under [Config.AckWithResponse] that came
+// after the client may have written the acknowledgement, which leaves the
+// settlement unknown, and returns any other failure, or nil, unchanged.
+//
+// pulsar-client-go v0.21 reports an answer that did not arrive as a plain
+// "request timed out", or "connection closed" when the connection went
+// first, with no result code, so no rule could tell it from a refusal, and the
+// settlement was a definite CodeUnknown although the broker may have applied
+// it: against Pulsar 4.2.4, paused while the answer was awaited, it had. So a
+// failure is unknown unless it is one the client makes before writing (a
+// consumer that has closed, or any other with a result code) or the broker's
+// own answer ("ack response error: ..."), which are definite. The asymmetry is
+// [PublishAdmitted]'s: a definite refusal read as unknown costs a caller a
+// settlement it need not have doubted, and an unknown one read as definite
+// lets it settle a redelivery again.
+func unanswered(err error) error {
+	if err == nil {
+		return nil
+	}
+	if r, ok := ResultOf(err); ok && r != pulsar.TimeoutError {
+		return err
+	}
+	text := err.Error()
+	if text == "consumer state is closed" || strings.HasPrefix(text, "ack response error: ") {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errAckUnanswered, err)
+}
+
 // finish records the outcome of a settlement that has been claimed.
 //
 // the three answers, and the middle one is the one a driver gets wrong: a
@@ -509,5 +600,11 @@ var (
 		"iqmq/pulsar: the context ended before pulsar-client-go's retry router took the delayed requeue; the router may still publish the message to the retry topic and acknowledge the original, so the settlement's outcome is unknown")
 	errRequeueClosed = errcode.New(errcode.SettlementUnknown,
 		"iqmq/pulsar: the source closed before pulsar-client-go's retry router took the delayed requeue; the message may or may not have reached the retry topic, so the settlement's outcome is unknown")
-	errExtendZero = errcode.New(errcode.InvalidArgument, "iqmq/pulsar: an extension of zero or less is not an extension")
+	errExtendZero   = errcode.New(errcode.InvalidArgument, "iqmq/pulsar: an extension of zero or less is not an extension")
+	errAckAbandoned = errcode.New(errcode.SettlementUnknown,
+		"iqmq/pulsar: the context ended while the broker's answer to the acknowledgement was awaited (Config.AckWithResponse); it may yet reach the broker, so the settlement's outcome is unknown")
+	errAckClosed = errcode.New(errcode.SettlementUnknown,
+		"iqmq/pulsar: the source closed while the broker's answer to the acknowledgement was awaited (Config.AckWithResponse); it may yet reach the broker, so the settlement's outcome is unknown")
+	errAckUnanswered = errcode.New(errcode.SettlementUnknown,
+		"iqmq/pulsar: the broker's answer to the acknowledgement did not arrive (Config.AckWithResponse), and the broker may have applied it, so the settlement's outcome is unknown")
 )

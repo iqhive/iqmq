@@ -48,6 +48,10 @@ func FuzzAMQPMapping(f *testing.F) {
 	// A mode from 4 to 7 is the same mode with a bound on a header key, which
 	// sends MetadataAdaptive to the envelope for a longer one.
 	f.Add(uint8(6), []byte("k"), []byte("b"), "a-key-over-eight", "v", "", "", "", uint8(0), uint32(0))
+	// Text no AMQP string can hold, which go-amqp refuses to marshal: a
+	// message ID, and a reserved header that stands for a string property.
+	f.Add(uint8(0), []byte("k"), []byte("b"), "", "", "id\xff", "", "", uint8(0), uint32(0))
+	f.Add(uint8(2), []byte("k"), []byte("b"), aq.HeaderTo, "\xff", "", "", "", uint8(0), uint32(0))
 
 	modes := []mq.MetadataMode{
 		mq.MetadataNativeStrict, mq.MetadataPortableEnvelope,
@@ -88,6 +92,13 @@ func FuzzAMQPMapping(f *testing.F) {
 				t.Fatalf("the mapping refused a message with an unclassified error: %v", err)
 			}
 			return
+		}
+		// What the encoder accepts, go-amqp has to marshal: the scripted peer
+		// never does, so a message ID that was not UTF-8 passed every suite
+		// here and failed Publish with the library's own error.
+		if _, merr := out.MarshalBinary(); merr != nil {
+			t.Fatalf("go-amqp cannot marshal a message the encoder accepted: %v (mode=%v id=%q ctype=%q corr=%q header=%q=%q)",
+				merr, m.Mode(), id, ctype, corr, hkey, hval)
 		}
 		var got mq.Message
 		if _, derr := m.Decode(&got, out); derr != nil {

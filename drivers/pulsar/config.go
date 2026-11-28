@@ -478,7 +478,9 @@ type Config struct {
 	// answers, which turns the specification's "the driver took the settlement" from
 	// "the frame was queued" into "the broker has it". It costs a round
 	// trip per settlement and it is what FeatureBatchSettle's boundary
-	// rests on, so the driver page states both.
+	// rests on, so the driver page states both. A settlement whose context
+	// ends, or whose source closes, before the answer arrives returns
+	// ErrSettlementUnknown, and so does an answer that never came.
 	AckWithResponse bool
 	// EnableBatchIndexAck lets an acknowledgement name ONE message of a
 	// batched entry, which is ConsumerOptions.EnableBatchIndexAcknowledgment.

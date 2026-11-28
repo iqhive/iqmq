@@ -91,9 +91,10 @@ type Source struct {
 	dlLink   *senderLink
 	backLink *senderLink
 
-	// moves counts the moves to the back under way ([Source.moveToBack]).
-	// One is added under mu while the source is not closing, and Close waits
-	// for them before it detaches the links they use.
+	// moves counts the give-backs a fetch has started and not finished,
+	// moves to the back among them ([Source.offFetch]). One is added under
+	// mu while the source is not closing, and Close waits for them before it
+	// detaches the links they use.
 	moves sync.WaitGroup
 	// unmovable is set once the broker refused a move to the back: a later
 	// undecodable delivery on this source is settled as UndecodableNotHere
@@ -290,7 +291,9 @@ func (s *Source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 			return 0, s.fetchErr(err)
 		}
 		n := 0
-		if d, ok := s.take(ctx, link, epoch, m); ok {
+		// What take gives back it settles off the fetch under the backend's
+		// lifetime, never under ctx ([Source.offFetch]).
+		if d, ok := s.take(link, epoch, m); ok { //nolint:contextcheck // see above
 			dst[0] = d
 			n = 1
 		}
@@ -305,7 +308,7 @@ func (s *Source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 			if m == nil {
 				break
 			}
-			if d, ok := s.take(ctx, link, epoch, m); ok {
+			if d, ok := s.take(link, epoch, m); ok { //nolint:contextcheck // as above
 				dst[n] = d
 				n++
 			}
@@ -369,11 +372,18 @@ func (s *Source) warm(ctx context.Context) error {
 // between the count and the claim gave a delivery the node already had back a
 // token nothing would invalidate, and under `second` its failed settlement kept
 // that slot for good.
-func (s *Source) take(ctx context.Context, link *receiverLink, epoch uint64, m *amqp.Message) (mq.DriverDelivery, bool) {
-	h := &held{msg: m, rcv: link.rcv, gen: link.gen, epoch: epoch}
+//
+// What it gives back it settles off the fetch ([Source.offFetch]), never under
+// the fetch's ctx: the disposition is the driver's own, and go-amqp drops a
+// frame whose ctx has ended, so a fetch whose deadline passed at that moment
+// left the delivery acquired by a live link that had already forgotten it,
+// offered to nobody until the link detached.
+func (s *Source) take(link *receiverLink, epoch uint64, m *amqp.Message) (mq.DriverDelivery, bool) {
+	rcv := link.rcv
+	h := &held{msg: m, rcv: rcv, gen: link.gen, epoch: epoch}
 	token, ok := s.table.Claim(h)
 	if !ok {
-		s.release(ctx, link.rcv, m, false)
+		s.offFetch(func() { s.release(s.b.superCtx, rcv, m, false) })
 		return mq.DriverDelivery{}, false
 	}
 	if !s.window.took(epoch) {
@@ -382,7 +392,7 @@ func (s *Source) take(ctx context.Context, link *receiverLink, epoch uint64, m *
 		// to count it in, so the claim is undone and the delivery goes
 		// straight back.
 		_ = s.table.Release(token)
-		s.release(ctx, link.rcv, m, false)
+		s.offFetch(func() { s.release(s.b.superCtx, rcv, m, false) })
 		return mq.DriverDelivery{}, false
 	}
 	h.token = token
@@ -408,7 +418,7 @@ func (s *Source) take(ctx context.Context, link *receiverLink, epoch uint64, m *
 		s.forget(h)
 		s.undecodable.Add(1)
 		s.b.undecodable.Add(1)
-		s.giveBackUndecodable(ctx, link.rcv, m, epoch)
+		s.giveBackUndecodable(link.rcv, m, epoch)
 		return mq.DriverDelivery{}, false
 	}
 	if lossy > 0 {
@@ -564,35 +574,39 @@ func nonNegative(n int64) (uint64, bool) {
 // window. Like [Source.release] it is best effort: a disposition that fails is
 // a delivery the broker holds unsettled, and detaching the link returns it.
 //
-// A move to the back runs off the fetch ([Source.moveToBack]) and frees the
-// slot when it ends, so the moves under way are bounded by the window. Once
-// the broker has refused a move on this source, the delivery is settled as
-// the zero rule settles it instead, and counted in Stats.MovesAbandoned.
-func (s *Source) giveBackUndecodable(ctx context.Context, rcv client.Receiver, m *amqp.Message, epoch uint64) {
+// Every rule settles off the fetch ([Source.offFetch]) and frees the slot
+// when its disposition has gone, so the give-backs under way are bounded by
+// the window. The zero rule and UndecodableRejected used to settle under the
+// fetch's ctx, and a fetch whose deadline passed between Receive and the
+// disposition sent nothing. Once the broker has refused a move to the back on
+// this source, the delivery is settled as the zero rule settles it instead,
+// and counted in Stats.MovesAbandoned.
+func (s *Source) giveBackUndecodable(rcv client.Receiver, m *amqp.Message, epoch uint64) {
 	rule := s.b.profile.Undecodable
 	if rule == UndecodableToBack && s.unmovable.Load() {
 		rule = UndecodableNotHere
 		s.b.movesAbandoned.Add(1)
 	}
-	//nolint:contextcheck // the move must outlive the fetch's ctx: it runs under the backend's lifetime (moveToBack)
-	if rule == UndecodableToBack && s.moveToBack(rcv, m, epoch) {
+	if s.offFetch(func() {
+		defer s.window.freed(epoch)
+		switch rule {
+		case UndecodableToBack:
+			s.toBack(rcv, m)
+		case UndecodableRejected:
+			ctx, cancel := s.b.bound(s.b.superCtx)
+			defer cancel()
+			_ = rcv.Dispose(ctx, m, client.Disposition{
+				Outcome: client.OutcomeRejected,
+				Error:   &amqp.Error{Condition: deadLetterCondition, Description: undecodableDescription},
+			})
+		default:
+			s.release(s.b.superCtx, rcv, m, true)
+		}
+	}) {
 		return
 	}
+	// The source is closing, and its close's detach gives the delivery back.
 	s.window.freed(epoch)
-	switch rule {
-	case UndecodableToBack:
-		// The source is closing, and its close gives the delivery back.
-		s.release(ctx, rcv, m, false)
-	case UndecodableRejected:
-		dctx, cancel := s.b.bound(ctx)
-		defer cancel()
-		_ = rcv.Dispose(dctx, m, client.Disposition{
-			Outcome: client.OutcomeRejected,
-			Error:   &amqp.Error{Condition: deadLetterCondition, Description: undecodableDescription},
-		})
-	default:
-		s.release(ctx, rcv, m, true)
-	}
 }
 
 // undecodableDescription is the description a rejected undecodable delivery
@@ -600,13 +614,22 @@ func (s *Source) giveBackUndecodable(ctx context.Context, rcv client.Receiver, m
 // it names no part of the message.
 const undecodableDescription = "iqmq: the consumer could not decode the delivery"
 
-// moveToBack starts a move of a delivery the mapper could not represent to the
-// back of this source's own address ([UndecodableToBack]), on a goroutine the
-// source owns, and reports false when the source is closing and nothing was
-// started. The move does not run under the fetch's ctx: a fetch whose ctx
-// ended between the copy and the original's settlement left both in the
-// queue, and a consumer polling with short timeouts multiplied the message.
-func (s *Source) moveToBack(rcv client.Receiver, m *amqp.Message, epoch uint64) bool {
+// offFetch runs give, a settlement of the driver's own that a fetch makes
+// (a delivery it gives back, or moves to the back), on a goroutine the source
+// owns, and reports false when the source is closing and nothing was started:
+// the close's detach then returns the delivery to the node.
+//
+// give settles under the backend's lifetime and the driver's bound, never
+// under the fetch's ctx, and not on the fetch's goroutine either. Under the
+// fetch's ctx a fetch whose deadline passed between Receive and the
+// disposition sent nothing, since go-amqp drops a frame whose ctx has ended;
+// on the fetch's goroutine a broker slow to confirm the disposition under
+// ReceiverSettleSecond held the fetch for OperationTimeout past its deadline.
+// A move to the back that ran under the fetch's ctx left the original
+// unsettled beside its accepted copy, and a consumer polling with short
+// timeouts multiplied the message. Close waits for every give before it
+// detaches the links they use.
+func (s *Source) offFetch(give func()) bool {
 	s.mu.Lock()
 	if s.isClosing() {
 		s.mu.Unlock()
@@ -616,8 +639,7 @@ func (s *Source) moveToBack(rcv client.Receiver, m *amqp.Message, epoch uint64) 
 	s.mu.Unlock()
 	go func() {
 		defer s.moves.Done()
-		defer s.window.freed(epoch)
-		s.toBack(rcv, m)
+		give()
 	}()
 	return true
 }
@@ -771,9 +793,10 @@ func (s *Source) Close() error {
 	link := s.link
 	s.link = nil
 	s.mu.Unlock()
-	// A move to the back settles its delivery on this link and sends on the
-	// back link, so it ends before either is detached. None starts after
-	// the lock above: moveToBack looks at closing under it.
+	// A give-back off a fetch settles its delivery on this link, and a move
+	// to the back sends on the back link as well, so each ends before either
+	// is detached. None starts after the lock above: offFetch looks at
+	// closing under it.
 	s.moves.Wait()
 
 	if link != nil {

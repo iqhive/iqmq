@@ -52,9 +52,10 @@ type Backend struct {
 	// One is added under mu while the backend is open ([Backend.current]), so
 	// none is added once teardown has set closed, and teardown waits for them.
 	renewals sync.WaitGroup
-	// creating counts the first creations of a producer or a consumer under
-	// way ([Backend.create]), added under mu while the backend is open as
-	// renewals are, and teardown waits for them too.
+	// creating counts the calls under way that take no context and run on a
+	// goroutine of the backend's ([Backend.create]): the first creations of a
+	// producer or a consumer, and Ping's lookup. One is added under mu while
+	// the backend is open, as renewals are, and teardown waits for them too.
 	creating sync.WaitGroup
 	// retiring is the producers a replacement has taken out of use and is
 	// waiting to close ([liveProducer.retire]), each with the entry it was
@@ -654,7 +655,8 @@ func (w wallTimer) Reset(d time.Duration) bool { return w.t.Reset(d) }
 //   - without one, a partitioned-topic METADATA lookup for a topic this backend
 //     already has a handle on — so the topic certainly exists and the lookup
 //     creates nothing. [Config.PingTopic] names one for a backend that has
-//     opened no handle yet.
+//     opened no handle yet. The lookup takes no context, so it is waited for
+//     no longer than ctx ([Backend.probe]).
 //
 // A backend with neither reports ErrUnsupported rather than looking up a topic
 // nobody created: on a namespace with automatic creation enabled, a metadata
@@ -707,7 +709,22 @@ func (b *Backend) probe(ctx context.Context) error {
 	if topic == "" {
 		return errNoPingTarget
 	}
-	if _, err := b.cl.TopicPartitions(topic); err != nil {
+	// The lookup takes no context and waits for the broker under the
+	// client's OperationTimeout, so on a broker that answers nothing a Ping
+	// outlived its deadline by that much. A late lookup leaves nothing to
+	// close.
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return mq.ErrClosed
+	}
+	b.creating.Add(1)
+	b.mu.Unlock()
+	err := b.create(ctx, func() error {
+		_, err := b.cl.TopicPartitions(topic)
+		return err
+	}, func() {})
+	if err != nil {
 		return b.errs.Map(mq.OpOpen, topic, "", err)
 	}
 	return nil
@@ -796,9 +813,10 @@ func (b *Backend) producer(ctx context.Context, topic TopicName) (*producerEntry
 	return e, nil
 }
 
-// create runs open, a creation pulsar-client-go runs under its own
-// OperationTimeout because it takes no context (CreateProducer, Subscribe),
-// on a goroutine of its own, and waits for it no longer than ctx.
+// create runs open, a call pulsar-client-go runs under its own
+// OperationTimeout because it takes no context (CreateProducer, Subscribe,
+// and Ping's TopicPartitions), on a goroutine of its own, and waits for it no
+// longer than ctx.
 //
 // A creation on a broker that accepted the connection and answers nothing
 // held the caller's open for several OperationTimeouts, whatever its

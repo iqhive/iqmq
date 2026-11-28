@@ -81,7 +81,12 @@ type source struct {
 
 	gen atomic.Uint32
 
-	// mu guards inflight and held.
+	// mu guards inflight, held, acking and ackQuiet.
+	//
+	// acking counts the acknowledgements under Config.AckWithResponse whose
+	// answer is awaited on a goroutine of the source's ([settler.ack]), and
+	// ackQuiet, when Close is waiting for them, is closed as the last one
+	// returns. One is counted only while closed is false.
 	//
 	// inflight maps a message's POSITION ([source.slotOf]) to the delivery
 	// this source currently vouches for. It is the stale-settlement defence, and Pulsar
@@ -94,6 +99,8 @@ type source struct {
 	mu       sync.Mutex
 	inflight map[BatchPosition]*delivery
 	held     []heldNack
+	acking   int
+	ackQuiet chan struct{}
 
 	settleFn *settler
 }
@@ -742,10 +749,19 @@ func (s *source) Settler() mq.Settler { return s.settleFn }
 //  4. close the consumer, which is what actually gives the messages back:
 //     Pulsar makes every unacknowledged message of a disconnected consumer
 //     available again at once, so the specification's "requeues or abandons everything it has
-//     handed out" is the broker's here and not a loop of this driver's.
+//     handed out" is the broker's here and not a loop of this driver's;
+//  5. wait, no longer than OperationTimeout, for the acknowledgements whose
+//     answer a caller gave up on ([settler.ack]). The client handles a
+//     consumer's requests in order, so one it took before the close has been
+//     answered when the close returns, and what is left is its goroutine's
+//     last steps. Waiting before the close would wait for a reconnection that
+//     may never come, and waiting without a bound would wait for ever for the
+//     one the client never answers (see settler.ack).
 func (s *source) Close() error {
 	s.once.Do(func() {
+		s.mu.Lock()
 		s.closed.Store(true)
+		s.mu.Unlock()
 		close(s.done)
 		s.wg.Wait()
 		s.releaseHeld()
@@ -759,9 +775,42 @@ func (s *source) Close() error {
 		if s.cons != nil {
 			s.cons.Close()
 		}
+		s.waitAcks(s.b.cfg.OperationTimeout)
 		s.b.forget(s, nil)
 	})
 	return nil
+}
+
+// waitAcks waits for the acknowledgements still awaiting their answer on a
+// goroutine of the source's ([settler.ack]), no longer than bound.
+func (s *source) waitAcks(bound time.Duration) {
+	s.mu.Lock()
+	if s.acking == 0 {
+		s.mu.Unlock()
+		return
+	}
+	if s.ackQuiet == nil {
+		s.ackQuiet = make(chan struct{})
+	}
+	quiet := s.ackQuiet
+	s.mu.Unlock()
+	t := time.NewTimer(bound)
+	defer t.Stop()
+	select {
+	case <-quiet:
+	case <-t.C:
+	}
+}
+
+// ackDone records that an acknowledgement counted in acking has returned.
+func (s *source) ackDone() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.acking--
+	if s.acking == 0 && s.ackQuiet != nil {
+		close(s.ackQuiet)
+		s.ackQuiet = nil
+	}
 }
 
 // delivery is one delivery's bookkeeping: the native message and its
