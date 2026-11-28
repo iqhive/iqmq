@@ -3,6 +3,7 @@ package engine
 import (
 	"cmp"
 	"slices"
+	"sync/atomic"
 
 	"github.com/iqhive/iqmq/internal/timer"
 )
@@ -53,12 +54,17 @@ type partitionStore[P any] interface {
 	// each to dst.
 	Drain(dst []*Envelope[P]) []*Envelope[P]
 	// Promote moves every record whose due time has arrived into the ready
-	// set and returns how many. The scheduler calls it when a lane's time
-	// comes; a claim does it on its own.
+	// set and returns how many came due since the last Promote. The
+	// scheduler calls it when a lane's time comes, and wakes the consumers
+	// when it reports any. A claim and Depth promote on their own, and the
+	// records they move are counted here too, except by a claim that took
+	// every one of them: nobody else announces them, and a fetch parked
+	// beside one stayed parked.
 	Promote(now int64) int
 	// Next returns the earliest time at which the store would release a
-	// record it cannot release now, or 0 when it holds nothing delayed. The
-	// engine scheduler wakes on it.
+	// record it cannot release now, or 0 when it holds nothing delayed. While
+	// a record a claim or Depth promoted is waiting for Promote to report
+	// it, Next is now. The engine scheduler wakes on it.
 	Next() int64
 	// ExpireTTL removes every record the store holds whose time to live has
 	// run out at now, appends an envelope for each to dst and returns the
@@ -78,8 +84,8 @@ type partitionStore[P any] interface {
 // that came due.
 //
 // It is called after every Fire whose result order a caller can observe --
-// the promotion, the drain a close or a time-to-live sweep takes, and the
-// records such a sweep puts back -- which is what makes KindSet.QueueOrdered
+// the promotion, the drain a close takes, and the records a time-to-live
+// sweep puts back -- which is what makes KindSet.QueueOrdered
 // independent and the message contract's strict ordering
 // available under every scheduler kind.
 func sortFired[P any](fired []*timer.Entry[*Envelope[P]]) {
@@ -131,33 +137,102 @@ func oldestDelayed[P any](sched timer.Scheduler[*Envelope[P]], now int64,
 	return next, scratch, oldest.Value, true
 }
 
-// expireByDrain implements ExpireTTL for a store whose records can be taken
-// out and put back: everything is drained, the expired records are collected
-// and the survivors are put back in the order they came out, each at the time
-// its envelope carries — 0 for a ready record, its due time for a delayed
-// one.
-//
-// The records that have come due are promoted first, behind the ready ones,
-// which is where a claim would have put them. A store may drain its delayed
-// records ahead of its ready ones, and one that had come due went back as a
-// ready record ahead of the records that were ready before it.
-func expireByDrain[P any](s partitionStore[P], now int64, dst []*Envelope[P]) ([]*Envelope[P], int64) {
-	s.Promote(now)
-	base := len(dst)
-	dst = s.Drain(dst)
-	next := int64(0)
-	kept := dst[:base]
-	for _, e := range dst[base:] {
+// expireDelayed empties sched, appends the records in it whose time to live
+// has run out at now to dst, and returns a structure holding the rest,
+// rebuilt at now as oldestDelayed rebuilds one, with how many it holds and the
+// earliest expiry among them.
+func expireDelayed[P any](sched timer.Scheduler[*Envelope[P]], now int64,
+	scratch []*timer.Entry[*Envelope[P]], dst []*Envelope[P],
+) (timer.Scheduler[*Envelope[P]], []*timer.Entry[*Envelope[P]], []*Envelope[P], int, int64) {
+	scratch = sched.Fire(neverExpires, scratch[:0])
+	if len(scratch) == 0 {
+		return sched, scratch, dst, 0, 0
+	}
+	sortFired(scratch)
+	rest := sched.Fresh(now)
+	kept, next := 0, int64(0)
+	for _, ent := range scratch {
+		e := ent.Value
 		if expired(e, now) {
-			kept = append(kept, e)
+			dst = append(dst, e)
 			continue
 		}
 		if at := e.rec.expireAt; at > 0 && (next == 0 || at < next) {
 			next = at
 		}
-		s.Requeue(e, e.deadline, now)
+		rest.Add(ent, e.deadline)
+		kept++
 	}
-	return kept, next
+	clear(scratch)
+	return rest, scratch[:0], dst, kept, next
+}
+
+// sweptReady is the head of a lane's ready set: the ready records the last
+// time-to-live sweep kept, oldest first, served before the store's own ready
+// structure.
+//
+// The sweep has to take every ready record out of that structure to find the
+// expired ones, and it cannot put the others back where they were: a
+// publication takes no lock the sweep holds, so one made meanwhile lands in
+// the structure first, and survivors put back behind it were delivered after
+// a record published after them. Kept here, they stay ahead of it. A claim
+// holds the store mutex for as long as the sweep does (persubStore.Claim), so
+// it never meets the records out of both.
+//
+// It is guarded by the store mutex, and n mirrors its length for Depth, which
+// looks without it.
+type sweptReady[P any] struct {
+	n    atomic.Int32
+	q    []*Envelope[P]
+	head int
+}
+
+// take moves up to len(dst) records into dst, oldest first, and returns how
+// many. The caller holds the store mutex.
+func (f *sweptReady[P]) take(dst []*Envelope[P]) int {
+	n := copy(dst, f.q[f.head:])
+	if n == 0 {
+		return 0
+	}
+	clear(f.q[f.head : f.head+n])
+	f.head += n
+	if f.head == len(f.q) {
+		f.q, f.head = f.q[:0], 0
+	}
+	f.n.Store(int32(len(f.q) - f.head))
+	return n
+}
+
+// drain appends every record to dst, oldest first. The caller holds the store
+// mutex.
+func (f *sweptReady[P]) drain(dst []*Envelope[P]) []*Envelope[P] {
+	dst = append(dst, f.q[f.head:]...)
+	clear(f.q)
+	f.q, f.head = f.q[:0], 0
+	f.n.Store(0)
+	return dst
+}
+
+// expire appends the records whose time to live has run out at now to dst,
+// keeps the rest in their order, and returns the earliest expiry among them.
+// The caller holds the store mutex.
+func (f *sweptReady[P]) expire(now int64, dst []*Envelope[P]) ([]*Envelope[P], int64) {
+	next := int64(0)
+	kept := f.q[:0]
+	for _, e := range f.q[f.head:] {
+		if expired(e, now) {
+			dst = append(dst, e)
+			continue
+		}
+		if at := e.rec.expireAt; at > 0 && (next == 0 || at < next) {
+			next = at
+		}
+		kept = append(kept, e)
+	}
+	clear(f.q[len(kept):])
+	f.q, f.head = kept, 0
+	f.n.Store(int32(len(f.q)))
+	return dst, next
 }
 
 // newStore builds the store of one lane: the architecture's own structure,

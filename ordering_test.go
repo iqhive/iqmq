@@ -406,6 +406,159 @@ func TestRunHaltDoesNotFetchBackTheMessageItGaveBack(t *testing.T) {
 	}
 }
 
+// TestRunParkDoesNotFetchBackAHoldItEndsAfterTheStop is the same window for a
+// delivery held in the park, on a driver without delayed redelivery. Its hold
+// ended after the runner stopped, by a halt or by Run's context, but before
+// the fetch already inside the driver returned: the park requeued it at once,
+// the fetch took it straight back, and the stopped runner gave it back again
+// unhandled, one more of the broker's attempts for nothing. The park keeps
+// ending holds until the fetch loop has returned, so it waits for that as a
+// requeue does.
+func TestRunParkDoesNotFetchBackAHoldItEndsAfterTheStop(t *testing.T) {
+	const backoff = 50 * time.Millisecond
+	for _, stop := range []string{"halt", "cancel"} {
+		t.Run(stop, func(t *testing.T) {
+			b := newFakeBroker(fakeConfig{}, "orders")
+			held := &heldFetch{fakeBroker: b, hold: 2, parked: make(chan struct{}), release: make(chan struct{})}
+			cl := mq.NewClient(held)
+			t.Cleanup(func() {
+				if err := cl.Close(); err != nil {
+					t.Errorf("closing the client: %v", err)
+				}
+			})
+			c := consume(t, cl, mq.ConsumerConfig{Prefetch: 2})
+			ids := []string{"a"}
+			if stop == "halt" {
+				ids = append(ids, "b")
+			}
+			for _, id := range ids {
+				m := &mq.Message{ID: id, Key: []byte(id), Body: []byte("body")}
+				if err := cl.Publish(context.Background(), "orders", m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			boom := errors.New("halt")
+			h := mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+				if d.ID == "a" {
+					return errors.New("retry me") // held in the park for the backoff
+				}
+				// The halt waits for the next fetch to be inside the driver.
+				select {
+				case <-held.parked:
+				case <-time.After(runWait):
+					t.Error("the runner never fetched again")
+				}
+				return mq.Halt(boom)
+			})
+			run := startRun(t, c, h, mq.WithConcurrency(2), mq.WithMaxInFlight(4),
+				mq.WithOrderingByKey(mq.OrderingRelaxed), mq.WithRetryBackoff(mq.ConstantBackoff(backoff)))
+			// Registered after startRun's cleanup, so it runs before it.
+			t.Cleanup(held.let)
+			select {
+			case <-held.parked:
+			case <-time.After(runWait):
+				t.Fatal("the runner never fetched again")
+			}
+			if stop == "cancel" {
+				// "a" failed at once and went to the park as the runner
+				// fetched again; a failure the cancel overtook would be
+				// given back at once instead (requeueAfter), which is
+				// TestRunCancelDoesNotFetchBackARequeueMadeWhileItsFetchIsInFlight.
+				time.Sleep(20 * time.Millisecond)
+				run.cancel()
+			}
+			select {
+			case <-held.ctx.Done():
+			case <-time.After(runWait):
+				t.Fatal("the stop never cancelled the fetch")
+			}
+			// The hold of "a" ends inside this window, while the fetch is
+			// still in the driver.
+			deadline := time.Now().Add(backoff + haltWindow)
+			for time.Now().Before(deadline) {
+				if b.counts("orders", "billing").ready > 0 {
+					t.Error("the stopped runner gave a message back while its own fetch was still in flight")
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			held.let()
+			err := run.wait()
+			switch {
+			case stop == "halt" && !errors.Is(err, boom):
+				t.Fatalf("Run = %v, want the halt", err)
+			case stop == "cancel" && !errors.Is(err, context.Canceled):
+				t.Fatalf("Run = %v, want context.Canceled", err)
+			}
+			for range ids {
+				d := receiveOne(t, c)
+				if d.Attempt != 2 {
+					t.Fatalf("%s's next delivery is attempt %d, want 2: the stopped runner fetched it back and gave it back again (counts %+v)",
+						d.ID, d.Attempt, b.counts("orders", "billing"))
+				}
+				_ = d.Ack()
+			}
+		})
+	}
+}
+
+// TestRunCancelDoesNotFetchBackARequeueMadeWhileItsFetchIsInFlight: the wait
+// for the fetch loop was taken only once the runner had halted. A Run whose
+// context was cancelled requeued at once, so a handler failing after the
+// cancel gave its message back while the last fetch was still inside the
+// driver, and the fetch took it straight back to be given back again.
+func TestRunCancelDoesNotFetchBackARequeueMadeWhileItsFetchIsInFlight(t *testing.T) {
+	b := newFakeBroker(fakeConfig{}, "orders")
+	held := &heldFetch{fakeBroker: b, hold: 2, parked: make(chan struct{}), release: make(chan struct{})}
+	cl := mq.NewClient(held)
+	t.Cleanup(func() {
+		if err := cl.Close(); err != nil {
+			t.Errorf("closing the client: %v", err)
+		}
+	})
+	c := consume(t, cl, mq.ConsumerConfig{})
+	publishKeyed(t, cl, "acct", 1)
+	fail := make(chan struct{})
+	h := mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+		select {
+		case <-fail:
+		case <-time.After(runWait):
+			t.Error("the test never let the handler fail")
+		}
+		return errors.New("retry me")
+	})
+	run := startRun(t, c, h, mq.WithRetryBackoff(mq.ConstantBackoff(0)))
+	t.Cleanup(held.let)
+	select {
+	case <-held.parked:
+	case <-time.After(runWait):
+		t.Fatal("the runner never fetched again")
+	}
+	run.cancel()
+	select {
+	case <-held.ctx.Done():
+	case <-time.After(runWait):
+		t.Fatal("the cancel never reached the fetch")
+	}
+	close(fail)
+	deadline := time.Now().Add(haltWindow)
+	for time.Now().Before(deadline) {
+		if b.counts("orders", "billing").ready > 0 {
+			t.Error("the stopping runner gave the message back while its own fetch was still in flight")
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	held.let()
+	if err := run.wait(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run = %v, want context.Canceled", err)
+	}
+	if d := receiveOne(t, c); d.Attempt != 2 {
+		t.Fatalf("the message's next delivery is attempt %d, want 2: the stopping runner fetched it back and gave it back again (counts %+v)",
+			d.Attempt, b.counts("orders", "billing"))
+	}
+}
+
 // heldFetch is the fake broker with one fetch held inside the driver, past
 // its look at the context: a round trip already on the wire when the runner
 // stops, which comes back with whatever the broker has ready by then.

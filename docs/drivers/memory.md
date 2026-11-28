@@ -203,8 +203,11 @@ redelivery-first order real brokers use. `OrderingStrict` stops it: the
 redelivery blocks its lane, and nothing published behind it is delivered until
 it has been settled or routed to a dead-letter topic.
 
-Three things carry a caveat of their own, and all three are control operations
-rather than delivery:
+A time-to-live sweep keeps that order: the records it does not expire stay
+ahead of anything published while it runs.
+
+One thing carries a caveat of its own, and it is a control operation rather
+than delivery:
 
 `Reorder` (the fault) never fires on a lane whose topic asked for strict
 ordering, nor on an engine whose kinds order what they hold.
@@ -240,7 +243,14 @@ wall clock as it stood when the broker started.
 There is no implicit dead-letter topic: `TopologyConfig.DeadLetterTopic` names
 one and it must already exist, because the engine never creates a topic behind
 the operator's back. A record whose attempts run out with no usable
-destination is discarded and counted in `Snapshot.Dropped`.
+destination is discarded and counted in `Snapshot.Dropped`. A topic that names
+itself has no usable destination: the dead-letter topic does, when every topic
+takes a `DefaultTopology` naming it, and a record that uses its attempts there
+is discarded rather than published back into it with its attempts reset. An
+explicit `Reject` there is refused with `ErrUnsupported` and settles nothing,
+as on a topic with no dead-letter topic, so a run with `WithNativeDeadLetter`
+on it requeues after its backoff instead of copying each message into the
+topic it came from.
 
 Two routes reach it, and they are accounted differently:
 

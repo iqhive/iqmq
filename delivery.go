@@ -983,7 +983,9 @@ type NackOption struct {
 // that cannot hold this delay, refuses it with ErrUnsupported and settles
 // nothing. A handler that settles its own deliveries decides what to do then.
 // Run's own retries hold such a delivery for the delay in the process
-// instead (WithRetryBackoff).
+// instead, on a driver whose negative settlement is native (FeatureNack); on
+// one whose negative settlement is emulated, Kafka's and Redis Streams' say,
+// Run requeues it at once (WithRetryBackoff).
 func NackDelay(d time.Duration) NackOption {
 	return NackOption{field: nackFieldDelay, num: int64(d)}
 }

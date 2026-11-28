@@ -105,7 +105,8 @@ type TopologyConfig struct {
 	// used up its attempts. The topic must already exist: the engine never
 	// creates one behind the operator's back. A record whose attempts run
 	// out with no usable dead-letter topic is discarded and counted in
-	// Snapshot.Dropped.
+	// Snapshot.Dropped; a topic that names itself, as the dead-letter topic
+	// does when it takes a default topology naming it, has none.
 	DeadLetterTopic string
 	// Retention bounds the retained log of a stream topic.
 	// It is meaningful only under TopologyStream, where a zero value
@@ -2012,7 +2013,7 @@ func (t *Topic[P]) publishShared(ctx context.Context, pb *publication[P], part i
 func makeRoom[P any](pb *publication[P], ln *lane[P]) bool {
 	// The lane mutex is held while the record is chosen because a
 	// time-to-live sweep holds it while the store's records are out
-	// (expireByDrain): a lane full of ready records then looked as if every
+	// (lane.expireTTL): a lane full of ready records then looked as if every
 	// record were in flight, and the publication was refused. The drop
 	// itself runs with the mutex released (lane.drop).
 	ln.mu.Lock()

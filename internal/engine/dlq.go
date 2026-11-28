@@ -45,8 +45,14 @@ var ErrDeadLetterFailed = errcode.New(errcode.Unavailable, "iqmq/engine: dead-le
 // dlqTopic resolves the subscription's dead-letter topic, or reports
 // ErrTopicNotFound when it has none or the named topic does not exist. A
 // topic is never removed from an engine, so the resolution is cached.
+//
+// A subscription whose dead-letter topic is its own topic has none either.
+// A topic created with a default topology that names a dead-letter topic
+// names itself when it is that topic, and a record that used its attempts
+// there was published back into it as a fresh record, its attempts reset:
+// it came back for ever, and MaxAttempts meant nothing.
 func (s *Subscription[P]) dlqTopic() (*Topic[P], error) {
-	if s.dlqName == "" {
+	if s.dlqName == "" || s.dlqName == s.topic.name {
 		return nil, errcode.ErrTopicNotFound
 	}
 	if t := s.dlq.Load(); t != nil {

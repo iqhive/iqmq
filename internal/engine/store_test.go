@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -85,6 +86,62 @@ func TestChanStoreDrainKeepsReadyOrder(t *testing.T) {
 	}
 }
 
+// TestAChanLanePromotesBehindItsOverflow: a channel-backed lane deeper than
+// its channel keeps its newest ready records in an overflow list, and a pop
+// takes one from the channel before it refills the channel from that list.
+// A promotion that ran in between found the channel's free slot and sent the
+// record that came due into it, ahead of the ready records still waiting in
+// the overflow, where a publication goes behind them. The promotion goes
+// behind them too, and a pop now holds the store mutex a promotion takes, so
+// the window is shut twice; the test opens it by hand.
+func TestAChanLanePromotesBehindItsOverflow(t *testing.T) {
+	const ready = maxChanCap + 1
+	clk := &manualClock{now: time.Unix(1_700_000_000, 0)}
+	e, err := New(Config[int64]{
+		Kinds: KindSet{Arch: ChanFanout}, Clock: clk, Clone: func(v int64) int64 { return v },
+		DefaultTopology: TopologyConfig{Partitions: 1, CapacityMessages: ready + 1, AckDeadline: -1},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = e.Close() }()
+	top, sub, c := queueSub(t, e)
+	ctx := context.Background()
+	for i := range ready {
+		if err := top.Publish(ctx, Publish[int64]{Payload: int64(i), Size: 1}); err != nil {
+			t.Fatalf("publish %d: %v", i, err)
+		}
+	}
+	const delay = 10 * time.Millisecond
+	if err := top.Publish(ctx, Publish[int64]{Payload: ready, Size: 1, Delay: delay}); err != nil {
+		t.Fatal(err)
+	}
+	// The scheduler sleeps until the due time, so it cannot promote the
+	// record between the test's steps (TestAnEarlyPromotionKeepsTheLaneArmed).
+	clk.waitArmed(t, delay)
+	ln := sub.lanes[0]
+	s := ln.store.(*chanStore[int64])
+	if s.overN.Load() != 1 {
+		t.Fatalf("the overflow holds %d records, want the newest ready one", s.overN.Load())
+	}
+	// The first half of a pop: one record out of the channel, and the
+	// overflow not yet moved into the slot it left.
+	first := <-s.ch
+	clk.set(delay)
+	if n := s.Promote(e.now()); n != 1 {
+		t.Fatalf("Promote moved %d records, want 1", n)
+	}
+	s.mu.Lock()
+	s.refill() // the second half of the pop
+	s.mu.Unlock()
+	got := drainPayloads(t, c)
+	if want := ready; len(got) != want || got[want-2] != ready-1 || got[want-1] != ready {
+		t.Fatalf("the lane served ... %v, want ... %d %d: the record that came due went ahead of the ready one in the overflow",
+			got[max(0, len(got)-3):], ready-1, ready)
+	}
+	ln.drop(first, true)
+}
+
 // TestLogStoreClaimAfterExpiry: a claim that follows a time-to-live sweep on a
 // shared-log lane reads back exactly the window it handed the log. The sweep
 // leaves the store's scratch slice empty with its capacity intact, so a claim
@@ -160,6 +217,148 @@ func TestATimeToLiveSweepKeepsADueDelayedRecordBehindTheReadyOnes(t *testing.T) 
 				t.Fatalf("the lane served %v after the sweep, want [2 1]: the ready record, then the one that came due", got)
 			}
 		})
+	}
+}
+
+// TestATimeToLiveSweepKeepsTheLaneInPublicationOrder: a sweep of a store
+// that drains (lane.expireTTL) took every record out and put the survivors
+// back one at a time. A publication does not take the lane mutex the sweep
+// holds, so one made while the survivors were going back landed ahead of the
+// ones not yet back, all published before it; and a claim, which did not take
+// it either, could take a record while the ones ahead of it were out. Either
+// way a strictly ordered lane was delivered out of publication order.
+//
+// A stream of claims runs for as long as the sweep does. A publisher blocks
+// in its re-arm on the lane mutex once a publication has gone in, so it waits
+// for the lane to empty and fill again, the survivors going back, before it
+// publishes.
+func TestATimeToLiveSweepKeepsTheLaneInPublicationOrder(t *testing.T) {
+	const (
+		survivors = 10000
+		rounds    = 3
+	)
+	for _, a := range []Arch{PerSubEnvelopes, ChanFanout, FullCopy} {
+		for _, by := range []string{"publication", "claim"} {
+			t.Run(a.String()+"/"+by, func(t *testing.T) {
+				// during counts the rounds whose publisher saw the lane
+				// empty and fill again before the sweep was over.
+				during := 0
+				for round := range rounds {
+					e, err := New(Config[int64]{
+						Kinds: KindSet{Arch: a}, Clone: func(v int64) int64 { return v },
+						DefaultTopology: TopologyConfig{
+							Partitions: 1, CapacityMessages: 4 * survivors, AckDeadline: -1,
+						},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					top, err := e.CreateTopic("t", TopologyConfig{Ordering: OrderingStrict})
+					if err != nil {
+						t.Fatal(err)
+					}
+					sub, err := top.Subscribe("s", SubscriptionConfig{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					c, err := sub.Attach(ConsumerConfig{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					ctx := context.Background()
+					// One record with a time to live at the head, which the
+					// sweep drops, then the survivors.
+					if err := top.Publish(ctx, Publish[int64]{Payload: 0, Size: 1, TTL: time.Hour}); err != nil {
+						t.Fatal(err)
+					}
+					for i := int64(1); i <= survivors; i++ {
+						if err := top.Publish(ctx, Publish[int64]{Payload: i, Size: 1}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					ln := sub.lanes[0]
+					sweepAt := e.now() + int64(2*time.Hour)
+					start, stop := make(chan struct{}), make(chan struct{})
+					var (
+						wg   sync.WaitGroup
+						got  []int64
+						late = int64(survivors)
+					)
+					wg.Add(2)
+					go func() {
+						defer wg.Done()
+						<-start
+						ln.expireTTL(sweepAt)
+						close(stop)
+					}()
+					go func() {
+						defer wg.Done()
+						<-start
+						for emptied := false; by == "publication"; {
+							select {
+							case <-stop:
+							default:
+								n, _ := ln.store.Depth(e.now())
+								emptied = emptied || n < survivors/16
+								if !emptied || n < survivors/4 {
+									continue
+								}
+								during++
+							}
+							break
+						}
+						dst := make([]Claim[int64], 16)
+						for {
+							select {
+							case <-stop:
+								return
+							default:
+							}
+							if by == "publication" {
+								late++
+								if err := top.Publish(ctx, Publish[int64]{Payload: late, Size: 1}); err != nil {
+									t.Errorf("publish %d: %v", late, err)
+									return
+								}
+								continue
+							}
+							n, _ := c.Fetch(poll(t), dst)
+							for _, cl := range dst[:n] {
+								got = append(got, cl.Payload)
+								if err := c.Ack(cl.Env, cl.Gen); err != nil {
+									t.Errorf("ack %d: %v", cl.Payload, err)
+									return
+								}
+							}
+						}
+					}()
+					close(start)
+					wg.Wait()
+					got = append(got, drainPayloads(t, c)...)
+					_ = e.Close()
+					if len(got) > 0 && got[0] == 0 {
+						// A claim that ran before the sweep took the record
+						// the sweep was for.
+						got = got[1:]
+					}
+					if int64(len(got)) != late {
+						t.Fatalf("round %d: %d records delivered, want the %d published after the one that expired",
+							round, len(got), late)
+					}
+					for i := 1; i < len(got); i++ {
+						if got[i] < got[i-1] {
+							t.Fatalf("round %d: record %d was delivered after record %d, published after it (position %d of %d)",
+								round, got[i], got[i-1], i, len(got))
+						}
+					}
+				}
+				// One processor runs the sweep to its end before the
+				// publisher looks again.
+				if by == "publication" && during == 0 && runtime.GOMAXPROCS(0) > 1 {
+					t.Fatalf("no round published while the sweep ran, so none tested the order against one")
+				}
+			})
+		}
 	}
 }
 
@@ -378,9 +577,12 @@ func TestLogStoreExpireTTLKeepsDelay(t *testing.T) {
 }
 
 // TestExpireTTLWakesAClaimThatMissedTheRefill: a time-to-live sweep on a
-// store that drains and refills itself leaves it empty for a moment, and a
-// claim does not take the lane mutex, so a fetch can find nothing and park
-// right then. The sweep has to wake it even when it dropped nothing.
+// store that drained and refilled itself left it empty for a moment, and a
+// claim did not take the lane mutex, so a fetch could find nothing and park
+// right then. A claim now holds the store mutex the sweep holds, but the
+// sweep still promotes the records that came due, which nothing else
+// announces, so it wakes the waiters even when it dropped nothing. The
+// empty moment is made here by hand.
 func TestExpireTTLWakesAClaimThatMissedTheRefill(t *testing.T) {
 	e, err := New(Config[int64]{
 		Kinds:           KindSet{Arch: PerSubEnvelopes},

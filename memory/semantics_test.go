@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1355,6 +1356,121 @@ func TestMaxAttemptsRoutesToTheDeadLetterTopic(t *testing.T) {
 	if snap.DeadLettered != 1 || snap.Ready != 0 || snap.InFlight != 0 {
 		t.Fatalf("snapshot %+v, want the record dead-lettered", snap)
 	}
+}
+
+// TestADeadLetterTopicThatNamesItselfDiscards: every topic takes the
+// broker's default topology, its dead-letter topic included, so the
+// dead-letter topic itself names itself as its own. A record that used its
+// attempts on a subscription of that topic was published back into it as a
+// fresh record, its attempts reset, and came back for ever, each round
+// counted as dead-lettered. A topic that names itself has no usable
+// destination, so the record is discarded and counted as dropped, as one
+// with no dead-letter topic is.
+func TestADeadLetterTopicThatNamesItselfDiscards(t *testing.T) {
+	ctx := context.Background()
+	client, b := memory.NewForTest(t,
+		memory.TestTopology(memory.TopologyConfig{MaxAttempts: 2, DeadLetterTopic: "dlq"}),
+		memory.TestTopics("dlq"))
+	c, err := client.Consumer(ctx, mq.ConsumerConfig{Topic: "dlq", Subscription: "audit"})
+	if err != nil {
+		t.Fatalf("Consumer: %v", err)
+	}
+	if err := client.Publish(ctx, "dlq", &mq.Message{Body: []byte("poison")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		ds := receiveN(t, ctx, c, 1)
+		if ds[0].Attempt != attempt {
+			t.Fatalf("attempt %d reported as %d", attempt, ds[0].Attempt)
+		}
+		if err := ds[0].Nack(); err != nil {
+			t.Fatalf("Nack on attempt %d: %v", attempt, err)
+		}
+	}
+	wctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	buf := make([]mq.Delivery, 1)
+	if n, _ := c.Receive(wctx, buf); n != 0 {
+		t.Fatalf("the record came back as attempt %d after it used its 2 attempts on the topic that is its own dead-letter topic",
+			buf[0].Attempt)
+	}
+	snap, err := b.Inspect("dlq", "audit")
+	if err != nil {
+		t.Fatalf("Inspect: %v", err)
+	}
+	if snap.Dropped != 1 || snap.DeadLettered != 0 || snap.Published != 1 || snap.Ready != 0 || snap.InFlight != 0 {
+		t.Fatalf("snapshot %+v, want the record dropped once and nothing dead-lettered or republished", snap)
+	}
+}
+
+// TestARejectOnATopicThatNamesItselfIsRefused is
+// TestADeadLetterTopicThatNamesItselfDiscards for the explicit route. A
+// Reject on such a topic published the copy back into it, its attempts reset,
+// and acknowledged, so a run with WithNativeDeadLetter there dead-lettered an
+// exhausted message into the topic it came from for as long as it ran (2654
+// handler calls in 500ms in the review's measurement). The topic is no
+// destination, so the Reject is refused with ErrUnsupported and settles
+// nothing, and the run takes its path for a refused dead letter: the message
+// is requeued and its attempts go on climbing.
+func TestARejectOnATopicThatNamesItselfIsRefused(t *testing.T) {
+	topo := memory.TestTopology(memory.TopologyConfig{DeadLetterTopic: "dlq"})
+	t.Run("Reject", func(t *testing.T) {
+		ctx := context.Background()
+		client, b := memory.NewForTest(t, topo, memory.TestTopics("dlq"))
+		c, err := client.Consumer(ctx, mq.ConsumerConfig{Topic: "dlq", Subscription: "audit"})
+		if err != nil {
+			t.Fatalf("Consumer: %v", err)
+		}
+		if err := client.Publish(ctx, "dlq", &mq.Message{Body: []byte("poison")}); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		ds := receiveN(t, ctx, c, 1)
+		if err := ds[0].Reject(); !errors.Is(err, mq.ErrUnsupported) {
+			t.Fatalf("Reject = %v, want ErrUnsupported: the topic is its own dead-letter topic", err)
+		}
+		if err := ds[0].Ack(); err != nil {
+			t.Fatalf("Ack after the refused Reject = %v, want nil: the refusal settles nothing", err)
+		}
+		snap, err := b.Inspect("dlq", "audit")
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if snap.Published != 1 || snap.Acked != 1 || snap.Ready != 0 || snap.InFlight != 0 {
+			t.Fatalf("snapshot %+v, want the one publication, acknowledged, and no copy", snap)
+		}
+	})
+	t.Run("WithNativeDeadLetter", func(t *testing.T) {
+		ctx := context.Background()
+		client, b := memory.NewForTest(t, topo, memory.TestTopics("dlq"))
+		c, err := client.Consumer(ctx, mq.ConsumerConfig{Topic: "dlq", Subscription: "audit"})
+		if err != nil {
+			t.Fatalf("Consumer: %v", err)
+		}
+		if err := client.Publish(ctx, "dlq", &mq.Message{Body: []byte("poison")}); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var attempts []int
+		_ = c.Run(rctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+			attempts = append(attempts, d.Attempt)
+			if len(attempts) == 4 {
+				cancel()
+			}
+			return errors.New("cannot handle")
+		}), mq.WithConcurrency(1), mq.WithNativeDeadLetter(), mq.WithMaxAttempts(2),
+			mq.WithRetryBackoff(mq.ConstantBackoff(0)))
+		if want := []int{1, 2, 3, 4}; !slices.Equal(attempts, want) {
+			t.Fatalf("the handler saw attempts %v, want %v: an exhausted message was copied back into its own topic", attempts, want)
+		}
+		snap, err := b.Inspect("dlq", "audit")
+		if err != nil {
+			t.Fatalf("Inspect: %v", err)
+		}
+		if snap.Published != 1 {
+			t.Fatalf("snapshot %+v, want the one publication and no copy", snap)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------

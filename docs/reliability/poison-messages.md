@@ -198,11 +198,12 @@ failed and was counted.
 
 A longer wait, and every postponement from `RunBatch`, goes back to the broker
 with the delay, and the deliveries behind it on its lane may overtake it. On a
-driver that cannot make the delay, the runner holds the delivery for it, as
-described under "A delay the driver cannot make" above. A broker that counts
-deliveries counts that one, so `Delivery.Attempt`, and the bound a later
-failure meets, includes it. `mq.WithLeaseExtension` keeps the long waits of a
-circuit breaker's cooldown out of the bound as well.
+driver that cannot make the delay, the runner holds the delivery for it when
+the driver's negative settlement is native, and requeues it at once when it is
+emulated, as described under "A delay the driver cannot make" above. A broker
+that counts deliveries counts that one, so `Delivery.Attempt`, and the bound a
+later failure meets, includes it. `mq.WithLeaseExtension` keeps the long waits
+of a circuit breaker's cooldown out of the bound as well.
 
 `middleware.Retry` holds a delivery across its own waits by the rule a relaxed
 run holds a postponed delivery to, whatever the run options. Under

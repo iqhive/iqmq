@@ -392,7 +392,9 @@ func WithLeaseExtension(lead time.Duration) RunOption {
 
 // WithDrainTimeout bounds how long a shutting-down runner waits for the
 // handlers already in flight. The default is
-// DefaultDrainTimeout.
+// DefaultDrainTimeout. The wait starts when the runner stops fetching, and
+// the deliveries it holds for a retry the driver cannot delay go back
+// meanwhile, without holding it up.
 //
 // When it expires the handlers' contexts are cancelled — which is the only
 // lever anything has over a running goroutine — and the runner then still
@@ -1792,29 +1794,33 @@ func (r *runner) ack(d *Delivery) {
 // requeue nacks the delivery for an immediate redelivery. A redelivery after
 // a delay is requeueAfter's.
 //
-// A halted runner requeues only once its fetch loop has returned. Cancelling
-// the fetch does not call back one already inside the driver, and a driver's
-// Fetch may answer a cancelled context with whatever is ready: the SPI
-// promises that it returns, not that it returns nothing. A message given back
-// while that fetch was in flight came straight back to this runner, which
-// gave it back again without handling it (stopped) and so charged it one more
-// of the broker's attempts for nothing; under OrderingStopOnFailure, the very
-// message the halt was about. The wait is short and cannot deadlock: the halt
-// has cancelled the fetch context, and everything the fetch loop blocks on (a
-// free slot, the fetch gate, the driver's Fetch, room in a lane) gives up when
-// that context ends.
+// A stopping runner requeues only once its fetch loop has returned (see
+// awaitStoppedFetch).
 func (r *runner) requeue(d *Delivery) {
-	r.awaitHaltedFetch()
+	r.awaitStoppedFetch()
 	r.requeueNow(d)
 }
 
-// awaitHaltedFetch waits for the fetch loop to return if the runner has
-// halted.
-func (r *runner) awaitHaltedFetch() {
-	select {
-	case <-r.halted:
+// awaitStoppedFetch waits for the fetch loop to return once the fetch has
+// been stopped: by a halt, by Run's context or by ConsumerHandle.Drain.
+//
+// Stopping the fetch does not call back one already inside the driver, and a
+// driver's Fetch may answer a cancelled context with whatever is ready: the
+// SPI promises that it returns, not that it returns nothing. A message given
+// back while that fetch was in flight came straight back to this runner,
+// which gave it back again without handling it (stopped, giveBack) and so
+// charged it one more of the broker's attempts for nothing; under
+// OrderingStopOnFailure, the very message a halt was about. The wait used to
+// be taken only after a halt, so a cancelled Run, and the park ending a hold
+// after either, still gave messages back into the fetch.
+//
+// The wait is short and cannot deadlock. It is never taken on the fetch
+// loop's goroutine, which gives back with requeueNow, and everything the loop
+// blocks on (a free slot, the fetch gate, the driver's Fetch, room in a lane)
+// gives up when the fetch context ends.
+func (r *runner) awaitStoppedFetch() {
+	if r.fetchCtx.Err() != nil {
 		<-r.fetchEnded
-	default:
 	}
 }
 
@@ -1920,12 +1926,19 @@ func (r *runner) shutdown() {
 		r.stopFetch()
 	}
 	// The held deliveries go back now rather than at the end of their
-	// delays: nothing will handle them here again. A worker that parks one
+	// delays: nothing will handle them here again. The park's goroutine
+	// gives them back while the lanes drain, and the drain's patience runs
+	// from the stop: it used to start once every held delivery had gone
+	// back, a requeue round trip each, so a handler still running was cut
+	// that much later than WithDrainTimeout says. A worker that parks one
 	// during the drain finds the park closed and gives it back itself.
-	r.flushPark()
+	parked := r.closePark()
 	if r.lanes != nil {
 		r.drain()
 		_ = r.lanes.close()
+	}
+	if parked != nil {
+		<-parked
 	}
 	if r.dlq != nil {
 		// Every lane has drained, so no handler can still be about to

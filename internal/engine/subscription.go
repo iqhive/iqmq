@@ -590,11 +590,11 @@ func (ln *lane[P]) tick(now int64) {
 	promoted := ln.store.Promote(now)
 	requeued := ln.expireLeases(now)
 	// A redelivery waiting for its due time is held in the lane's own
-	// redelivery queue rather than in the store, so nothing has to move it:
-	// waking the consumers is enough for them to find it deliverable.
-	if ready, _ := ln.retries.depth(now); ready > 0 {
-		promoted += ready
-	}
+	// redelivery queue rather than in the store. Promoting it there only
+	// takes its due time away, so that the lane stops naming a time that has
+	// passed (retryQueue.promote); waking the consumers is what lets them
+	// find it deliverable.
+	promoted += ln.retries.promote(now)
 	if dropped+promoted+requeued > 0 {
 		ln.sub.waiters.NotifyAll()
 	}
@@ -604,17 +604,17 @@ func (ln *lane[P]) tick(now int64) {
 // out, and returns how many. It runs only when the lane has an expiry due, so
 // the cost is paid by the topics that ask for one.
 //
-// The sweep takes the lane mutex; publication does not, so a record published
-// during a sweep may be ordered ahead of the survivors of that lane. Nothing
-// promises an order between a publication and a concurrent expiry, and TTL is
-// not combined with strict ordering by any conformance requirement.
-//
-// A store that expires by draining (expireByDrain) has every record out while
-// it scans, so whatever must see all of the lane's records takes the lane
-// mutex too: a drain (Subscription.drain), a purge (lane.purgeClaim) and a
-// displacement (makeRoom). Without it a close or a seek found the store empty
-// and the survivors came back after it, a purge left them behind and a full
-// lane refused a publication it had a record to displace for.
+// The sweep takes the lane mutex, and a store takes every ready record out of
+// its ready structure while it scans (sweptReady), so whatever must see all of
+// the lane's records takes the lane mutex too: a drain (Subscription.drain), a
+// purge (lane.purgeClaim) and a displacement (makeRoom). Without it a close or
+// a seek found the store empty and the survivors came back after it, a purge
+// left them behind and a full lane refused a publication it had a record to
+// displace for. A claim is kept out by the store's own mutex, which the store
+// holds for the whole scan (persubStore.Claim). A publication takes neither:
+// the store keeps the survivors ahead of what is published meanwhile, where
+// putting them back delivered a record published during a sweep ahead of the
+// ones published before it.
 func (ln *lane[P]) expireTTL(now int64) int {
 	at := ln.ttlAt.Load()
 	if at == 0 || at > now {
@@ -640,9 +640,9 @@ func (ln *lane[P]) expireTTL(now int64) int {
 	}
 	ln.mu.Unlock()
 	ln.noteTTL(next)
-	// A store may empty itself and put the survivors back (expireByDrain),
-	// and a claim does not take the lane mutex: one that ran in between
-	// found nothing and parked, and no drop may follow to wake it.
+	// The store promotes the records that have come due before it scans,
+	// and nothing else announces those; no drop may follow to wake a fetch
+	// parked beside them.
 	ln.sub.waiters.NotifyAll()
 	// The lane mutex is released before anything is dropped: a drop runs the
 	// publisher's release callback and wakes WaitIdle (drop).
@@ -1142,7 +1142,7 @@ func (ln *lane[P]) purgeClaim(dst []*Envelope[P]) int {
 	}
 	// The claim takes the lane mutex, which a consumer's claim does not: a
 	// time-to-live sweep holds it while the store's records are out
-	// (expireByDrain), and a purge that found the store empty then would
+	// (lane.expireTTL), and a purge that found the store empty then would
 	// stop and leave every survivor behind.
 	ln.mu.Lock()
 	defer ln.mu.Unlock()
@@ -1220,10 +1220,10 @@ func (s *Subscription[P]) drain() {
 		}
 		// The in-flight records leave first and the stored ones after them.
 		// Both structures are emptied under the lane mutex because a
-		// time-to-live sweep holds it while it takes every record out of the
-		// store and puts the survivors back (expireByDrain): a drain that ran
-		// in between found the store empty, and the survivors went back into
-		// a lane nothing would visit again. Every record is dropped with the
+		// time-to-live sweep holds it while it takes the store's ready
+		// records out to scan them (lane.expireTTL): a drain that ran in
+		// between found the store empty, and the survivors went back into a
+		// lane nothing would visit again. Every record is dropped with the
 		// mutex released (drop).
 		gone = ln.retries.drain(gone)
 		gone = ln.store.Drain(gone)

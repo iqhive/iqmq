@@ -114,6 +114,15 @@ func (st *settler) deadLetter(
 		// honoured and nothing is settled.
 		return mq.ErrUnsupported
 	}
+	if dlq == st.src.topic {
+		// The topic names itself, as the dead-letter topic does under a
+		// DefaultTopology naming it: no destination either, as for the
+		// engine's own route (TopologyConfig.DeadLetterTopic). The copy went
+		// back into the topic with its attempts reset, so a run with
+		// WithNativeDeadLetter there dead-lettered each message into itself
+		// for as long as it ran.
+		return mq.ErrUnsupported
+	}
 	if d.Message == nil {
 		return errNilMessage
 	}

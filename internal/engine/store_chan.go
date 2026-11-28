@@ -25,15 +25,21 @@ type chanStore[P any] struct {
 	ln *lane[P]
 	ch chan *Envelope[P]
 
-	// overN mirrors len(over) so that the common push and pop skip the
-	// mutex entirely.
+	// overN mirrors len(over) so that the common push skips the mutex
+	// entirely, and Depth reads it without the mutex.
 	overN  atomic.Int32
 	ndelay atomic.Int32
+	// early counts the records a claim or a depth read promoted on its own,
+	// for Promote to report (persubStore.early).
+	early atomic.Int32
 
 	mu      sync.Mutex
 	over    []*Envelope[P]
 	delayed timer.Scheduler[*Envelope[P]]
 	fired   []*timer.Entry[*Envelope[P]]
+	// swept is the head of the ready set, served before the channel
+	// (persubStore.swept).
+	swept sweptReady[P]
 }
 
 func newChanStore[P any](ln *lane[P]) (*chanStore[P], error) {
@@ -97,12 +103,8 @@ func (s *chanStore[P]) push(e *Envelope[P]) {
 }
 
 // refill moves as much of the overflow into the channel as fits, oldest
-// first.
+// first. The caller holds the mutex.
 func (s *chanStore[P]) refill() {
-	if s.overN.Load() == 0 {
-		return
-	}
-	s.mu.Lock()
 	moved := 0
 loop:
 	for moved < len(s.over) {
@@ -117,10 +119,11 @@ loop:
 		s.over = append(s.over[:0], s.over[moved:]...)
 		s.overN.Store(int32(len(s.over)))
 	}
-	s.mu.Unlock()
 }
 
-// pop takes the oldest ready envelope.
+// pop takes the oldest ready envelope of the channel and the overflow. The
+// caller holds the mutex, so the channel's free slot a receive leaves is
+// refilled before a promotion can see it (pump).
 func (s *chanStore[P]) pop() (*Envelope[P], bool) {
 	select {
 	case e := <-s.ch:
@@ -128,7 +131,7 @@ func (s *chanStore[P]) pop() (*Envelope[P], bool) {
 		return e, true
 	default:
 	}
-	if s.overN.Load() == 0 {
+	if len(s.over) == 0 {
 		return nil, false
 	}
 	s.refill()
@@ -140,14 +143,14 @@ func (s *chanStore[P]) pop() (*Envelope[P], bool) {
 	}
 }
 
-// Claim promotes what has come due and takes up to len(dst) ready records.
+// Claim promotes what has come due and takes up to len(dst) ready records,
+// the ones a sweep kept first. It holds the mutex throughout, for the reason
+// persubStore.Claim gives.
 func (s *chanStore[P]) Claim(now int64, dst []*Envelope[P]) int {
-	if s.ndelay.Load() > 0 {
-		s.mu.Lock()
-		s.pump(now)
-		s.mu.Unlock()
-	}
-	n := 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	promoted := s.pump(now)
+	n := s.swept.take(dst)
 	for n < len(dst) {
 		e, ok := s.pop()
 		if !ok {
@@ -156,12 +159,23 @@ func (s *chanStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 		dst[n] = e
 		n++
 	}
+	if n == len(dst) {
+		// As persubStore.Claim: only a claim that may have left promoted
+		// records behind has any to announce.
+		s.early.Add(int32(promoted))
+	}
 	return n
 }
 
-// pump moves the due delayed envelopes into the ready set. The caller holds
-// the store mutex, which push never takes for the channel path; the overflow
-// path takes it, so the promoted records are pushed after it is released.
+// pump moves the due delayed envelopes into the ready set, behind the ready
+// records already there. The caller holds the store mutex, which push never
+// takes for the channel path, so pump appends to the overflow itself.
+//
+// A promoted record goes into the channel only while the overflow is empty,
+// as a pushed one does. The channel had a free slot beside a waiting
+// overflow between a pop's receive and its refill, when a pop did not hold
+// the mutex, and a promotion that took that slot went ahead of every ready
+// record in the overflow.
 func (s *chanStore[P]) pump(now int64) int {
 	if s.ndelay.Load() == 0 {
 		return 0
@@ -171,13 +185,16 @@ func (s *chanStore[P]) pump(now int64) int {
 	n := 0
 	for _, ent := range s.fired {
 		e := ent.Value
-		select {
-		case s.ch <- e:
-		default:
-			s.over = append(s.over, e)
-			s.overN.Store(int32(len(s.over)))
-		}
 		n++
+		if len(s.over) == 0 {
+			select {
+			case s.ch <- e:
+				continue
+			default:
+			}
+		}
+		s.over = append(s.over, e)
+		s.overN.Store(int32(len(s.over)))
 	}
 	s.ndelay.Add(int32(-n))
 	clear(s.fired)
@@ -187,27 +204,32 @@ func (s *chanStore[P]) pump(now int64) int {
 
 // Depth reports the ready and delayed counts.
 func (s *chanStore[P]) Depth(now int64) (int, int) {
-	ready := len(s.ch) + int(s.overN.Load())
+	ready := int(s.swept.n.Load()) + len(s.ch) + int(s.overN.Load())
 	if s.ndelay.Load() == 0 {
 		return ready, 0
 	}
 	s.mu.Lock()
-	ready += s.pump(now)
+	n := s.pump(now)
+	s.early.Add(int32(n))
 	delayed := int(s.ndelay.Load())
 	s.mu.Unlock()
-	return ready, delayed
+	return ready + n, delayed
 }
 
 // DropOldest takes the oldest record the store holds.
 func (s *chanStore[P]) DropOldest() (*Envelope[P], bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var one [1]*Envelope[P]
+	if s.swept.take(one[:]) == 1 {
+		return one[0], true
+	}
 	if e, ok := s.pop(); ok {
 		return e, true
 	}
 	if s.ndelay.Load() == 0 {
 		return nil, false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	var (
 		e  *Envelope[P]
 		ok bool
@@ -223,26 +245,11 @@ func (s *chanStore[P]) DropOldest() (*Envelope[P], bool) {
 }
 
 // Drain removes everything the store holds, ready records first and in their
-// queue order: the channel holds the oldest and the overflow the rest. That
-// order is what a caller which puts the survivors back — the time-to-live
-// sweep, through expireByDrain — needs, because it requeues them in the order
-// they came out and would otherwise permute a lane deep enough to have used
-// the overflow. The mutex is held across both halves so that a concurrent
-// refill cannot move a record from the overflow into the channel in between.
+// order: the ones a sweep kept, then the channel and then the overflow.
 func (s *chanStore[P]) Drain(dst []*Envelope[P]) []*Envelope[P] {
 	s.mu.Lock()
-	for done := false; !done; {
-		select {
-		case e := <-s.ch:
-			dst = append(dst, e)
-		default:
-			done = true
-		}
-	}
-	dst = append(dst, s.over...)
-	clear(s.over)
-	s.over = s.over[:0]
-	s.overN.Store(0)
+	dst = s.swept.drain(dst)
+	dst = s.drainReady(dst)
 	s.fired = s.delayed.Fire(neverExpires, s.fired[:0])
 	sortFired(s.fired)
 	for _, ent := range s.fired {
@@ -258,8 +265,12 @@ func (s *chanStore[P]) Drain(dst []*Envelope[P]) []*Envelope[P] {
 	return dst
 }
 
-// Next returns the earliest due time of a delayed record.
+// Next returns the earliest due time of a delayed record, or now while an
+// early promotion waits for its tick (persubStore.Next).
 func (s *chanStore[P]) Next() int64 {
+	if s.early.Load() > 0 {
+		return s.ln.sub.eng.now()
+	}
 	if s.ndelay.Load() == 0 {
 		return 0
 	}
@@ -272,17 +283,56 @@ func (s *chanStore[P]) Next() int64 {
 	return at
 }
 
-// ExpireTTL drains the store, drops what has expired and puts the rest back.
-func (s *chanStore[P]) ExpireTTL(now int64, dst []*Envelope[P]) ([]*Envelope[P], int64) {
-	return expireByDrain[P](s, now, dst)
+// drainReady appends the channel's records and then the overflow's to dst,
+// in their queue order. The caller holds the mutex across both halves, so
+// that a concurrent refill cannot move a record from the overflow into the
+// channel in between: taken in another order, a lane deep enough to have used
+// the overflow was permuted.
+func (s *chanStore[P]) drainReady(dst []*Envelope[P]) []*Envelope[P] {
+	for done := false; !done; {
+		select {
+		case e := <-s.ch:
+			dst = append(dst, e)
+		default:
+			done = true
+		}
+	}
+	dst = append(dst, s.over...)
+	clear(s.over)
+	s.over = s.over[:0]
+	s.overN.Store(0)
+	return dst
 }
 
-// Promote moves the records that have come due into the ready set.
+// ExpireTTL takes every ready record out of the channel and the overflow into
+// the swept head, behind the ones a sweep kept before, and drops from there
+// and from the delayed structure what has expired (persubStore.ExpireTTL).
+func (s *chanStore[P]) ExpireTTL(now int64, dst []*Envelope[P]) ([]*Envelope[P], int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pump(now)
+	s.swept.q = s.drainReady(s.swept.q)
+	dst, next := s.swept.expire(now, dst)
+	var (
+		kept  int
+		dnext int64
+	)
+	s.delayed, s.fired, dst, kept, dnext = expireDelayed(s.delayed, now, s.fired, dst)
+	s.ndelay.Store(int32(kept))
+	if dnext > 0 && (next == 0 || dnext < next) {
+		next = dnext
+	}
+	return dst, next
+}
+
+// Promote moves the records that have come due into the ready set, and
+// reports them with the ones moved early since the last Promote.
 func (s *chanStore[P]) Promote(now int64) int {
+	n := int(s.early.Swap(0))
 	if s.ndelay.Load() == 0 {
-		return 0
+		return n
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.pump(now)
+	return n + s.pump(now)
 }

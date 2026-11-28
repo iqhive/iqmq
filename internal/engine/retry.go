@@ -361,6 +361,36 @@ func (r *retryQueue[P]) release(e *Envelope[P]) {
 	r.mu.Unlock()
 }
 
+// promote marks every queued redelivery whose due time has come as
+// deliverable now and returns how many it marked, for the scheduler's tick to
+// wake the consumers for them once.
+//
+// A marked entry no longer has a due time, so the queue's due time moves on
+// to the earliest one still to come. It used to stay on the passed one until
+// a claim took the entry: the lane reported a time that had passed, was
+// re-armed a millisecond ahead (lane.nextEvent), and the scheduler ticked it
+// every millisecond, scanning the queue and waking every waiter, for as long
+// as nobody claimed the redelivery. That is for ever on a subscription whose
+// consumers have gone, and as long as a sealed lane's head is still waiting.
+func (r *retryQueue[P]) promote(now int64) int {
+	if at := r.due.Load(); at == 0 || at > now {
+		return 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for i := r.head; i < len(r.q); i++ {
+		if at := r.q[i].at; at > 0 && at <= now {
+			r.q[i].at = 0
+			n++
+		}
+	}
+	if n > 0 {
+		r.sync()
+	}
+	return n
+}
+
 // depth reports the redeliveries a consumer could take now and the ones still
 // waiting for their due time.
 func (r *retryQueue[P]) depth(now int64) (ready, delayed int) {

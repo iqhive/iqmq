@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/iqhive/iqmq/internal/clock"
 	"github.com/iqhive/iqmq/internal/errcode"
+	"github.com/iqhive/iqmq/internal/queue"
 	"github.com/iqhive/iqmq/internal/timer"
 )
 
@@ -189,6 +191,308 @@ func TestSchedulerWakesParkedConsumer(t *testing.T) {
 			t.Fatalf("the parked consumer received %d", v)
 		}
 	})
+}
+
+// manualClock is a clock whose time moves only when the test sets it and
+// whose timers fire only when the test fires them, so the order between the
+// engine's scheduler and a caller is the test's to choose. clock.Fake fires a
+// timer as its time reaches it, which is the one thing these tests must keep
+// apart.
+type manualClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	timers []*manualTimer
+}
+
+type manualTimer struct {
+	c     *manualClock
+	ch    chan time.Time
+	at    time.Time
+	armed bool
+}
+
+func (c *manualClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *manualClock) NewTimer(d time.Duration) clock.Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &manualTimer{c: c, ch: make(chan time.Time, 1), at: c.now.Add(d), armed: true}
+	c.timers = append(c.timers, t)
+	return t
+}
+
+func (t *manualTimer) C() <-chan time.Time { return t.ch }
+
+func (t *manualTimer) Stop() bool {
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	was := t.armed
+	t.armed = false
+	return was
+}
+
+func (t *manualTimer) Reset(d time.Duration) bool {
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	was := t.armed
+	t.at, t.armed = t.c.now.Add(d), true
+	return was
+}
+
+// set moves the time by d without firing anything.
+func (c *manualClock) set(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+// fire fires every armed timer whose time has come.
+func (c *manualClock) fire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range c.timers {
+		if t.armed && !t.at.After(c.now) {
+			t.armed = false
+			select {
+			case t.ch <- c.now:
+			default:
+			}
+		}
+	}
+}
+
+// waitArmed waits until a timer is armed for d from now: the scheduler asleep
+// until a delayed record's due time.
+func (c *manualClock) waitArmed(t *testing.T, d time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c.mu.Lock()
+		at := c.now.Add(d)
+		armed := false
+		for _, tm := range c.timers {
+			armed = armed || tm.armed && tm.at.Equal(at)
+		}
+		c.mu.Unlock()
+		if armed {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the scheduler never went to sleep until %v from now", d)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestADelayedRecordPromotedOutsideTheTickWakesAParkedFetch: a delayed record
+// that came due was moved into the ready set by whoever looked at the store
+// first, and only the scheduler's tick woke the consumers, for the records
+// its own promotion had moved. A Subscription.Inspect (the memory broker's
+// Stats and Inspect, and WaitIdle), or a claim that took fewer records than
+// came due, ran between the due time and the tick, so the tick promoted
+// nothing and woke nobody: a fetch parked on the subscription stayed parked
+// beside a ready record until something else woke it. The tick now wakes the
+// consumers for every record that came due since the last one, whoever moved
+// it.
+func TestADelayedRecordPromotedOutsideTheTickWakesAParkedFetch(t *testing.T) {
+	for _, a := range Arches() {
+		for _, by := range []string{"inspect", "claim"} {
+			t.Run(a.String()+"/"+by, func(t *testing.T) {
+				clk := &manualClock{now: time.Unix(1_700_000_000, 0)}
+				e, err := New(Config[int64]{
+					Kinds: KindSet{Arch: a}, Clock: clk, Clone: func(v int64) int64 { return v },
+					DefaultTopology: TopologyConfig{Partitions: 1, AckDeadline: -1},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = e.Close() })
+				top, sub, idle := queueSub(t, e)
+				busy, err := sub.Attach(ConsumerConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				const delay = 10 * time.Millisecond
+				for i := range 2 {
+					if err := top.Publish(context.Background(), Publish[int64]{
+						Payload: int64(i), Size: 1, Delay: delay,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				clk.waitArmed(t, delay)
+				fctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				got := make(chan int, 1)
+				go func() {
+					dst := make([]Claim[int64], 1)
+					n, _ := idle.Fetch(fctx, dst)
+					got <- n
+				}()
+				for !sub.HasWaiters() {
+					time.Sleep(time.Millisecond)
+				}
+				// The fetch has registered; give it the moment it takes to
+				// look at the lane again and park.
+				time.Sleep(50 * time.Millisecond)
+				clk.set(delay) // due, and the scheduler has not ticked
+				switch by {
+				case "inspect":
+					if s := sub.Inspect(); s.Ready != 2 {
+						t.Fatalf("Inspect before the tick: %+v", s)
+					}
+				case "claim":
+					// A fetch of one takes one of the two records that came due.
+					if n, _ := busy.Fetch(poll(t), make([]Claim[int64], 1)); n != 1 {
+						t.Fatalf("the busy consumer's fetch took %d records, want 1", n)
+					}
+				}
+				clk.fire() // the scheduler ticks the lane
+				select {
+				case n := <-got:
+					if n != 1 {
+						t.Fatalf("the parked fetch returned %d records, want 1", n)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("the fetch is still parked 2s after the scheduler ticked, beside %+v", sub.Inspect())
+				}
+			})
+		}
+	}
+}
+
+// TestAnEarlyPromotionKeepsTheLaneArmed is the store's half of
+// TestADelayedRecordPromotedOutsideTheTickWakesAParkedFetch, for the tick that
+// has already run when the record is moved: one the scheduler made for an
+// earlier event, whose re-arm then asks the store for its next time. A store
+// that a depth read had emptied of delayed records answered none, so no tick
+// came to announce the record. Until Promote has reported it, the store names
+// a time that has passed, which the lane turns into a tick a moment later.
+func TestAnEarlyPromotionKeepsTheLaneArmed(t *testing.T) {
+	for _, a := range Arches() {
+		t.Run(a.String(), func(t *testing.T) {
+			clk := &manualClock{now: time.Unix(1_700_000_000, 0)}
+			e, err := New(Config[int64]{
+				Kinds: KindSet{Arch: a}, Clock: clk, Clone: func(v int64) int64 { return v },
+				DefaultTopology: TopologyConfig{Partitions: 1, AckDeadline: -1},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = e.Close() })
+			top, sub, c := queueSub(t, e)
+			const delay = 10 * time.Millisecond
+			if err := top.Publish(context.Background(), Publish[int64]{Payload: 1, Size: 1, Delay: delay}); err != nil {
+				t.Fatal(err)
+			}
+			// The scheduler goes to sleep until the due time first: one that
+			// handled the publication's wake after the clock moved would tick
+			// the lane itself, between the test's calls.
+			clk.waitArmed(t, delay)
+			// A consumer looks before the record is due, as one woken by
+			// the publication does, which takes a shared log's slot into
+			// the subscription's own delayed structure.
+			if n, _ := c.Fetch(poll(t), make([]Claim[int64], 1)); n != 0 {
+				t.Fatalf("fetched %d records before the due time", n)
+			}
+			clk.set(delay)
+			if s := sub.Inspect(); s.Ready != 1 {
+				t.Fatalf("Inspect: %+v", s)
+			}
+			st := sub.lanes[0].store
+			if at, now := st.Next(), e.now(); at == 0 || at > now {
+				t.Fatalf("after a depth read promoted the record, Next = %d at %d, want a time that has passed", at, now)
+			}
+			if n := st.Promote(e.now()); n != 1 {
+				t.Fatalf("Promote reported %d records, want the 1 the depth read moved", n)
+			}
+			if at := st.Next(); at != 0 {
+				t.Fatalf("once Promote reported the record, Next = %d, want 0", at)
+			}
+			// A claim that takes every record it promotes leaves none to
+			// announce, and so asks for no tick that would wake every waiter
+			// for nothing. The scheduler stays asleep: its timer for the
+			// first record was never fired, and the second is later.
+			if err := top.Publish(context.Background(), Publish[int64]{Payload: 2, Size: 1, Delay: delay}); err != nil {
+				t.Fatal(err)
+			}
+			clk.set(delay)
+			if n, _ := c.Fetch(poll(t), make([]Claim[int64], 4)); n != 2 {
+				t.Fatalf("the fetch took %d records, want both", n)
+			}
+			if at := st.Next(); at != 0 {
+				t.Fatalf("after a claim took everything it promoted, Next = %d, want 0", at)
+			}
+			if n := st.Promote(e.now()); n != 0 {
+				t.Fatalf("after a claim took everything it promoted, Promote reported %d, want 0", n)
+			}
+		})
+	}
+}
+
+// reservedQueue is a lane's ready queue with a publisher's reservation at its
+// head, as the lock-free kinds (SeqMPMC, Disruptor, ShardedMPMC) have one
+// between a publisher's reserving the next slot and its writing it: a pop
+// answers nothing, though the records behind the slot are queued, and Len
+// counts the slot.
+type reservedQueue[T any] struct {
+	queue.Queue[T]
+}
+
+func (q reservedQueue[T]) TryPop() (T, bool) {
+	var zero T
+	return zero, false
+}
+
+func (q reservedQueue[T]) PopBatch([]T) int { return 0 }
+
+func (q reservedQueue[T]) Len() int { return q.Queue.Len() + 1 }
+
+// TestAClaimStoppedByAReservedSlotAnnouncesWhatItPromoted: a claim that took
+// fewer records than it asked for announced none of the ones it promoted, on
+// the reading that it had emptied the store. With a lock-free queue kind it
+// may have stopped at a publisher's reserved slot instead, the records it
+// promoted still queued behind it, and a fetch parked beside them was told
+// nothing. The claim announces them while the queue still counts anything.
+func TestAClaimStoppedByAReservedSlotAnnouncesWhatItPromoted(t *testing.T) {
+	clk := &manualClock{now: time.Unix(1_700_000_000, 0)}
+	e, err := New(Config[int64]{
+		Kinds: KindSet{Arch: PerSubEnvelopes, Queue: queue.MutexRing}, Clock: clk,
+		Clone:           func(v int64) int64 { return v },
+		DefaultTopology: TopologyConfig{Partitions: 1, AckDeadline: -1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	top, sub, c := queueSub(t, e)
+	const delay = 10 * time.Millisecond
+	if err := top.Publish(context.Background(), Publish[int64]{Payload: 1, Size: 1, Delay: delay}); err != nil {
+		t.Fatal(err)
+	}
+	clk.waitArmed(t, delay)
+	st := sub.lanes[0].store.(*persubStore[int64])
+	held := st.ready
+	st.ready = readyQueue[*Envelope[int64]]{q: reservedQueue[*Envelope[int64]]{Queue: held.q}}
+	clk.set(delay)
+	if n, _ := c.Fetch(poll(t), make([]Claim[int64], 4)); n != 0 {
+		t.Fatalf("the fetch took %d records past the reserved slot", n)
+	}
+	if at, now := st.Next(), e.now(); at == 0 || at > now {
+		t.Fatalf("after a claim stopped at a reserved slot with the record it promoted behind it, Next = %d at %d, "+
+			"want a time that has passed", at, now)
+	}
+	if n := st.Promote(e.now()); n != 1 {
+		t.Fatalf("Promote reported %d records, want the 1 the claim promoted and left", n)
+	}
+	st.ready = held // the publisher writes its slot
+	if n, _ := c.Fetch(poll(t), make([]Claim[int64], 4)); n != 1 {
+		t.Fatalf("once the slot was written the fetch took %d records, want the promoted one", n)
+	}
 }
 
 // TestSchedulerExpiresLease: the lease deadline of a delivery is reclaimed by

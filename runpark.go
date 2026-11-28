@@ -18,8 +18,8 @@ import (
 // It does not keep its worker: the worker hands the slot over and takes the
 // next delivery. One goroutine waits for the earliest due delivery on one
 // timer. It is started by the first delivery parked, so a run that never
-// parks one costs nothing, and the runner is its owner: flushPark closes it
-// and waits for it.
+// parks one costs nothing, and the runner is its owner: shutdown closes it
+// (closePark) and waits for it.
 type park struct {
 	mu     sync.Mutex
 	items  []parked
@@ -82,7 +82,7 @@ func (r *runner) requeueAfter(it *runItem, delay time.Duration) {
 		r.requeue(d)
 		return
 	}
-	r.awaitHaltedFetch()
+	r.awaitStoppedFetch()
 	if r.delayed {
 		err := d.Nack(NackDelay(delay))
 		for i := 1; i <= settleRetries && retriable(d, err) && !errors.Is(err, ErrUnsupported); i++ {
@@ -131,8 +131,15 @@ func (r *runner) leave(it *runItem) {
 // due time and past the half of its lease it was cut to, a backoff for each
 // refusal. A park that has closed waits for nothing, so there the retries
 // are made in place, the pauses of a stopping runner returning at once.
+//
+// A hold that ends once the runner has stopped is requeued only after the
+// fetch loop has returned, as requeue is (awaitStoppedFetch). The park goes
+// on ending holds until shutdown flushes it, which is after the loop has
+// returned, and a hold that ended in between was fetched straight back and
+// given back again.
 func (r *runner) endHold(e parked) {
 	it := e.it
+	r.awaitStoppedFetch()
 	if e.tries == 0 && r.leases != nil {
 		r.leases.release(&it.lease)
 	}
@@ -250,7 +257,8 @@ func (r *runner) parkUntil(it *runItem, delay time.Duration, kept bool) time.Tim
 }
 
 // parkLoop is the park's goroutine: it gives back each held delivery that
-// is due, then waits for the next one, a new one, or the park's close.
+// is due, then waits for the next one, a new one, or the park's close, when
+// it gives back every delivery the park still holds and returns (closePark).
 func (r *runner) parkLoop(wake, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
 	var t clock.Timer
@@ -281,6 +289,16 @@ func (r *runner) parkLoop(wake, stop <-chan struct{}, done chan<- struct{}) {
 		case <-fire:
 		case <-wake:
 		case <-stop:
+			// The park is closed, so nothing is added to it any more: a
+			// refused requeue is retried in place (retryLater).
+			p := &r.parked
+			p.mu.Lock()
+			items := p.items
+			p.items = nil
+			p.mu.Unlock()
+			for _, e := range items {
+				r.endHold(e)
+			}
 			return
 		}
 	}
@@ -310,33 +328,30 @@ func (p *park) due(now time.Time, ready []parked) ([]parked, time.Time) {
 	return ready, next
 }
 
-// flushPark gives back at once every delivery the park holds, closes the
-// park, so that a delivery parked afterwards goes back at once too, and
-// waits for its goroutine to return. It is idempotent and safe from any
-// goroutine.
+// closePark closes the park, so that a delivery parked afterwards goes back
+// at once, and has its goroutine give back at once every delivery the park
+// holds and return. It returns the channel that is closed once the goroutine
+// has, nil when the park never held a delivery and so has no goroutine. It is
+// idempotent.
 //
-// The runner's shutdown calls it as the fetch stops, so a held delivery goes
-// back before Run returns, and so before the drain a consumer's Shutdown or a
-// client's waits for has finished and before the backend closes; the stop
-// does not wait out its delay. A prompt Close has cancelled the consumer's
+// The runner's shutdown calls it as the fetch stops and waits on the channel
+// once the lanes have drained, so a held delivery goes back before Run
+// returns, and so before the drain a consumer's Shutdown or a client's waits
+// for has finished and before the backend closes; the stop does not wait out
+// its delay. The requeues run beside the drain, not ahead of it: one at a
+// time, a round trip each, they held up the start of WithDrainTimeout's
+// patience by as much. A prompt Close has cancelled the consumer's
 // settlements before anything else (ConsumerHandle.interrupt), so there the
 // requeue fails, as a cut handler's does, and the source's close gives the
-// delivery back.
-func (r *runner) flushPark() {
+// delivery back; so it does when a Shutdown closes the source at the drain
+// timeout while the requeues are still going.
+func (r *runner) closePark() <-chan struct{} {
 	p := &r.parked
 	p.mu.Lock()
-	items := p.items
-	p.items = nil
+	defer p.mu.Unlock()
 	if !p.closed && p.stop != nil {
 		close(p.stop)
 	}
 	p.closed = true
-	done := p.done
-	p.mu.Unlock()
-	for _, e := range items {
-		r.endHold(e)
-	}
-	if done != nil {
-		<-done
-	}
+	return p.done
 }

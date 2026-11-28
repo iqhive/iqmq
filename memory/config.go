@@ -194,7 +194,12 @@ type TopologyConfig struct {
 	// DeadLetterTopic names the topic a record is published to once it has
 	// used up its attempts, and the destination an explicit Reject routes
 	// to. The topic must already exist: the engine never creates one behind
-	// the operator's back.
+	// the operator's back. A topic that names itself, as the dead-letter
+	// topic does when it takes a DefaultTopology naming it, has no
+	// dead-letter topic: a record that uses its attempts there is discarded
+	// and counted in Snapshot.Dropped, not published back into it, and an
+	// explicit Reject there is refused with ErrUnsupported and settles
+	// nothing, as on a topic with no dead-letter topic.
 	DeadLetterTopic string
 	// MaxMessageSize rejects a larger publication with ErrMessageTooLarge. A
 	// non-positive value means no limit.

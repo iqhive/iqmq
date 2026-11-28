@@ -2,11 +2,14 @@ package engine
 
 import (
 	"errors"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/iqhive/iqmq/internal/clock"
 	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/internal/fuzzutil"
 )
@@ -544,5 +547,125 @@ func TestExpiredRedeliveriesReArmTheSweep(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+// countingClock is the real clock, counting the timers the engine makes. The
+// scheduler makes one each time it goes to sleep, so the count is how often
+// it woke.
+type countingClock struct {
+	clock.Real
+	timers atomic.Int64
+}
+
+func (c *countingClock) NewTimer(d time.Duration) clock.Timer {
+	c.timers.Add(1)
+	return c.Real.NewTimer(d)
+}
+
+// TestADueRedeliveryNobodyClaimsLetsTheSchedulerSleep: a redelivery waits for
+// its due time in the lane's redelivery queue, and the queue named the
+// earliest time of every timed entry, including one whose time had come and
+// that nobody had claimed. The lane then reported a time that had passed, was
+// re-armed a millisecond ahead (lane.nextEvent), and the scheduler ticked it
+// every millisecond for as long as the redelivery waited, each tick scanning
+// the whole queue and waking every waiter: for ever on a subscription whose
+// consumers had gone. Once the wake for a due redelivery has gone out, the
+// lane sleeps until its next real event.
+//
+// "sealed" is the strict lane whose head is still waiting while the entry
+// behind it has come due: nothing can be claimed, and the lane sleeps until
+// the head's own time.
+func TestADueRedeliveryNobodyClaimsLetsTheSchedulerSleep(t *testing.T) {
+	for _, k := range RetryLanes() {
+		for _, sealed := range []bool{false, true} {
+			name := k.String()
+			if sealed {
+				name += "/sealed"
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					clk := &countingClock{}
+					ks := referenceKinds()
+					ks.RetryLane = k
+					e, err := New(Config[int64]{
+						Kinds: ks, Clock: clk, Clone: func(v int64) int64 { return v },
+						DefaultTopology: TopologyConfig{Partitions: 1, AckDeadline: -1},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = e.Close() })
+					topo := TopologyConfig{}
+					if sealed {
+						topo.Ordering = OrderingStrict
+					}
+					top, err := e.CreateTopic("t", topo)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sub, err := top.Subscribe("s", SubscriptionConfig{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					c, err := sub.Attach(ConsumerConfig{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for i := range 2 {
+						if err := top.Publish(t.Context(), Publish[int64]{Payload: int64(i), Size: 1}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					cl := fetchSeqs(t, c, 2)
+					if len(cl) != 2 {
+						t.Fatalf("fetch = %v", seqs(cl))
+					}
+					// The second record comes due in 10ms. The first waits an
+					// hour: under strict ordering it heads the lane and holds
+					// the second behind it, and otherwise it is only the
+					// lane's next real event.
+					if err := c.Nack(cl[1].Env, cl[1].Gen, 10*time.Millisecond); err != nil {
+						t.Fatal(err)
+					}
+					if err := c.Nack(cl[0].Env, cl[0].Gen, time.Hour); err != nil {
+						t.Fatal(err)
+					}
+					// The subscription outlives its consumer.
+					if err := c.Close(); err != nil {
+						t.Fatal(err)
+					}
+					time.Sleep(20 * time.Millisecond)
+					synctest.Wait()
+					before := clk.timers.Load()
+					time.Sleep(time.Second)
+					synctest.Wait()
+					if woke := clk.timers.Load() - before; woke > 2 {
+						t.Fatalf("the scheduler woke %d times in a second over a due redelivery nobody claimed (%+v)",
+							woke, sub.Inspect())
+					}
+					// The redeliveries are still there, each when it is due: on
+					// a sealed lane (strict ordering, or BlockLane) the second
+					// waits for the first.
+					c2, err := sub.Attach(ConsumerConfig{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := []uint64{cl[1].Info.Seq}
+					if sealed || k.Blocks() {
+						want = []uint64{}
+					}
+					if got := seqs(fetchSeqs(t, c2, 2)); !slices.Equal(got, want) {
+						t.Fatalf("after the second record's delay, fetch = %v, want %v", got, want)
+					}
+					time.Sleep(time.Hour)
+					synctest.Wait()
+					want = []uint64{cl[0].Info.Seq}
+					if got := seqs(fetchSeqs(t, c2, 2)); !slices.Equal(got, want) {
+						t.Fatalf("after the first record's delay, fetch = %v, want %v", got, want)
+					}
+				})
+			})
+		}
 	}
 }

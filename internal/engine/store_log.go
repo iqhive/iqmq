@@ -448,6 +448,9 @@ type logStore[P any] struct {
 	ring *logRing[P]
 
 	ndelay atomic.Int32
+	// early counts the redeliveries a claim or a depth read promoted on its
+	// own, for Promote to report (persubStore.early).
+	early atomic.Int32
 
 	mu     sync.Mutex
 	cursor uint64
@@ -574,7 +577,7 @@ func (s *logStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pump(now)
+	promoted := s.pump(now)
 	n := 0
 	for n < len(dst) {
 		e, ok := s.popRetry()
@@ -583,6 +586,11 @@ func (s *logStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 		}
 		dst[n] = e
 		n++
+	}
+	if s.retryLen() > 0 {
+		// Only a claim that left promoted redeliveries behind has any to
+		// announce (persubStore.Claim).
+		s.early.Add(int32(promoted))
 	}
 	for n < len(dst) {
 		s.deferNotDue(now)
@@ -639,7 +647,7 @@ func (s *logStore[P]) Depth(now int64) (int, int) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.pump(now)
+	s.early.Add(int32(s.pump(now)))
 	s.deferNotDue(now)
 	ready, delayed, next := s.ring.count(s.cursor, s.gens, now)
 	s.cursor = next
@@ -776,9 +784,14 @@ func (s *logStore[P]) Drain(dst []*Envelope[P]) []*Envelope[P] {
 
 // Next returns the earliest time the subscription would get a record it
 // cannot get now: its own delayed structure, or a log slot that is not due.
+// While a redelivery a claim or a depth read promoted waits for the tick that
+// announces it, that is now (persubStore.Next).
 func (s *logStore[P]) Next() int64 {
 	if s.detached() {
 		return 0
+	}
+	if s.early.Load() > 0 {
+		return s.ln.sub.eng.now()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -879,16 +892,18 @@ func (s *logStore[P]) detached() bool {
 	return s.ln.sub.closed.Load() || s.ln.sub.eng.closing()
 }
 
-// Promote moves the redeliveries that have come due into the retry queue.
-// The log itself needs no promotion: a cursor simply stops at a slot that is
-// not due yet.
+// Promote moves the redeliveries that have come due into the retry queue,
+// and reports them with the ones moved early since the last Promote. The log
+// itself needs no promotion: a cursor simply stops at a slot that is not due
+// yet.
 func (s *logStore[P]) Promote(now int64) int {
+	n := int(s.early.Swap(0))
 	if s.detached() {
-		return 0
+		return n
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n := s.pump(now)
+	n += s.pump(now)
 	s.deferNotDue(now)
 	return n
 }

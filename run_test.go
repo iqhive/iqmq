@@ -1467,6 +1467,131 @@ func TestRunGivesBackItsHeldDeliveriesWhenItStops(t *testing.T) {
 	}
 }
 
+// slowNack is the fake broker with a negative settlement that takes took to
+// answer: a broker round trip, an SQS ChangeMessageVisibility say.
+type slowNack struct {
+	*fakeBroker
+	took time.Duration
+}
+
+// OpenSource wraps the fake's source so that its requeues are slow.
+func (b slowNack) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Source, error) {
+	src, err := b.fakeBroker.OpenSource(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return slowNackSource{Source: src, took: b.took}, nil
+}
+
+// slowNackSource is a fake source whose settler requeues slowly.
+type slowNackSource struct {
+	mq.Source
+	took time.Duration
+}
+
+// Settler wraps the fake's settler.
+func (s slowNackSource) Settler() mq.Settler {
+	return slowNackSettler{Settler: s.Source.Settler(), took: s.took}
+}
+
+// slowNackSettler is a fake settler whose Nack takes took.
+type slowNackSettler struct {
+	mq.Settler
+	took time.Duration
+}
+
+// Nack waits took, or for its context, and then requeues as the fake does.
+func (s slowNackSettler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptions) error {
+	t := time.NewTimer(s.took)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return s.Settler.Nack(ctx, d, o)
+}
+
+// TestRunDrainTimeoutRunsWhileTheHeldDeliveriesGoBack: WithDrainTimeout says
+// a stopping runner waits at most that long for the handlers in flight, and
+// then cancels their contexts. Its timer started only once the park had given
+// back every held delivery, one requeue at a time, so a handler in flight was
+// cut, and Run returned, a requeue round trip late for every held delivery.
+// The patience now runs from the stop.
+func TestRunDrainTimeoutRunsWhileTheHeldDeliveriesGoBack(t *testing.T) {
+	const (
+		held  = 10
+		took  = time.Second
+		drain = 2 * time.Second
+	)
+	for _, stop := range []string{"Run's context", "ConsumerHandle.Drain"} {
+		t.Run(stop, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fb := newFakeBroker(fakeConfig{countless: true, lease: -1}, "orders")
+				cl := mq.NewClient(slowNack{fakeBroker: fb, took: took})
+				defer func() { _ = cl.Close() }()
+				c := consume(t, cl, mq.ConsumerConfig{Prefetch: 16, MaxInFlight: 16})
+				for i := range held {
+					m := &mq.Message{Key: []byte{'p', byte('a' + i)}, Body: []byte("poison")}
+					if err := cl.Publish(context.Background(), "orders", m); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := cl.Publish(context.Background(), "orders", &mq.Message{Key: []byte("slow"), Body: []byte("slow")}); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var failed atomic.Int32
+				slowStarted := make(chan struct{})
+				var cutAt atomic.Int64
+				done := make(chan error, 1)
+				start := time.Now()
+				go func() {
+					done <- c.Run(ctx, mq.HandlerFunc(func(hctx context.Context, d *mq.Delivery) error {
+						if string(d.Key) == "slow" {
+							close(slowStarted)
+							<-hctx.Done()
+							cutAt.Store(int64(time.Since(start)))
+							return hctx.Err()
+						}
+						failed.Add(1)
+						return errors.New("not yet")
+					}),
+						mq.WithOrderingByKey(mq.OrderingRelaxed),
+						mq.WithConcurrency(4),
+						mq.WithRetryBackoff(mq.ConstantBackoff(time.Hour)),
+						mq.WithDrainTimeout(drain))
+				}()
+				<-slowStarted
+				synctest.Wait()
+				if got := failed.Load(); got != held {
+					t.Fatalf("%d deliveries handled and held before the stop, want %d", got, held)
+				}
+				stoppedAt := time.Since(start)
+				switch stop {
+				case "Run's context":
+					cancel()
+				case "ConsumerHandle.Drain":
+					dctx, dcancel := context.WithTimeout(context.Background(), time.Hour)
+					defer dcancel()
+					_ = c.Drain(dctx)
+				}
+				if err := <-done; !errors.Is(err, context.Canceled) && !errors.Is(err, mq.ErrClosed) {
+					t.Errorf("Run = %v, want context.Canceled or ErrClosed", err)
+				}
+				if cut := time.Duration(cutAt.Load()) - stoppedAt; cut != drain {
+					t.Errorf("the handler in flight was cut %v after the stop, want WithDrainTimeout's %v: the drain's "+
+						"timer started only after the %d held deliveries went back, %v each", cut, drain, held, took)
+				}
+				if got := fb.counts("orders", "billing"); got.requeued != held+1 {
+					t.Errorf("counts = %+v, want the %d held deliveries and the cut one requeued", got, held)
+				}
+			})
+		})
+	}
+}
+
 // TestRunHoldsOnlyADeliveryItCanStillRequeue: a source with no settlement at
 // all, NATS Core's, can requeue nothing, so a delivery whose retry it cannot
 // delay is not held for the delay either: its slot would be taken for the

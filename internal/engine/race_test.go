@@ -1441,10 +1441,11 @@ func TestLeaseRefusalRacesSubscriptionClose(t *testing.T) {
 // sweepRig is a lane that a time-to-live sweep is due on: one record that has
 // expired by the time the sweep runs, and survivors behind it that have not.
 // The survivors are what keeps the sweep inside its window: on an
-// architecture whose store expires by draining (expireByDrain), the sweep
-// takes every record out of the store and puts the survivors back, all under
-// the lane mutex, and the more it has to move the longer the window that
-// anything not taking that mutex can run into.
+// architecture whose store expires by scanning its ready records
+// (persubStore.ExpireTTL), the sweep takes every ready record out of the
+// store's ready structure and keeps the survivors, all under the lane mutex,
+// and the more it has to move the longer the window that anything not taking
+// that mutex can run into.
 type sweepRig struct {
 	eng      *Engine[int64]
 	top      *Topic[int64]
@@ -1616,8 +1617,9 @@ func TestTTLSweepRacesSeek(t *testing.T) {
 }
 
 // holdLikeASweep puts the lane where a time-to-live sweep on an architecture
-// that expires by draining has it halfway through (expireByDrain): the lane
-// mutex held and every record out of the store. The records are still the
+// that expires by draining had it halfway through, before a sweep kept its
+// survivors in the store (persubStore.ExpireTTL): the lane mutex held and
+// every record out of the store. The records are still the
 // lane's and still booked against it. resume puts them back as the sweep
 // does, in the order they came out, and releases the mutex.
 //
