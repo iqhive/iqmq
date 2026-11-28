@@ -60,6 +60,22 @@ pair's subscription. A detached subscription is not refused by `Purge` or
 is gone: once (`orders/eu`, `billing`)'s topic is deleted, a `Purge` or a
 `DeleteSubscription` of (`orders`, `eu/billing`) acts on its subscription.
 
+The check compares topic IDs. A portable topic names no project, and a
+subscription in the client's project that follows another project's topic of
+the same ID is the usual cross-project layout: (`orders`, `billing`) on a
+client of `consumer-proj` opens `consumer-proj`'s subscription
+`orders~billing`, or the one `Config.SubscriptionIDs` names, when it is
+attached to `projects/producer-proj/topics/orders`. Two pairs that share an
+identifier have different topic IDs, so the check still tells them apart. A
+topic given as a resource name (`projects/p/topics/t`) is compared whole,
+project included. v1.1.4 compared the portable topic qualified in the
+client's own project, so it refused every cross-project subscription with
+`CodeConflict`, which v1.1.3 had opened. Under `Config.AutoCreate`,
+`EnsureSubscription` and a consumer's open still ensure the portable topic in
+the client's own project first, so `consumer-proj` gets an empty `orders`
+topic beside the subscription, as earlier versions did. Leave `AutoCreate`
+off on such a consumer if you do not want it.
+
 A `~` in a subscription name stands as it is, so `eu~billing` and `eu/billing`
 of one topic name one subscription, `orders~eu~billing`, and consumers of the
 two share its messages. That has been so since the first release, and the
@@ -80,7 +96,8 @@ topic check needs nothing more.
 |---|---|
 | topic `orders` | topic `<TopicPrefix>orders` |
 | topic `orders/eu` | topic `<TopicPrefix>orders~eu` |
-| topic that is already a resource name (`projects/p/topics/t`) | used verbatim |
+| topic that is a topic's full resource name (`projects/p/topics/t`) | used verbatim, without `TopicPrefix` |
+| any other topic starting `projects/` (`projects/orders`) | topic `<TopicPrefix>projects~orders` |
 | (topic `orders`, subscription `workers`) | subscription `<SubscriptionPrefix>orders~workers` |
 | (topic, subscription) named in `Config.SubscriptionIDs` | that identifier, verbatim |
 
@@ -92,7 +109,11 @@ silently read the first topic's messages. `Config.SubscriptionIDs`, keyed by
 `"<topic>/<subscription>"`, is the escape hatch for a deployment whose
 subscriptions are named by Terraform or by a naming policy. The key has the
 same ambiguity (`orders/eu/billing` names both pairs above), and the same
-topic check applies to an identifier it names.
+topic check applies to an identifier it names: the subscription must follow a
+topic with the ID the key's topic maps to, in this project or another. To
+consume a subscription of a topic under another name, give that topic as its
+resource name (`projects/p/topics/t`), with the key
+`"projects/p/topics/t/<subscription>"` if the subscription needs naming too.
 
 `Admin().ListTopics` reports each topic under `Config.TopicPrefix` as the
 portable topic that addresses it, with the prefix taken off and each `~`
@@ -101,14 +122,25 @@ one whose ID reads back to no portable topic (`a~~b`, `a+b`, made by hand).
 Earlier versions reported the topic ID as it stands, so under a prefix
 `DeleteTopic` of a listed name prefixed it again, found nothing and answered
 nil, and `iqmq topology apply` reported every topic it had ensured as not
-visible.
+visible. `Config.APITimeout` bounds each page of the listing, counted from
+when your loop asks for the next topic, not the whole iteration; a deadline
+on your own context still bounds the whole of it. Earlier versions gave the
+whole iteration one `APITimeout`, your loop's own work included, so a loop
+that made a call per listed topic failed part-way through a large project.
 
 An identifier the service's grammar would refuse, or one over its 255
 characters, is a **construction** failure and not a surprise at the first
-message. A topic that is already a fully qualified resource name is passed
-through, which is reachable only through the SPI: `mq.ValidateTopic` refuses a
-name with a `/` and a scheme in it, so a portable caller uses `Config.TopicPrefix`.
-Both arms address such a name in the project it names. The v1 library can only
+message. A topic that is a topic's full resource name,
+`projects/<project>/topics/<topic>`, is passed through, and so is a
+subscription that is `projects/<project>/subscriptions/<subscription>`.
+`mq.ValidateTopic` accepts both, so a portable caller can name another
+project's topic this way. `Config.TopicPrefix` does not apply to such a name:
+the prefix is a naming convention, and IAM is what keeps one deployment out of
+another's topics. Any other name starting `projects/` is an ordinary portable
+name and is mapped like one. Earlier versions passed every name starting
+`projects/` through, so `projects/orders` went to the service as a resource
+name, which it refused (`InvalidArgument`), and no prefix applied to it.
+Both arms address a resource name in the project it names. The v1 library can only
 create a topic or subscription in the client's own project, so `v1compat`
 refuses to create one qualified with another project.
 
@@ -201,6 +233,14 @@ nothing. Nor does `Flush` call the library's before the publisher's first
 publication has been handed over, which is the other race of the same kind.
 A context that had ended before the call gets the context's error every time,
 and the library's flush is still started, so an ended `Flush` still sends.
+
+A publication made beside `Close` is published or refused with `ErrClosed`.
+`Close` waits for a publication being handed to the library, one held by
+publish flow control included, before it stops the publisher, whose `Stop`
+then publishes it; one that starts after is refused before the library sees
+it. Earlier versions could hand a publication that passed the closed check to
+the stopped publisher, whose "Stop has been called" answer was reported as
+`CodeUnknown`, not retryable, though nothing was sent. Both arms had it.
 
 **A refusal after a retried attempt is ambiguous.** The client library repeats
 a publish RPC on `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `INTERNAL`,
@@ -618,7 +658,14 @@ any other as it was published, whatever it looks like; a
 `MetadataPortableEnvelope` consumer unwraps every body; `MetadataNativeStrict`
 and `MetadataLenientDrop` unwrap nothing, so a marked body arrives with its
 envelope as its body. A `Reject` of such a delivery marks the dead-letter copy
-again. Earlier versions of the `Adaptive` consumer decided from the body, so a
+again. An unwrapped body takes all its metadata from the envelope, marked or
+not, and the attributes beside it are not read. The core's route
+(`mq.WithDeadLetter`) copies such a delivery without the marker, the envelope
+as the body and the provenance as attributes, so a `MetadataPortableEnvelope`
+reader of that topic gets the message the envelope holds, as `drivers/sqs`
+gives it. Earlier versions read the attributes over the unwrapped message,
+which emptied its identifier and properties and added the provenance to its
+headers. Earlier versions of the `Adaptive` consumer decided from the body, so a
 native publication whose payload was a whole envelope (a relay forwarding what
 a `NativeStrict` consumer received, a replayed record, an upload published as
 it came) was delivered as the message inside it, body, key and headers, or for
@@ -996,11 +1043,13 @@ nobody can measure.
 forward is always available — which is why it is native while seeking *backwards*
 is conditional on `Config.RetainAcked` or on topic message retention.
 
-**A topic that is already a resource name reaches the driver only through the
-SPI.** `mq.ValidateTopic` refuses a name with a `/` and a scheme in it, so
-`Client.Publisher(… Topic: "projects/p/topics/t")` fails in the core.
-`Config.TopicPrefix` and `Config.SubscriptionIDs` are the reachable forms. This
-is the recorded finding shared with `drivers/sqs` and `drivers/snssqs`.
+**A topic's resource name is a portable topic too.** `mq.ValidateTopic`
+accepts `projects/p/topics/t`, so `Client.Publisher(… Topic:
+"projects/p/topics/t")` publishes to that topic of project `p`, outside
+`Config.TopicPrefix`. The SQS queue URL and the SNS topic ARN carry a `:`,
+which `mq.ValidateTopic` refuses, so on `drivers/sqs` and `drivers/snssqs` that
+form is reachable only through the SPI. Earlier versions of this page said the
+same of Pub/Sub, which was never so.
 
 **The client library's stream keep-alive handler outlives a closed source by up
 to ten seconds.** It exits on its own tickers rather than on the iterator's stop

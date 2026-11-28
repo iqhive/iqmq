@@ -2,11 +2,15 @@ package gcppubsub_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2"
+	pubsubpb "cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
+	"google.golang.org/api/option"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -347,5 +351,96 @@ func TestTheTopicCheckIsSkippedWhereTheSubscriptionCannotBeRead(t *testing.T) {
 	srv.AdminErr = nil
 	if info := subInfo(t, srv, tp, "workers"); info.Exists {
 		t.Errorf("the subscription is still there after DeleteSubscription without get")
+	}
+}
+
+// TestASubscriptionFollowingAnotherProjectsTopicIsOpened: a subscription in
+// the consumer's project attached to the producer project's topic of the same
+// name is the usual cross-project layout, whether it is named through
+// Config.SubscriptionIDs or after the driver's own derivation. The topic
+// check compared the attached topic with the portable topic qualified in the
+// client's project, so after the upgrade to v1.1.4 the consumer's open,
+// EnsureSubscription and Purge refused it with CodeConflict, blaming two pairs
+// that share an identifier; v1.1.3 opened it and delivered. A portable topic
+// names no project, so what the check compares is the topic ID.
+func TestASubscriptionFollowingAnotherProjectsTopicIsOpened(t *testing.T) {
+	portable := func(topic string) string { return topic }
+	qualified := func(topic string) string { return "projects/producer-proj/topics/" + topic }
+	for _, tc := range []struct {
+		name  string
+		topic func(topic string) string
+		id    func(topic string) string
+		ids   func(topic string) map[string]string
+	}{
+		{
+			"named in SubscriptionIDs", portable, func(string) string { return "billing" },
+			func(topic string) map[string]string { return map[string]string{topic + "/billing": "billing"} },
+		},
+		{
+			"derived", portable, func(topic string) string { return topic + "~billing" },
+			func(string) map[string]string { return nil },
+		},
+		{
+			// The spelling the page gives for a topic of another name.
+			"the topic as its resource name", qualified, func(string) string { return "billing" },
+			func(topic string) map[string]string {
+				return map[string]string{qualified(topic) + "/billing": "billing"}
+			},
+		},
+	} {
+		for _, auto := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, AutoCreate %v", tc.name, auto), func(t *testing.T) {
+				live := newLive(t)
+				producer := live.open(t, func(c *gps.Config) { c.ProjectID = "producer-proj" })
+				tp := newTopic("xproject")
+				admin, err := producer.Admin()
+				if err != nil {
+					t.Fatalf("Admin: %v", err)
+				}
+				if err := admin.EnsureTopic(t.Context(), mq.TopicSpec{Name: tp}); err != nil {
+					t.Fatalf("EnsureTopic: %v", err)
+				}
+				// Terraform, in the consumer's project.
+				native, err := pubsub.NewClient(t.Context(), "consumer-proj", option.WithGRPCConn(live.conn))
+				if err != nil {
+					t.Fatalf("pubsub.NewClient: %v", err)
+				}
+				defer func() { _ = native.Close() }()
+				if _, err := native.SubscriptionAdminClient.CreateSubscription(t.Context(), &pubsubpb.Subscription{
+					Name:  "projects/consumer-proj/subscriptions/" + tc.id(tp),
+					Topic: "projects/producer-proj/topics/" + tp,
+				}); err != nil {
+					t.Fatalf("CreateSubscription: %v", err)
+				}
+				consumer := live.open(t, func(c *gps.Config) {
+					c.ProjectID = "consumer-proj"
+					c.AutoCreate = auto
+					c.SubscriptionIDs = tc.ids(tp)
+				})
+				cadmin, err := consumer.Admin()
+				if err != nil {
+					t.Fatalf("Admin: %v", err)
+				}
+				ctp := tc.topic(tp)
+				if err := cadmin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: ctp, Name: "billing"}); err != nil {
+					t.Errorf("EnsureSubscription = %v (code %v)", err, mq.CodeOf(err))
+				}
+				if err := cadmin.Purge(t.Context(), ctp, "billing"); err != nil {
+					t.Errorf("Purge = %v (code %v)", err, mq.CodeOf(err))
+				}
+				cons, err := consumer.Consumer(t.Context(), mq.ConsumerConfig{Topic: ctp, Subscription: "billing"})
+				if err != nil {
+					t.Fatalf("a consumer of the consumer project's subscription to the producer project's %s = %v "+
+						"(code %v); v1.1.3 opened it", tp, err, mq.CodeOf(err))
+				}
+				defer func() { _ = cons.Close() }()
+				if err := producer.Publish(t.Context(), tp, &mq.Message{Body: []byte("cross-project")}); err != nil {
+					t.Fatalf("Publish: %v", err)
+				}
+				if d := receiveOne(t, cons, 5*time.Second); string(d.Body) != "cross-project" {
+					t.Errorf("delivered %q", d.Body)
+				}
+			})
+		}
 	}
 }

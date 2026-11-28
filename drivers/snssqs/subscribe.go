@@ -1,6 +1,7 @@
 package snssqs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -45,15 +46,19 @@ const protocolSQS = "sqs"
 //
 // The sequence, and why it is this way round:
 //
-//  1. the queue, through the INNER driver when this call may create it, so
-//     that the queue is created with the inner driver's attributes and the
-//     AutoCreate opt-in is one flag rather than two ([Backend.queueURL]);
+//  1. the queue, created through the INNER driver when this call may create
+//     it, so that the queue is created with the inner driver's attributes
+//     and the AutoCreate opt-in is one flag rather than two
+//     ([Backend.queueURL]);
 //  2. the queue's ARN, which is the only thing Subscribe will take as an
 //     endpoint;
 //  3. the topic ARN;
 //  4. the subscription — found among the topic's own, by protocol and
 //     endpoint, or created;
-//  5. RawMessageDelivery, VERIFIED rather than assumed.
+//  5. RawMessageDelivery, VERIFIED rather than assumed;
+//  6. for a subscription that was already there, the queue's access policy
+//     ([Backend.allowTopic]), which the creation in step four writes first,
+//     and step one's recreation of a queue writes too.
 //
 // Step five is verified even for a subscription this driver has just created
 // with the attribute set, and that is deliberate: "I asked for raw delivery"
@@ -75,6 +80,14 @@ const protocolSQS = "sqs"
 // or a subscription that is not there is refused naming the setting. That
 // turns a mystery, a consumer that receives nothing for ever, into a
 // configuration error.
+//
+// Step six is why a subscription that exists does not hide its queue: the
+// policy used to be read and written only when the subscription was created,
+// so a queue whose policy had been replaced by one without the grant was
+// opened, and a queue deleted by hand and created again (the SNS subscription
+// stays, found by the queue's ARN) was left with no policy. On a real account
+// SNS delivers into neither, and the consumer received nothing. A policy the
+// reader cannot make sense of is not refused ([policyAllows]).
 func (b *Backend) subscription(ctx context.Context, topic, sub string, create bool) (resolvedSub, error) {
 	out, err := b.locate(ctx, topic, sub, create)
 	if !create && (err == errNoQueue || err == errNoSNSSubscription) { //nolint:errorlint // the sentinels themselves: errors.Is matches any NotFound
@@ -85,6 +98,11 @@ func (b *Backend) subscription(ctx context.Context, topic, sub string, create bo
 	}
 	if err := b.checkRawDelivery(ctx, out.ARN, out.QueueARN); err != nil {
 		return resolvedSub{}, err
+	}
+	if !out.subCreated && !out.queueCreated && !b.cfg.NoQueuePolicy {
+		if err := b.allowTopic(ctx, out.QueueURL, out.QueueARN, out.TopicARN, false); err != nil {
+			return resolvedSub{}, err
+		}
 	}
 	b.mu.Lock()
 	if !b.closed {
@@ -116,15 +134,15 @@ func (b *Backend) locate(ctx context.Context, topic, sub string, create bool) (r
 	if err != nil {
 		return resolvedSub{}, err
 	}
-	url, err := b.queueURL(ctx, name, create)
+	url, queueCreated, err := b.queueURL(ctx, name, create)
 	if err != nil {
 		return resolvedSub{}, err
 	}
 	arn, err := b.queueARN(ctx, url)
 	if missingQueue(err) {
-		// The URL came from the inner driver's cache and the queue has
-		// gone since, deleted by hand. It is the same answer as a lookup
-		// that finds no queue, and not a CodeUnknown.
+		// The queue has gone since the lookup, deleted by hand. It is the
+		// same answer as a lookup that finds no queue, and not a
+		// CodeUnknown.
 		return resolvedSub{}, errNoQueue
 	}
 	if err != nil {
@@ -134,13 +152,24 @@ func (b *Backend) locate(ctx context.Context, topic, sub string, create bool) (r
 	if err != nil {
 		return resolvedSub{}, err
 	}
-	out := resolvedSub{QueueName: name, QueueURL: url, QueueARN: arn, TopicARN: topicARN}
+	out := resolvedSub{QueueName: name, QueueURL: url, QueueARN: arn, TopicARN: topicARN, queueCreated: queueCreated}
 	existing, err := b.findSubscription(ctx, topicARN, arn)
 	switch {
 	case err != nil:
 		return resolvedSub{}, err
 	case existing != "":
 		out.ARN = existing
+		// This call created the queue of a subscription that was already
+		// there (the queue was deleted by hand), so it writes the policy a
+		// queue created with its subscription gets. It is here, not in
+		// subscription, because every resolution that may create can
+		// recreate the queue, TypedAdmin's under AutoCreate among them, and
+		// the next one finds the queue there and writes nothing.
+		if queueCreated && !b.cfg.NoQueuePolicy {
+			if err := b.allowTopic(ctx, url, arn, topicARN, true); err != nil {
+				return resolvedSub{}, err
+			}
+		}
 	case !create:
 		return resolvedSub{}, errNoSNSSubscription
 	default:
@@ -148,7 +177,7 @@ func (b *Backend) locate(ctx context.Context, topic, sub string, create bool) (r
 		if err != nil {
 			return resolvedSub{}, err
 		}
-		out.ARN = created
+		out.ARN, out.subCreated = created, true
 	}
 	return out, nil
 }
@@ -166,40 +195,37 @@ func (b *Backend) queueName(topic, sub string) (string, error) {
 }
 
 // queueURL resolves the subscription's queue, creating it only when create
-// says this call may provision, and answering errNoQueue for a queue that is
-// not there and may not be created.
+// says this call may provision and reporting whether it did, and answering
+// errNoQueue for a queue that is not there and may not be created.
 //
-// The queue goes through the inner driver, whose AutoCreate IS this driver's
-// ([Config.sqsConfig] forwards it), so a queue it creates has the inner
-// driver's attributes and its failures are the inner driver's to map. That
-// driver creates a missing queue whenever AutoCreate is on, though, and a
-// call that must not provision cannot go through it then: a
-// DeleteSubscription of a subscription that never existed used to create its
-// queue. Such a call looks the queue up itself. The other way round,
+// The queue is looked up every time, never answered from the inner driver's
+// cache of queue URLs, which only that driver's own DeleteTopic forgets:
+// after another process deleted a subscription's queue, the cached URL named
+// a queue that was gone, and EnsureSubscription and every open under
+// AutoCreate answered NotFound until the process restarted. A call that must
+// not provision creates nothing whatever AutoCreate says: a DeleteSubscription
+// of a subscription that never existed used to create its queue.
+//
+// A queue is created through the inner driver's EnsureTopic, whose AutoCreate
+// IS this driver's ([Config.sqsConfig] forwards it), so it has the inner
+// driver's attributes, its failures are the inner driver's to map, and the
+// inner driver caches its URL for the source opened on it.
 // Admin().EnsureSubscription is the explicit form of the opt-in and creates a
-// missing queue with AutoCreate off, through the inner driver's own
-// EnsureTopic, as Admin().EnsureTopic creates the topic.
-func (b *Backend) queueURL(ctx context.Context, name string, create bool) (string, error) {
-	if b.cfg.AutoCreate && !create {
-		return b.lookupQueue(ctx, name)
-	}
-	url, err := b.inner.QueueURL(ctx, name)
-	if b.cfg.AutoCreate || mq.CodeOf(err) != mq.CodeNotFound {
-		return url, err
-	}
-	// AutoCreate is off, so the inner driver created nothing, and NotFound
-	// is its answer for a queue that does not exist.
-	if !create {
-		return "", errNoQueue
+// missing queue with AutoCreate off, as Admin().EnsureTopic creates the topic.
+func (b *Backend) queueURL(ctx context.Context, name string, create bool) (string, bool, error) {
+	url, err := b.lookupQueue(ctx, name)
+	if err != errNoQueue || !create { //nolint:errorlint // the sentinel itself: errors.Is matches any NotFound
+		return url, false, err
 	}
 	inner, err := b.inner.Admin()
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if err := inner.EnsureTopic(ctx, mq.TopicSpec{Name: name}); err != nil {
-		return "", err
+		return "", false, err
 	}
-	return b.inner.QueueURL(ctx, name)
+	url, err = b.inner.QueueURL(ctx, name)
+	return url, err == nil, err
 }
 
 // lookupQueue is the queue's URL, and errNoQueue for a queue that does not
@@ -316,7 +342,7 @@ func subscriptionARN(s string) bool { return strings.HasPrefix(s, arnPrefix) }
 // the narrow version.
 func (b *Backend) createSubscription(ctx context.Context, topicARN, queueARN, queueURL, sub string) (string, error) {
 	if !b.cfg.NoQueuePolicy {
-		if err := b.allowTopic(ctx, queueURL, queueARN, topicARN); err != nil {
+		if err := b.allowTopic(ctx, queueURL, queueARN, topicARN, true); err != nil {
 			return "", err
 		}
 	}
@@ -387,12 +413,17 @@ func (b *Backend) checkRawDelivery(ctx context.Context, subARN, queueARN string)
 }
 
 // allowTopic writes the SQS access policy that lets one SNS topic deliver into
-// one queue, and only when the queue has no policy at all.
+// one queue, and only when the queue has no policy at all and write says this
+// call made what the policy is for: the subscription, or for one that was
+// already there, the queue. A queue that has a policy is refused when the
+// policy has no grant for the topic, whatever write says (one this driver
+// cannot read is not refused), and a queue without one that this call did not
+// create is left as it is.
 //
 // The policy is built with encoding/json rather than by string concatenation:
 // both ARNs come from outside this process, and a quote in one of them would
 // otherwise produce a policy document that means something else.
-func (b *Backend) allowTopic(ctx context.Context, queueURL, queueARN, topicARN string) error {
+func (b *Backend) allowTopic(ctx context.Context, queueURL, queueARN, topicARN string, write bool) error {
 	out, err := b.queues.GetQueueAttributes(ctx, &awssqs.GetQueueAttributesInput{
 		QueueUrl:       aws.String(queueURL),
 		AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNamePolicy},
@@ -406,9 +437,12 @@ func (b *Backend) allowTopic(ctx context.Context, queueURL, queueARN, topicARN s
 		// policy that does not let this topic deliver used to be left
 		// alone and the subscription made anyway, which is a subscription
 		// that silently receives nothing.
-		if !policyAllows(existing, queueARN, topicARN) {
+		if allows, read := policyAllows(existing, queueARN, topicARN); read && !allows {
 			return errQueuePolicyDenies
 		}
+		return nil
+	}
+	if !write {
 		return nil
 	}
 	doc, err := json.Marshal(queuePolicy{
@@ -463,12 +497,18 @@ type (
 // has one, matches the topic. A Deny is not evaluated, so a policy this
 // accepts can still refuse; one this refuses has no grant for the topic at
 // all.
-func policyAllows(doc, queueARN, topicARN string) bool {
+//
+// read is false for a document in a shape this reader does not know, which
+// is an answer it cannot give rather than a refusal: the caller goes ahead.
+// Taking every such document as "no grant" refused, at every open of an
+// existing subscription, policies that do grant the topic, such as one whose
+// other statement carries a boolean condition value.
+func policyAllows(doc, queueARN, topicARN string) (allows, read bool) {
 	var p struct {
 		Statement statements
 	}
 	if err := json.Unmarshal([]byte(doc), &p); err != nil {
-		return false
+		return false, false
 	}
 	for i := range p.Statement {
 		st := &p.Statement[i]
@@ -482,10 +522,10 @@ func policyAllows(doc, queueARN, topicARN string) bool {
 			continue
 		}
 		if sourceAllowed(st.Condition, topicARN) {
-			return true
+			return true, true
 		}
 	}
-	return false
+	return false, true
 }
 
 // sourceAllowed reports whether a statement's conditions let topicARN through:
@@ -598,20 +638,51 @@ func (p *policyPrincipal) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// UnmarshalJSON implements json.Unmarshaler for a string or a list of them.
+// UnmarshalJSON implements json.Unmarshaler for a value or a list of them.
 func (l *stringList) UnmarshalJSON(b []byte) error {
-	var one string
-	if err := json.Unmarshal(b, &one); err == nil {
+	var many []json.RawMessage
+	if err := json.Unmarshal(b, &many); err != nil || many == nil {
+		one, err := policyText(b)
+		if err != nil {
+			return err
+		}
 		*l = stringList{one}
 		return nil
 	}
-	var many []string
-	if err := json.Unmarshal(b, &many); err != nil {
-		return err
+	out := make(stringList, 0, len(many))
+	for _, v := range many {
+		one, err := policyText(v)
+		if err != nil {
+			return err
+		}
+		out = append(out, one)
 	}
-	*l = many
+	*l = out
 	return nil
 }
+
+// policyText is one policy value as text: a string's contents, or the JSON
+// text of a boolean or a number, as IAM reads false and "false" alike. A
+// condition value written unquoted (Terraform's jsonencode writes
+// "aws:SecureTransport": false) made the whole document unreadable.
+func policyText(b []byte) (string, error) {
+	var v any
+	if err := json.Unmarshal(b, &v); err != nil {
+		return "", err
+	}
+	switch v := v.(type) {
+	case string:
+		return v, nil
+	case bool, float64:
+		return string(bytes.TrimSpace(b)), nil
+	}
+	return "", errPolicyValue
+}
+
+// errPolicyValue is a policy value that is neither text, a boolean, a number
+// nor a list of them. It makes the document unreadable, which no caller
+// refuses ([policyAllows]), so it reaches nobody.
+var errPolicyValue = errors.New("iqmq/snssqs: a queue policy value that is not a string, a boolean or a number")
 
 // coversSNS reports whether the principal includes the SNS service.
 func (p policyPrincipal) coversSNS() bool {

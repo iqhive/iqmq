@@ -350,6 +350,12 @@ type RedriveRequest struct {
 //
 // The task needs ARNs rather than URLs, which is two more calls; both are
 // cached for the life of the backend.
+//
+// It creates nothing, whatever Config.AutoCreate says: a Source or a
+// Destination that names no queue is refused with CodeNotFound. It used to
+// create the missing queue under AutoCreate, empty and under the name as
+// given: a missing Source was then refused by StartMessageMoveTask and left
+// behind, and a missing Destination took the moved messages.
 func (a *TypedAdmin) Redrive(ctx context.Context, req RedriveRequest) (string, error) {
 	if req.Source == "" {
 		return "", errNoRedriveSource
@@ -378,11 +384,11 @@ func (a *TypedAdmin) Redrive(ctx context.Context, req RedriveRequest) (string, e
 	return aws.ToString(out.TaskHandle), nil
 }
 
-// arnOf resolves a topic or a queue name to an ARN.
+// arnOf resolves a topic or a queue name to an ARN, creating nothing.
 func (a *TypedAdmin) arnOf(ctx context.Context, nameOrTopic string) (string, error) {
 	url, err := a.b.res.Lookup(ctx, nameOrTopic)
 	if err != nil {
-		url, err = a.b.res.URLOfName(ctx, nameOrTopic)
+		url, err = a.b.res.LookupName(ctx, nameOrTopic)
 		if err != nil {
 			return "", err
 		}
@@ -391,7 +397,12 @@ func (a *TypedAdmin) arnOf(ctx context.Context, nameOrTopic string) (string, err
 }
 
 // SetVisibilityTimeout changes a queue's default visibility timeout, which is
-// the lease every delivery of it gets when a source names none.
+// the lease every delivery of it gets when a receive names none.
+//
+// The service takes whole seconds, and a fraction is rounded up, as the
+// driver's own deadlines are. It used to be cut off, so 500 ms was written as
+// zero, which makes every message of the queue visible to every such receive
+// at once.
 func (a *TypedAdmin) SetVisibilityTimeout(ctx context.Context, topic string, d time.Duration) error {
 	if d <= 0 || d > MaxVisibility {
 		return errAckDeadline
@@ -405,7 +416,7 @@ func (a *TypedAdmin) SetVisibilityTimeout(ctx context.Context, topic string, d t
 	_, err = a.b.api.SetQueueAttributes(callCtx, &sqs.SetQueueAttributesInput{
 		QueueUrl: aws.String(url),
 		Attributes: map[string]string{
-			string(types.QueueAttributeNameVisibilityTimeout): strconv.Itoa(int(d / time.Second)),
+			string(types.QueueAttributeNameVisibilityTimeout): strconv.Itoa(int(visibilitySeconds(d))),
 		},
 	})
 	if err != nil {

@@ -95,6 +95,60 @@ func TestAFullyQualifiedPathIsNotRewrittenByThePrefix(t *testing.T) {
 	}
 }
 
+// TestAPortableTopicStartingWithProjectsIsMappedLikeAnyOther: only a topic's
+// full resource name, projects/<p>/topics/<t>, is passed through. Every
+// other name whose first segment is "projects" is an ordinary portable topic,
+// which mq.ValidateTopic accepts. It was passed to the service as it was, so
+// "projects/orders" could not be created or published to (the emulator
+// answers InvalidArgument, "Invalid [topics] name"), and no TopicPrefix
+// applied to it. The same holds for a subscription and
+// projects/<p>/subscriptions/<s>.
+func TestAPortableTopicStartingWithProjectsIsMappedLikeAnyOther(t *testing.T) {
+	t.Parallel()
+	cfg := gps.Config{ProjectID: "iqmq-test", TopicPrefix: "app-"}
+	for _, tc := range []struct{ topic, want string }{
+		{"projects/orders", "app-projects~orders"},
+		{"projects/p/topics", "app-projects~p~topics"},
+		{"projects/p/topics/t/eu", "app-projects~p~topics~t~eu"},
+		{"projects/p/subscriptions/s", "app-projects~p~subscriptions~s"},
+		{"projects/p/topics/t", "projects/p/topics/t"},
+	} {
+		if err := mq.ValidateTopic(tc.topic); err != nil {
+			t.Fatalf("ValidateTopic(%q) = %v; the premise is a valid portable topic", tc.topic, err)
+		}
+		if got, err := cfg.TopicID(tc.topic); err != nil || got != tc.want {
+			t.Errorf("TopicID(%q) with TopicPrefix %q is (%q, %v), want %q", tc.topic, cfg.TopicPrefix, got, err, tc.want)
+		}
+	}
+	for _, tc := range []struct{ sub, want string }{
+		{"projects/workers", "app-orders~projects~workers"},
+		{"projects/p/subscriptions/s", "projects/p/subscriptions/s"},
+	} {
+		if got, err := cfg.SubscriptionID("orders", tc.sub); err != nil || got != tc.want {
+			t.Errorf("SubscriptionID(orders, %q) is (%q, %v), want %q", tc.sub, got, err, tc.want)
+		}
+	}
+
+	// And the topic is usable end to end, and listed back as itself.
+	admin, srv := adminRig(t, func(c *gps.Config) { c.TopicPrefix = "app-" })
+	if err := admin.EnsureTopic(t.Context(), mq.TopicSpec{Name: "projects/orders"}); err != nil {
+		t.Fatalf("EnsureTopic(projects/orders): %v", err)
+	}
+	if ok, err := srv.Admin().TopicExists(t.Context(), "app-projects~orders"); err != nil || !ok {
+		t.Errorf("EnsureTopic(projects/orders) did not create app-projects~orders (%v)", err)
+	}
+	var listed []string
+	for name, err := range admin.ListTopics(t.Context()) {
+		if err != nil {
+			t.Fatalf("ListTopics: %v", err)
+		}
+		listed = append(listed, name)
+	}
+	if len(listed) != 1 || listed[0] != "projects/orders" {
+		t.Errorf("ListTopics = %q, want [projects/orders]", listed)
+	}
+}
+
 // TestASubscriptionIdentifierTakesItsOverrideFirst.
 //
 // The override map is how a deployment addresses a subscription somebody else

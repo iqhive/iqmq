@@ -588,21 +588,36 @@ func (b *Backend) subscriptionInfo(ctx context.Context, subID string) (psapi.Sub
 // refused with CodeConflict, which no retry changes. Taking the create's
 // AlreadyExists as success without asking is what used to accept them.
 //
-// The names are compared qualified, because the project is what tells a topic
-// of another project from this one's namesake. An arm released before the
-// check reports the topic ID alone, which is compared as one of this project's.
-// A subscription that does not exist, or whose topic the arm does not report,
-// is not refused here.
+// The project is compared only when the call names one. A topic the caller
+// gave as a resource name ("projects/p/topics/t") is compared whole. A
+// portable topic names no project, and a subscription in this project that
+// follows another project's topic of the same ID is the usual cross-project
+// layout, so only the topic IDs are compared, which still tells apart two
+// pairs that share an identifier: their topic IDs differ. Comparing the
+// portable topic qualified in this client's project refused every such
+// subscription. An arm released before the check reports the topic ID
+// alone. A subscription that does not exist, or whose topic the arm does
+// not report, is not refused here.
 func (b *Backend) checkAttached(info psapi.SubscriptionInfo, topic string) error {
 	switch {
 	case !info.Exists || info.Topic == "":
 		return nil
 	case info.Topic == psapi.DetachedTopic:
 		return errSubscriptionDetached
-	case b.qualify(info.Topic) != b.qualify(topic):
-		return fmt.Errorf("%w: it is attached to %s, not %s", errSubscriptionElsewhere, info.Topic, b.qualify(topic))
+	case !b.attachedTo(info.Topic, topic):
+		return fmt.Errorf("%w: it is attached to %s, not %s", errSubscriptionElsewhere, info.Topic, topic)
 	}
 	return nil
+}
+
+// attachedTo reports whether the topic a subscription reports, attached, is
+// the call's topic: the same resource name for a topic given as one, and the
+// same topic ID, in any project, for a portable topic ([Backend.checkAttached]).
+func (b *Backend) attachedTo(attached, topic string) bool {
+	if qualifiedTopic(topic) {
+		return b.qualify(attached) == topic
+	}
+	return lastSegment(attached) == topic
 }
 
 // qualify is a topic's fully qualified name: a topic ID is one of this

@@ -533,16 +533,19 @@ func (e *encoder) decode(src *psapi.Incoming, topic string, dst *mq.Message) err
 	*dst = mq.Message{}
 	switch {
 	case e.mode == mq.MetadataPortableEnvelope, e.mode == mq.MetadataAdaptive && e.enveloped(src):
+		// An unmarked body unwrapped under MetadataPortableEnvelope, such
+		// as the core's dead-letter copy of a NativeStrict delivery, takes
+		// its metadata from the envelope too: the attributes were read over
+		// it, which emptied its identifier and properties.
 		if err := e.force.Unwrap(dst, &raw); err != nil {
 			return err
 		}
+		dst.Topic = topic
+		return nil
 	default:
 		*dst = raw
 	}
 	dst.Topic = topic
-	if e.enveloped(src) && e.unwraps() {
-		return nil
-	}
 	e.decodeMetadata(src, dst)
 	return nil
 }

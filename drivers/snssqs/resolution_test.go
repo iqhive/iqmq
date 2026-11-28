@@ -4,6 +4,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awssqs "github.com/aws/aws-sdk-go-v2/service/sqs"
+	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
+
 	mq "github.com/iqhive/iqmq"
 	sns "github.com/iqhive/iqmq/drivers/snssqs"
 )
@@ -144,5 +148,248 @@ func TestAReopenAfterRawDeliveryWasTurnedOffIsRefused(t *testing.T) {
 	}
 	if mq.CodeOf(err) != mq.CodeInvalidConfig {
 		t.Errorf("the refusal is %v (code %v), want CodeInvalidConfig, as a fresh backend answers", err, mq.CodeOf(err))
+	}
+}
+
+// TestEnsureSubscriptionRecreatesAQueueAnotherProcessDeleted: the queue URL
+// came from the inner drivers/sqs driver's cache, which only that driver's
+// own DeleteTopic forgets. After another process deleted a subscription's
+// queue, the backend that had resolved it answered EnsureSubscription, and
+// every open under AutoCreate, with NotFound until it restarted, while a
+// fresh backend recreated the queue. The queue is now looked up every time.
+func TestEnsureSubscriptionRecreatesAQueueAnotherProcessDeleted(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		t.Run(map[bool]string{true: "autocreate", false: "no-autocreate"}[auto], func(t *testing.T) {
+			h := open(t, func(c *sns.Config) { c.AutoCreate = auto })
+			tp := topic(t, "queue-gone")
+			h.provision(tp, "s")
+			name := h.queue(tp, "s")
+			if _, err := h.queues.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{
+				QueueUrl: aws.String(h.queues.QueueURL(name)),
+			}); err != nil {
+				t.Fatalf("DeleteQueue: %v", err)
+			}
+			admin, err := h.client.Admin()
+			if err != nil {
+				t.Fatalf("Admin: %v", err)
+			}
+			if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: tp, Name: "s"}); err != nil {
+				t.Fatalf("EnsureSubscription in the backend that resolved the queue before = %v (code %v); the "+
+					"queue exists afterwards: %v", err, mq.CodeOf(err), h.queues.QueueURL(name) != "")
+			}
+			if h.queues.QueueURL(name) == "" {
+				t.Fatalf("EnsureSubscription answered nil and the queue %q does not exist", name)
+			}
+			if queuePolicy(t, h, name) == "" {
+				t.Errorf("EnsureSubscription recreated the queue %q without the access policy SNS needs", name)
+			}
+			cons := h.consumer(tp, "s", 1)
+			h.publish(tp, &mq.Message{Body: []byte("after the repair")})
+			if d := h.receiveOne(cons, 5*time.Second); string(d.Body) != "after the repair" {
+				t.Errorf("the repaired subscription delivered %q", d.Body)
+			}
+			if !auto {
+				return
+			}
+			// The open repairs it as well under AutoCreate.
+			if _, err := h.queues.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{
+				QueueUrl: aws.String(h.queues.QueueURL(name)),
+			}); err != nil {
+				t.Fatalf("DeleteQueue: %v", err)
+			}
+			again, err := h.client.Consumer(t.Context(), mq.ConsumerConfig{Topic: tp, Subscription: "s"})
+			if err != nil {
+				t.Fatalf("a consumer opened under AutoCreate after the queue was deleted again = %v (code %v)",
+					err, mq.CodeOf(err))
+			}
+			_ = again.Close()
+		})
+	}
+}
+
+// queuePolicy is the access policy of the queue named name.
+func queuePolicy(t *testing.T, h *harness, name string) string {
+	t.Helper()
+	out, err := h.queues.GetQueueAttributes(t.Context(), &awssqs.GetQueueAttributesInput{
+		QueueUrl:       aws.String(h.queues.QueueURL(name)),
+		AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNamePolicy},
+	})
+	if err != nil {
+		t.Fatalf("GetQueueAttributes: %v", err)
+	}
+	return out.Attributes[string(sqstypes.QueueAttributeNamePolicy)]
+}
+
+// TestAnExistingSubscriptionsQueuePolicyIsCheckedAndARecreatedQueueGetsOne:
+// the queue's access policy was read and written only when the driver created
+// the SNS subscription, so once one existed, nothing looked at its queue's
+// policy again. An open or EnsureSubscription of a subscription whose queue's
+// policy had no grant for the topic was accepted, though the page says it is
+// refused at open; and a queue deleted by hand and recreated by
+// EnsureSubscription (the SNS subscription stays, found by the queue's ARN)
+// was left with no policy, so on a real account SNS could not deliver into it.
+// Neither emulator enforces the policy, so this checks the read and the
+// write, not the delivery.
+func TestAnExistingSubscriptionsQueuePolicyIsCheckedAndARecreatedQueueGetsOne(t *testing.T) {
+	t.Run("a policy without the grant", func(t *testing.T) {
+		for _, auto := range []bool{true, false} {
+			h := open(t, func(c *sns.Config) { c.AutoCreate = auto })
+			tp := topic(t, "policy-denies")
+			h.provision(tp, "s")
+			name := h.queue(tp, "s")
+			if queuePolicy(t, h, name) == "" {
+				t.Fatalf("the subscription's creation wrote no policy")
+			}
+			// An operator replaces the policy with one granting another topic.
+			denies := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"sns.amazonaws.com"},` +
+				`"Action":"sqs:SendMessage","Resource":"*","Condition":{"ArnEquals":` +
+				`{"aws:SourceArn":"arn:aws:sns:fake-region-1:000000000000:other"}}}]}`
+			if _, err := h.queues.SetQueueAttributes(t.Context(), &awssqs.SetQueueAttributesInput{
+				QueueUrl:   aws.String(h.queues.QueueURL(name)),
+				Attributes: map[string]string{string(sqstypes.QueueAttributeNamePolicy): denies},
+			}); err != nil {
+				t.Fatalf("SetQueueAttributes: %v", err)
+			}
+			cons, err := h.client.Consumer(t.Context(), mq.ConsumerConfig{Topic: tp, Subscription: "s"})
+			if err == nil {
+				_ = cons.Close()
+			}
+			if mq.CodeOf(err) != mq.CodeInvalidConfig {
+				t.Errorf("AutoCreate %v: a consumer of (%q, s), whose queue's policy has no grant for the topic = %v "+
+					"(code %v), want the CodeInvalidConfig refusal the page promises", auto, tp, err, mq.CodeOf(err))
+			}
+			admin, err := h.client.Admin()
+			if err != nil {
+				t.Fatalf("Admin: %v", err)
+			}
+			err = admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: tp, Name: "s"})
+			if mq.CodeOf(err) != mq.CodeInvalidConfig {
+				t.Errorf("AutoCreate %v: EnsureSubscription(%q, s) = %v (code %v), want CodeInvalidConfig", auto, tp,
+					err, mq.CodeOf(err))
+			}
+			if got := queuePolicy(t, h, name); got != denies {
+				t.Errorf("AutoCreate %v: the operator's policy was rewritten to %s", auto, got)
+			}
+		}
+	})
+	t.Run("a queue recreated without a policy", func(t *testing.T) {
+		h := open(t)
+		tp := topic(t, "policy-gone")
+		h.provision(tp, "s")
+		name := h.queue(tp, "s")
+		if _, err := h.queues.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{
+			QueueUrl: aws.String(h.queues.QueueURL(name)),
+		}); err != nil {
+			t.Fatalf("DeleteQueue: %v", err)
+		}
+		b := openOn(t, h.sns, h.queues)
+		admin, err := b.client.Admin()
+		if err != nil {
+			t.Fatalf("Admin: %v", err)
+		}
+		if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: tp, Name: "s"}); err != nil {
+			t.Fatalf("EnsureSubscription: %v", err)
+		}
+		if queuePolicy(t, b, name) == "" {
+			t.Errorf("EnsureSubscription recreated the queue of (%q, s) and answered nil, and the queue has no "+
+				"access policy: on a real account SNS cannot deliver into it", tp)
+		}
+	})
+	// Under AutoCreate a TypedAdmin call resolves the subscription with
+	// creation allowed, so it recreates a queue deleted by hand as well. It
+	// left the queue without a policy, and every open and EnsureSubscription
+	// after it found the queue there and left it so.
+	t.Run("a queue recreated by a TypedAdmin call", func(t *testing.T) {
+		h := open(t)
+		tp := topic(t, "policy-typed")
+		h.provision(tp, "s")
+		name := h.queue(tp, "s")
+		if _, err := h.queues.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{
+			QueueUrl: aws.String(h.queues.QueueURL(name)),
+		}); err != nil {
+			t.Fatalf("DeleteQueue: %v", err)
+		}
+		typed, err := h.back.TypedAdmin()
+		if err != nil {
+			t.Fatalf("TypedAdmin: %v", err)
+		}
+		if _, _, _, err := typed.Queue(t.Context(), tp, "s"); err != nil {
+			t.Fatalf("TypedAdmin.Queue: %v", err)
+		}
+		if h.queues.QueueURL(name) == "" {
+			t.Fatalf("TypedAdmin.Queue did not recreate the queue; the premise does not hold")
+		}
+		afterTyped := queuePolicy(t, h, name)
+		cons, err := h.client.Consumer(t.Context(), mq.ConsumerConfig{Topic: tp, Subscription: "s"})
+		if err != nil {
+			t.Fatalf("Consumer: %v", err)
+		}
+		_ = cons.Close()
+		if afterTyped == "" || queuePolicy(t, h, name) == "" {
+			t.Errorf("TypedAdmin.Queue recreated the queue of (%q, s) with no access policy (%q), and the open "+
+				"after it wrote none (%q): on a real account SNS cannot deliver into it", tp, afterTyped,
+				queuePolicy(t, h, name))
+		}
+	})
+}
+
+// TestAQueuePolicyIsNeverRefusedForWhatThePolicyReaderCannotRead: the check
+// on an existing subscription's queue policy read every condition value as a
+// string or a list of strings, so a policy whose other statement carried a
+// JSON boolean (a deny of insecure transport written by Terraform's
+// jsonencode, "aws:SecureTransport": false) did not parse, and the consumer
+// was refused though the first statement grants the topic. Booleans and
+// numbers now read as their text, as IAM reads them, and a policy that still
+// cannot be read is taken as unknown: the open goes ahead, as it did before
+// the check existed.
+func TestAQueuePolicyIsNeverRefusedForWhatThePolicyReaderCannotRead(t *testing.T) {
+	h := open(t)
+	tp := topic(t, "policy-reader")
+	h.provision(tp, "s")
+	name := h.queue(tp, "s")
+	typed, err := h.back.TypedAdmin()
+	if err != nil {
+		t.Fatalf("TypedAdmin: %v", err)
+	}
+	topicARN, err := typed.TopicARN(t.Context(), tp)
+	if err != nil {
+		t.Fatalf("TopicARN: %v", err)
+	}
+	_, _, queueARN, err := typed.Queue(t.Context(), tp, "s")
+	if err != nil {
+		t.Fatalf("Queue: %v", err)
+	}
+	grant := `{"Effect":"Allow","Principal":{"Service":"sns.amazonaws.com"},"Action":"sqs:SendMessage",` +
+		`"Resource":"` + queueARN + `","Condition":{"ArnEquals":{"aws:SourceArn":"` + topicARN + `"}}}`
+	deny := func(cond string) string {
+		return `{"Effect":"Deny","Principal":"*","Action":"sqs:*","Resource":"` + queueARN + `","Condition":` + cond + `}`
+	}
+	for _, tc := range []struct{ name, policy string }{
+		{"a quoted boolean", `{"Version":"2012-10-17","Statement":[` + grant + `,` +
+			deny(`{"Bool":{"aws:SecureTransport":"false"}}`) + `]}`},
+		{"a JSON boolean", `{"Version":"2012-10-17","Statement":[` + grant + `,` +
+			deny(`{"Bool":{"aws:SecureTransport":false}}`) + `]}`},
+		{"a JSON number", `{"Version":"2012-10-17","Statement":[` + grant + `,` +
+			deny(`{"NumericLessThan":{"s3:TlsVersion":1.2}}`) + `]}`},
+		{"a list of mixed values", `{"Version":"2012-10-17","Statement":[` + grant + `,` +
+			deny(`{"Bool":{"aws:SecureTransport":[false,"false"]}}`) + `]}`},
+		{"a shape the reader does not know", `{"Version":"2012-10-17","Statement":"not a statement"}`},
+	} {
+		if _, err := h.queues.SetQueueAttributes(t.Context(), &awssqs.SetQueueAttributesInput{
+			QueueUrl:   aws.String(h.queues.QueueURL(name)),
+			Attributes: map[string]string{string(sqstypes.QueueAttributeNamePolicy): tc.policy},
+		}); err != nil {
+			t.Fatalf("SetQueueAttributes: %v", err)
+		}
+		cons, err := h.client.Consumer(t.Context(), mq.ConsumerConfig{Topic: tp, Subscription: "s"})
+		if err != nil {
+			t.Errorf("%s: a consumer of an existing subscription whose queue policy the reader should not refuse "+
+				"= %v (code %v)", tc.name, err, mq.CodeOf(err))
+			continue
+		}
+		_ = cons.Close()
+		if got := queuePolicy(t, h, name); got != tc.policy {
+			t.Errorf("%s: the policy was rewritten to %s", tc.name, got)
+		}
 	}
 }

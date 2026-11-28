@@ -20,14 +20,19 @@ const MaxIDLen = 255
 // driver's "/" → "-" mapping does not have and documents as a gotcha.
 //
 // A topic that is already a fully qualified resource name
-// ("projects/p/topics/t") is passed through verbatim, which is reachable only
-// through the SPI: mq.ValidateTopic refuses a name with a "/" and a scheme in
-// it, so a portable caller uses [Config.TopicPrefix] instead.
+// ("projects/p/topics/t") is passed through verbatim, outside
+// [Config.TopicPrefix]: it names one topic of one project, which is how a
+// caller addresses another project's topic. mq.ValidateTopic accepts it, so a
+// portable caller reaches it too. Only that exact form is passed through.
+// Any other name starting "projects/" is an ordinary portable topic and is
+// mapped like one ("projects/orders" is "projects~orders"); it used to go to
+// the service as it was, which refused it as a resource name, and a
+// TopicPrefix did not apply to it.
 func (c Config) TopicID(topic string) (string, error) {
 	if topic == "" {
 		return "", errUnknownTopic
 	}
-	if strings.HasPrefix(topic, "projects/") {
+	if qualifiedTopic(topic) {
 		return topic, nil
 	}
 	if wildcardish(topic) {
@@ -86,14 +91,14 @@ func (c Config) SubscriptionID(topic, sub string) (string, error) {
 	if id, ok := c.SubscriptionIDs[topic+"/"+sub]; ok {
 		return id, nil
 	}
-	if strings.HasPrefix(sub, "projects/") {
+	if resourceName(sub, "subscriptions/") {
 		return sub, nil
 	}
 	topicID, err := c.TopicID(topic)
 	if err != nil {
 		return "", err
 	}
-	if strings.HasPrefix(topicID, "projects/") {
+	if qualifiedTopic(topicID) {
 		// A fully qualified topic was passed through, so there is no short
 		// identifier to build a subscription name out of.
 		topicID = lastSegment(topicID)
@@ -146,6 +151,26 @@ func wildcardish(name string) bool {
 		}
 	}
 	return false
+}
+
+// qualifiedTopic reports whether name is a topic's full resource name,
+// projects/<project>/topics/<topic>.
+func qualifiedTopic(name string) bool { return resourceName(name, "topics/") }
+
+// resourceName reports whether name is projects/<project>/<kind><id>, with
+// kind ending in "/" and neither the project nor the identifier empty or
+// holding a "/".
+func resourceName(name, kind string) bool {
+	rest, ok := strings.CutPrefix(name, "projects/")
+	if !ok {
+		return false
+	}
+	project, rest, ok := strings.Cut(rest, "/")
+	if !ok || project == "" {
+		return false
+	}
+	id, ok := strings.CutPrefix(rest, kind)
+	return ok && id != "" && !strings.Contains(id, "/")
 }
 
 // lastSegment is the identifier at the end of a qualified resource name.

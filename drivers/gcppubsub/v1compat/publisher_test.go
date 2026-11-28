@@ -2,6 +2,7 @@ package v1compat_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"slices"
@@ -279,5 +280,55 @@ func TestAFailedOrderedPublicationLetsNoLaterMessageOfItsKeyThroughTheV1Library(
 		}
 		_ = p.Close()
 		_ = c.Close()
+	}
+}
+
+// TestAPublicationRacingCloseIsPublishedOrRefusedWithErrClosedOnTheV1Library:
+// a publication that passed the shared sink's closed check while Close ran
+// was handed to the v1 library's stopped Topic, whose ErrTopicStopped no rule
+// maps, and was answered CodeUnknown though nothing was sent. It is now
+// published or refused with ErrClosed, as on the v2 arm.
+func TestAPublicationRacingCloseIsPublishedOrRefusedWithErrClosedOnTheV1Library(t *testing.T) {
+	if have, before := gcppubsubBefore(t, "v1.1.5"); before {
+		t.Skipf("drivers/gcppubsub %s hands a publication racing Close to the stopped library; the order is in "+
+			"the tree and ships with v1.1.5", have)
+	}
+	c := openV1(t, nil)
+	topic := newName("v1closerace")
+	provision(t, c, topic, "s")
+	const races = 200
+	counts := map[string]int{}
+	var sample error
+	for range races {
+		p, err := c.Publisher(context.Background(), mq.PublisherConfig{Topic: topic})
+		if err != nil {
+			t.Fatalf("Publisher: %v", err)
+		}
+		var perr error
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			perr = p.Publish(context.Background(), &mq.Message{Body: []byte("x")})
+		})
+		wg.Go(func() {
+			<-start
+			_ = p.Close()
+		})
+		close(start)
+		wg.Wait()
+		switch {
+		case perr == nil:
+			counts["published"]++
+		case errors.Is(perr, mq.ErrClosed):
+			counts["ErrClosed"]++
+		default:
+			counts[fmt.Sprintf("code %v", mq.CodeOf(perr))]++
+			sample = perr
+		}
+	}
+	if sample != nil {
+		t.Errorf("of %d publications racing the publisher's Close: %v; one was answered %v (code %v), want nil "+
+			"or ErrClosed", races, counts, sample, mq.CodeOf(sample))
 	}
 }

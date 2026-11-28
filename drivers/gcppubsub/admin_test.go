@@ -6,6 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
+	"cloud.google.com/go/pubsub/v2/pstest"
+
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
 	gps "github.com/iqhive/iqmq/drivers/gcppubsub"
@@ -269,6 +272,74 @@ func TestPurgeDiscardsTheBacklog(t *testing.T) {
 	}
 }
 
+// twoPages answers ListTopics in two pages, as the service does for a project
+// with more topics than one page holds (pstest answers every topic in one),
+// and holds the second page for slow before it answers.
+type twoPages struct{ slow time.Duration }
+
+// React answers the two pages.
+func (p twoPages) React(req any) (bool, any, error) {
+	in, ok := req.(*pubsubpb.ListTopicsRequest)
+	if !ok {
+		return false, nil, nil
+	}
+	if in.GetPageToken() == "" {
+		return true, &pubsubpb.ListTopicsResponse{
+			Topics:        []*pubsubpb.Topic{{Name: in.GetProject() + "/topics/first-page"}},
+			NextPageToken: "2",
+		}, nil
+	}
+	time.Sleep(p.slow)
+	return true, &pubsubpb.ListTopicsResponse{
+		Topics: []*pubsubpb.Topic{{Name: in.GetProject() + "/topics/second-page"}},
+	}, nil
+}
+
+// TestListTopicsIsBoundedPerPage: Admin().ListTopics took one
+// Config.APITimeout for the whole iteration, so the caller's own loop body
+// counted against it, and once the bound had passed the next page's request
+// failed. A cleanup or a topology tool that does a call per listed topic
+// could not list a project past a few hundred topics without a deadline of
+// its own. Each page's request now has the bound, as on drivers/sqs and
+// drivers/snssqs, and one that runs out still fails the listing.
+func TestListTopicsIsBoundedPerPage(t *testing.T) {
+	list := func(t *testing.T, slow time.Duration) ([]string, error) {
+		l := newLive(t, pstest.ServerReactorOption{FuncName: "ListTopics", Reactor: twoPages{slow: slow}})
+		c := l.open(t, func(cfg *gps.Config) { cfg.APITimeout = 300 * time.Millisecond })
+		admin, err := c.Admin()
+		if err != nil {
+			t.Fatalf("Admin: %v", err)
+		}
+		var names []string
+		for name, err := range admin.ListTopics(t.Context()) {
+			if err != nil {
+				return names, err
+			}
+			names = append(names, name)
+			time.Sleep(500 * time.Millisecond) // the caller's own work on one topic
+		}
+		return names, nil
+	}
+	t.Run("a slow caller", func(t *testing.T) {
+		names, err := list(t, 0)
+		if err != nil || len(names) != 2 {
+			t.Errorf("ListTopics listed %q and failed with %v, the caller having spent 500 ms on each topic, though "+
+				"each page took far less than APITimeout (300 ms); want both pages", names, err)
+		}
+	})
+	t.Run("a slow page", func(t *testing.T) {
+		start := time.Now()
+		names, err := list(t, 2*time.Second)
+		if err == nil || !mq.IsRetryable(err) {
+			t.Errorf("ListTopics listed %q and answered %v, though the second page took 2 s against an "+
+				"APITimeout of 300 ms; want a retryable failure", names, err)
+		}
+		if took := time.Since(start); took > 1500*time.Millisecond {
+			t.Errorf("the listing ended after %v, want about 800 ms: the caller's 500 ms and the page's 300 ms", took)
+		}
+	})
+}
+
 // TestListTopicsTellsAStopApartFromAFailure.
 //
 // The iterator wraps a callback-driven listing, and a caller's `break` makes
@@ -341,10 +412,11 @@ func TestListedTopicsAreTheTopicsTheSurfaceTakes(t *testing.T) {
 		}
 	}
 	// Another deployment's topic in the same project, one under this prefix
-	// whose identifier no portable topic maps to, and operators' identifiers
-	// that read back to no portable topic.
+	// whose identifier no portable topic maps to (the portable
+	// "projects/p/topics/t" is that resource name, outside the prefix), and
+	// operators' identifiers that read back to no portable topic.
 	srv.CreateTopic("elsewhere-" + plain)
-	for _, id := range []string{"app-projects~x", "app-a~~b", "app-~a", "app-a+b"} {
+	for _, id := range []string{"app-projects~p~topics~t", "app-a~~b", "app-~a", "app-a+b"} {
 		srv.CreateTopic(id)
 	}
 

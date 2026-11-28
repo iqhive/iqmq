@@ -205,9 +205,8 @@ func (s *source) round() error {
 	s.sweep(s.b.now())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The long poll is bounded by the service's WaitTimeSeconds, and the
-	// context is cancelled when the source closes so that a parked request
-	// does not outlive it.
+	// The context is cancelled when the source closes so that a parked
+	// request does not outlive it.
 	go func() {
 		select {
 		case <-s.stop:
@@ -215,8 +214,17 @@ func (s *source) round() error {
 		case <-ctx.Done():
 		}
 	}()
+	// The service ends a long poll after WaitTimeSeconds, but only a service
+	// that answers does. An endpoint that takes the request and never answers
+	// (a stalled proxy or load balancer, a frozen emulator) held the poller
+	// for ever behind a Ready health, because the SDK's HTTP client sets no
+	// timeout. So the request gets the long poll and Config.APITimeout, and
+	// running out of that is a failed round like any other. Only the request:
+	// admit's pushes wait on ctx for as long as the ring stays full.
+	pollCtx, pollCancel := context.WithTimeout(ctx, time.Duration(waitSeconds(cfg.WaitTime))*time.Second+cfg.APITimeout)
+	defer pollCancel()
 	check := &digests{}
-	out, err := s.b.api.ReceiveMessage(ctx, &sqs.ReceiveMessageInput{
+	out, err := s.b.api.ReceiveMessage(pollCtx, &sqs.ReceiveMessageInput{
 		QueueUrl:              aws.String(s.url),
 		MaxNumberOfMessages:   int32(cfg.MaxMessages),
 		WaitTimeSeconds:       waitSeconds(cfg.WaitTime),

@@ -150,6 +150,17 @@ func (r *resolver) Lookup(ctx context.Context, topic string) (string, error) {
 // and the redrive source are: a queue shared by several topics is named
 // directly rather than derived from one of them.
 func (r *resolver) URLOfName(ctx context.Context, name string) (string, error) {
+	return r.urlOfName(ctx, name, r.cfg.AutoCreate)
+}
+
+// LookupName is URLOfName without the creation, for a caller that must not
+// provision.
+func (r *resolver) LookupName(ctx context.Context, name string) (string, error) {
+	return r.urlOfName(ctx, name, false)
+}
+
+// urlOfName is URLOfName, creating a missing queue only when create is set.
+func (r *resolver) urlOfName(ctx context.Context, name string, create bool) (string, error) {
 	if isQueueURL(name) {
 		return name, nil
 	}
@@ -167,7 +178,7 @@ func (r *resolver) URLOfName(ctx context.Context, name string) (string, error) {
 	switch {
 	case err == nil:
 		return r.remember(key, aws.ToString(out.QueueUrl)), nil
-	case !isMissingQueue(err) || !r.cfg.AutoCreate:
+	case !isMissingQueue(err) || !create:
 		return "", err
 	}
 	created, err := r.create(ctx, name)

@@ -257,7 +257,9 @@ type Config struct {
 	InsecureTransport bool
 	// APITimeout bounds one API call whose caller's context has no deadline
 	// of its own. Zero means DefaultAPITimeout. It is never a second
-	// deadline on a caller that has one.
+	// deadline on a caller that has one. A poller's ReceiveMessage has
+	// WaitTime and APITimeout, so an endpoint that never answers fails the
+	// round rather than holding the poller.
 	APITimeout time.Duration
 	// Clock is the time source the driver reads. Nil means the wall clock.
 	// The local lease check reads it, so a test that drives a visibility

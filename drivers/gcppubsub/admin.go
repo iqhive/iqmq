@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/drivers/gcppubsub/internal/psapi"
@@ -103,27 +104,55 @@ func (a *admin) DeleteTopic(ctx context.Context, topic string) error {
 // left out, because handed back to this surface it would be mapped to some
 // other topic. The identifiers used to be yielded as they were, so under a
 // prefix DeleteTopic of a listed name deleted nothing and answered nil.
+//
+// Config.APITimeout bounds each page, not the iteration: the library asks for
+// the next page under the listing's context once the caller has consumed the
+// current one, so one bound for the whole iteration counted the caller's own
+// loop body, and a caller doing a call per listed topic could not list a
+// project past a few hundred topics. Each page's request gets APITimeout from
+// when the caller hands the iteration back, as drivers/sqs and
+// drivers/snssqs give each page a context of its own. A caller's deadline
+// stays authoritative and bounds the whole iteration.
 func (a *admin) ListTopics(ctx context.Context) iter.Seq2[string, error] {
 	return func(yield func(string, error) bool) {
-		callCtx, cancel := a.b.call(ctx)
-		defer cancel()
+		listCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		var page *time.Timer
+		if _, ok := ctx.Deadline(); !ok {
+			page = time.AfterFunc(a.b.cfg.APITimeout, func() { cancel(errPageTimeout) })
+			defer page.Stop()
+		}
 		stopped := false
-		err := a.b.api.Admin().ListTopics(callCtx, func(id string) bool {
+		err := a.b.api.Admin().ListTopics(listCtx, func(id string) bool {
 			topic, ok := a.b.cfg.topicOf(id)
 			if !ok {
 				return true
+			}
+			if page != nil {
+				page.Stop()
 			}
 			if !yield(topic, nil) {
 				stopped = true
 				return false
 			}
+			if page != nil {
+				page.Reset(a.b.cfg.APITimeout)
+			}
 			return true
 		})
 		if err != nil && !stopped {
+			if errors.Is(context.Cause(listCtx), errPageTimeout) {
+				err = status.Error(codes.DeadlineExceeded, errPageTimeout.Error())
+			}
 			yield("", a.b.errs.Map(mq.OpAdmin, "", "", err))
 		}
 	}
 }
+
+// errPageTimeout ends a topic listing whose next page took longer than
+// Config.APITimeout. It is answered as the service's DEADLINE_EXCEEDED, as a
+// listing bounded by one context was.
+var errPageTimeout = errors.New("iqmq/gcppubsub: a page of the topic listing took longer than Config.APITimeout")
 
 // EnsureSubscription creates the subscription if it does not exist. It
 // is idempotent.

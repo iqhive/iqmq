@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
@@ -318,5 +319,73 @@ func TestAdminIsRefusedOnAClosedBackend(t *testing.T) {
 
 	if _, err := h.back.Admin(); !errors.Is(err, mq.ErrClosed) {
 		t.Errorf("Admin() on a closed backend is %v, want ErrClosed", err)
+	}
+}
+
+// TestSetVisibilityTimeoutRoundsUp: TypedAdmin.SetVisibilityTimeout wrote
+// whole seconds cut off, so 500 ms became a VisibilityTimeout of zero (every
+// receive that names none hands the message to every consumer at once, the
+// state the method refuses d <= 0 to avoid) and 1.5 s became one second. The
+// driver rounds up everywhere else, and the page says this does too.
+func TestSetVisibilityTimeoutRoundsUp(t *testing.T) {
+	h := open(t)
+	admin, err := h.back.TypedAdmin()
+	if err != nil {
+		t.Fatalf("TypedAdmin: %v", err)
+	}
+	tp := topic(t, "vis")
+	h.publish(tp, &mq.Message{Body: []byte("seed")})
+	for _, c := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{500 * time.Millisecond, "1"},
+		{1500 * time.Millisecond, "2"},
+		{2 * time.Second, "2"},
+	} {
+		if err := admin.SetVisibilityTimeout(t.Context(), tp, c.d); err != nil {
+			t.Fatalf("SetVisibilityTimeout(%v): %v", c.d, err)
+		}
+		attrs, err := admin.Attributes(t.Context(), tp)
+		if err != nil {
+			t.Fatalf("Attributes: %v", err)
+		}
+		if got := attrs["VisibilityTimeout"]; got != c.want {
+			t.Errorf("SetVisibilityTimeout(%v) wrote VisibilityTimeout=%q, want %q", c.d, got, c.want)
+		}
+	}
+}
+
+// TestRedriveOfAMissingQueueCreatesNothing: TypedAdmin.Redrive resolved a
+// Source or Destination the topic lookup did not find as a queue name, and
+// that resolution creates a missing queue under AutoCreate. So a Redrive
+// naming a queue that did not exist (a typo, or a dead-letter queue nobody had
+// made yet) created it, empty and under the raw name, and only then failed at
+// StartMessageMoveTask. It now creates nothing and answers NotFound.
+func TestRedriveOfAMissingQueueCreatesNothing(t *testing.T) {
+	h := open(t)
+	admin, err := h.back.TypedAdmin()
+	if err != nil {
+		t.Fatalf("TypedAdmin: %v", err)
+	}
+	src, dst := topic(t, "redrive-typo"), topic(t, "redrive-dst-typo")
+	h.publish(src, &mq.Message{Body: []byte("seed")})
+	for _, req := range []sq.RedriveRequest{
+		{Source: "no-such-dlq-" + src},
+		{Source: src, Destination: "no-such-dlq-" + dst},
+	} {
+		missing := req.Source
+		if req.Destination != "" {
+			missing = req.Destination
+		}
+		before := h.server.Calls("CreateQueue")
+		_, rerr := admin.Redrive(t.Context(), req)
+		if got := h.server.Depth(missing); got != -1 || h.server.Calls("CreateQueue") != before {
+			t.Errorf("Redrive(%+v) created the queue %q that did not exist (CreateQueue calls %d -> %d, depth now %d); "+
+				"the call answered %v", req, missing, before, h.server.Calls("CreateQueue"), got, rerr)
+		}
+		if mq.CodeOf(rerr) != mq.CodeNotFound {
+			t.Errorf("Redrive(%+v) = %v (code %v), want CodeNotFound", req, rerr, mq.CodeOf(rerr))
+		}
 	}
 }

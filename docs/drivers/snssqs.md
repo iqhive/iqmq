@@ -39,7 +39,7 @@ pin moves.
   _Verified against: aws-sdk-go-v2 service/sns v1.46.0 api_op_Subscribe.go (Attributes, RawMessageDelivery); AWS SNS raw-message-delivery documentation._
 - **subscription identity.** An SNS subscription has no name: `Subscribe` returns an ARN and a subscription is identified by its protocol and endpoint. There is no "get the subscription for this topic and this queue" call, so the driver lists the topic's subscriptions and matches on the endpoint ARN.
   _Verified against: aws-sdk-go-v2 service/sns v1.46.0 api_op_Subscribe.go, api_op_ListSubscriptionsByTopic.go, types.Subscription._
-- **queue access policy.** A real account needs the destination queue's `Policy` to allow `sns.amazonaws.com` to `sqs:SendMessage` on it, conditioned on the topic's ARN; without it SNS cannot deliver. The driver writes that policy only on a queue that has none, and a queue whose existing policy has no such grant is refused at open rather than subscribed to receive nothing (`Config.NoQueuePolicy` skips both). Neither emulator enforces it, so no test in this repository proves the grant works.
+- **queue access policy.** A real account needs the destination queue's `Policy` to allow `sns.amazonaws.com` to `sqs:SendMessage` on it, conditioned on the topic's ARN; without it SNS cannot deliver. The driver writes that policy only on a queue that has none, when it creates the subscription or the queue, and a queue whose existing policy has no such grant is refused by `EnsureSubscription` and at open rather than subscribed to receive nothing, for a subscription that was already there as well as a new one (`Config.NoQueuePolicy` skips both). Neither emulator enforces it, so no test in this repository proves the grant works.
   _Verified against: AWS SNS "Fanout to Amazon SQS queues" documentation; conformance/harness/brokers.go LocalStack (no IAM enforcement)._
 - **emulator evidence.** LocalStack is a functional stand-in, not performance evidence, and it is the only one here: ElasticMQ implements SQS and no SNS at all. Numbers or claims taken against it describe the client and the container, never the managed service.
   _Verified against: conformance/harness/brokers.go LocalStack; the performance budgets layer 4._
@@ -55,13 +55,20 @@ and the repair in one call. A `(topic, subscription)` pair maps to an
 SQS queue **name**, and the queue's **ARN** — read from the queue, never built
 from its URL — is what `Subscribe` takes as an endpoint.
 
-`EnsureSubscription` and a consumer's open find the subscription and check its
-raw delivery on every call, and never answer from what the backend resolved
-before. Something other than this backend (a second process, `iqmq topology`,
-the console) can remove a subscription or turn raw delivery off. Earlier
+`EnsureSubscription` and a consumer's open look the queue up, find the
+subscription and check its raw delivery and its queue's access policy on every
+call, and never answer from what the backend resolved before. Something other
+than this backend (a second process, `iqmq topology`, the console) can remove a
+subscription or its queue, turn raw delivery off or replace the policy. Earlier
 versions answered from memory, so after that `EnsureSubscription` and
 `EnsureTopic` said nil and recreated nothing, and a consumer opened after raw
-delivery was turned off was handed SNS's JSON notification as every body.
+delivery was turned off was handed SNS's JSON notification as every body. Up
+to v1.1.4 the queue's URL still came from the inner `drivers/sqs` driver's
+cache, so after another process deleted a subscription's queue, the backend
+that had resolved it answered `EnsureSubscription` and every open under
+`AutoCreate` with `NotFound` until it restarted; it now creates the queue
+again, with the access policy, and the SNS subscription that was left on the
+old queue's ARN delivers into it.
 
 `Admin().ListTopics` reports each SNS topic under `Config.TopicPrefix` as the
 portable topic that addresses it: the prefix comes off and the escapes below
@@ -670,10 +677,22 @@ loses data silently. `TypedAdmin.Queue` names the queue, and
 **The queue access policy is written only for a queue that has none.** A queue
 that already carries a `Policy` is a queue somebody configured, and a driver
 that silently rewrote IAM would be a worse failure than a subscription that
-needs one line of Terraform. The cost is that SNS may not be allowed to deliver,
-which shows up as a subscription that receives nothing; `Config.NoQueuePolicy`
-turns the whole step off. Neither emulator enforces the
-policy, so **no test in this repository proves this step works.**
+needs one line of Terraform. Such a policy is read instead: one with no grant
+for the topic is refused, with `CodeInvalidConfig`, by `EnsureSubscription`
+and at open, whether the driver is creating the subscription or finds it
+there. A policy the driver cannot read (a shape its reader does not know) is
+not refused; a condition value written unquoted, such as
+`"aws:SecureTransport": false`, is read as its text. The policy is written
+when the driver creates the subscription, or creates the queue of one that
+was already there (after a hand deletion), whichever call does it, a
+`TypedAdmin` call under `AutoCreate` included; a
+queue with no policy that the driver did not create is left as it is, so an
+emulator set up by hand keeps working, and on a real account such a
+subscription receives nothing. Earlier versions looked at the policy only when
+they created the subscription, so a policy replaced later was opened without a
+word and a recreated queue was left with none. `Config.NoQueuePolicy` turns the
+whole step off. Neither emulator enforces the policy, so **no test in this
+repository proves this step works.**
 
 **The publisher's message identifier and the consumer's are different numbers.**
 SNS's `MessageId` identifies the publication; each queue mints its own for its

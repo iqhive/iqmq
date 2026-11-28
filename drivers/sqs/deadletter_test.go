@@ -166,3 +166,53 @@ func TestTheCoreDeadLetterRouteFitsTheAttributeLimit(t *testing.T) {
 	}
 	_ = got.Ack()
 }
+
+// TestTheCoreDeadLetterRouteTakesEveryMessageThisDriverCanCarry is what
+// docs/drivers/sqs.md says of the route: a message with five headers of its
+// own (the page used to say the core refuses its copy and send the reader to
+// the native route), or with the nine this driver carries at most, is
+// dead-lettered with its own headers and as much provenance as fits.
+func TestTheCoreDeadLetterRouteTakesEveryMessageThisDriverCanCarry(t *testing.T) {
+	if v, ok := linkedRootRelease(t); ok && releaseBefore(v, "v1.1.4") {
+		t.Skipf("built with root module %s: the dead-letter copy fits the header limit from v1.1.4", v)
+	}
+	for _, own := range []int{5, 9} {
+		t.Run(strconv.Itoa(own)+" headers", func(t *testing.T) {
+			h := open(t)
+			name := topic(t, "own-headers")
+			routed := topic(t, "own-headers-routed")
+			m := &mq.Message{Body: []byte("poison")}
+			for i := range own {
+				m.Headers.Set("h"+strconv.Itoa(i), []byte("v"))
+			}
+			h.publish(name, m)
+			cons := h.consumer(name, 1)
+			audit := h.consumer(routed, 1)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				done <- cons.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+					return errors.New("poison")
+				}), mq.WithDeadLetter(routed), mq.WithMaxAttempts(1))
+			}()
+			got := h.receiveOne(audit, 15*time.Second)
+			cancel()
+			if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Run: %v", err)
+			}
+			for i := range own {
+				if _, ok := got.Headers.Get("h" + strconv.Itoa(i)); !ok {
+					t.Errorf("the copy lost the message's own header h%d", i)
+				}
+			}
+			if got.Headers.Len() > 9 {
+				t.Errorf("the copy carries %d headers, past the nine this driver advertises", got.Headers.Len())
+			}
+			if st := cons.Stats(); st.DeadLetterFailures != 0 {
+				t.Errorf("DeadLetterFailures = %d, want 0", st.DeadLetterFailures)
+			}
+			_ = got.Ack()
+		})
+	}
+}

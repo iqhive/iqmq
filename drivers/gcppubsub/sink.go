@@ -43,10 +43,14 @@ type sink struct {
 	// until then Flush leaves the library's Flush alone (see [sink.Flush]).
 	handed atomic.Bool
 
-	// mu orders a Flush that starts the library's flush against Close:
-	// either the Flush registers its goroutine in flushes before Close sets
-	// closed, and Close waits for it, or it sees closed and starts nothing.
-	mu      sync.Mutex
+	// mu orders a Flush that starts the library's flush, and a hand-over to
+	// the library, against Close, which takes it for writing to set closed:
+	// either the Flush registers its goroutine in flushes before that, and
+	// Close waits for it, or it sees closed and starts nothing; either the
+	// hand-over reaches the library before Close stops the publisher, whose
+	// Stop then publishes it, or it sees closed and is refused with
+	// ErrClosed ([sink.handOver]).
+	mu      sync.RWMutex
 	flushes sync.WaitGroup
 	once    sync.Once
 	closed  atomic.Bool
@@ -80,7 +84,11 @@ func (s *sink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions)
 		return err
 	}
 	s.ownBody(ctx, &out)
-	res := s.handOver(ctx, &out.Out)
+	res, err := s.handOver(ctx, &out.Out)
+	if err != nil {
+		s.unhold(place)
+		return err
+	}
 	id, perr := res.Get(ctx)
 	s.answered(ctx, place, res, key, perr)
 	if perr != nil {
@@ -159,8 +167,13 @@ func (s *sink) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.Publish
 			continue
 		}
 		s.ownBody(ctx, &out)
+		res, err := s.handOver(ctx, &out.Out)
+		if err != nil {
+			errs[i] = err
+			continue
+		}
 		keys[i] = key
-		results[i] = s.handOver(ctx, &out.Out)
+		results[i] = res
 	}
 	var later []int
 	for i, res := range results {
@@ -209,8 +222,13 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 		return err
 	}
 	key := out.Out.OrderingKey
+	res, err := s.handOver(ctx, &out.Out)
+	if err != nil {
+		s.b.pool.unreserve()
+		return err
+	}
 	s.b.pool.commit(completion{
-		res: s.handOver(ctx, &out.Out),
+		res: res,
 		done: func(id string, perr error) {
 			s.keys.answer(s.pub, key, perr != nil)
 			if perr != nil {
@@ -261,7 +279,12 @@ func (s *sink) PublishOwned(ctx context.Context, om mq.OwnedMessage, o *mq.Publi
 		return err
 	}
 	s.ownBody(ctx, &out)
-	res := s.handOver(ctx, &out.Out)
+	res, err := s.handOver(ctx, &out.Out)
+	if err != nil {
+		s.unhold(place)
+		release()
+		return err
+	}
 	id, perr := res.Get(ctx)
 	s.answered(ctx, place, res, key, perr)
 	if perr != nil {
@@ -297,9 +320,9 @@ func (s *sink) PublishOwned(ctx context.Context, om mq.OwnedMessage, o *mq.Publi
 // on the first Publish, under its lock, and its Flush reads the bundler
 // without that lock.
 func (s *sink) Flush(ctx context.Context) error {
-	s.mu.Lock()
+	s.mu.RLock()
 	if s.closed.Load() {
-		s.mu.Unlock()
+		s.mu.RUnlock()
 		return mq.ErrClosed
 	}
 	var done chan struct{}
@@ -310,7 +333,7 @@ func (s *sink) Flush(ctx context.Context) error {
 			s.pub.Flush()
 		})
 	}
-	s.mu.Unlock()
+	s.mu.RUnlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -328,6 +351,8 @@ func (s *sink) Flush(ctx context.Context) error {
 // Close releases the publisher, flushing what it holds. It is idempotent.
 func (s *sink) Close() error {
 	s.once.Do(func() {
+		// The write lock waits for every hand-over under way, so Stop
+		// below publishes each of them ([sink.handOver]).
 		s.mu.Lock()
 		s.closed.Store(true)
 		s.mu.Unlock()
@@ -382,14 +407,36 @@ func (s *sink) holdPlace(ctx context.Context, key string) (bool, error) {
 }
 
 // handOver gives one publication to the library, counting it against its
-// ordering key first.
-func (s *sink) handOver(ctx context.Context, out *psapi.Outgoing) psapi.Result {
+// ordering key first, and refuses it with ErrClosed, before the library sees
+// it, once Close has begun.
+//
+// The library is handed it under mu's read lock, which Close takes for
+// writing before it stops the publisher, so a publication either reaches a
+// publisher Stop will publish it from or is refused. The closed check at the
+// top of each publishing method is not enough on its own: a publication that
+// passed it while Close ran reached a stopped publisher, whose "Stop has been
+// called" error no rule maps, and was answered CodeUnknown though nothing was
+// sent.
+func (s *sink) handOver(ctx context.Context, out *psapi.Outgoing) (psapi.Result, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed.Load() {
+		return nil, mq.ErrClosed
+	}
 	s.keys.admit(out.OrderingKey)
 	res := s.pub.Publish(ctx, out)
 	if !s.handed.Load() {
 		s.handed.Store(true)
 	}
-	return res
+	return res, nil
+}
+
+// unhold gives back the place [sink.holdPlace] took, if it took one, for a
+// publication the library never saw.
+func (s *sink) unhold(place bool) {
+	if place {
+		s.b.pool.unreserve()
+	}
 }
 
 // waitEnded reports whether a Get of an ordered publication that returned err

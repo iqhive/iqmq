@@ -92,6 +92,10 @@ type resolvedSub struct {
 	TopicARN string
 	// ARN is the subscription's own ARN.
 	ARN string
+	// subCreated and queueCreated are the resolution creating the
+	// subscription and the queue; either one has written the queue's access
+	// policy already ([Backend.allowTopic]).
+	subCreated, queueCreated bool
 }
 
 // init finishes construction once the clients exist.

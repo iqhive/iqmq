@@ -234,12 +234,13 @@ type Config struct {
 	// deployment manages queue policies itself.
 	//
 	// The policy is only ever written for a queue that has none, and only
-	// when this driver creates the subscription: a queue that already
-	// carries a Policy is a queue somebody configured, and a driver that
-	// silently rewrote IAM would be a worse failure than a subscription that
-	// needs one line of Terraform. That policy is read, and one with no
-	// statement letting the topic deliver is refused at open; this setting
-	// skips the check as well.
+	// when this driver creates the subscription or its queue: a queue that
+	// already carries a Policy is a queue somebody configured, and a driver
+	// that silently rewrote IAM would be a worse failure than a subscription
+	// that needs one line of Terraform. That policy is read, and one with no
+	// statement letting the topic deliver is refused by EnsureSubscription
+	// and at open, for an existing subscription too; this setting skips the
+	// check as well.
 	NoQueuePolicy bool
 	// Pollers is how many concurrent ReceiveMessage loops one source runs.
 	// Zero means the SQS driver's default.
