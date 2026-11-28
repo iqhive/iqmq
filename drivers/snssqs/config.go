@@ -239,8 +239,9 @@ type Config struct {
 	// that silently rewrote IAM would be a worse failure than a subscription
 	// that needs one line of Terraform. That policy is read, and one with no
 	// statement letting the topic deliver is refused by EnsureSubscription
-	// and at open, for an existing subscription too; this setting skips the
-	// check as well.
+	// and at open, for an existing subscription too. A policy the driver
+	// cannot parse is not refused: the open goes ahead. This setting skips
+	// the check as well.
 	NoQueuePolicy bool
 	// Pollers is how many concurrent ReceiveMessage loops one source runs.
 	// Zero means the SQS driver's default.

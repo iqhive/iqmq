@@ -120,11 +120,12 @@ run_one() { # dir pkg target time
   # GOMEMLIMIT reaches every Go process of the run (the go command, the
   # compiler, the coordinator and each worker) and makes the collector work
   # before a heap passes it, which is what that target's pooled garbage
-  # needed. It is a soft limit, so a run without -race also gets a hard
-  # address-space limit that a runaway process dies on; a -race binary
-  # reserves terabytes of shadow address space and cannot run under one.
-  # FUZZ_GOMEMLIMIT and FUZZ_VMEM_KB change them; FUZZ_VMEM_KB= turns the
-  # hard limit off.
+  # needed. GOMEMLIMIT only steers the collector, so a run without -race
+  # also gets an address-space limit (ulimit -S -v) that a runaway process
+  # dies on. A -race run is left without one: its shadow memory makes the
+  # address space it needs hard to predict, and a limit set too low kills a
+  # healthy run. FUZZ_GOMEMLIMIT and FUZZ_VMEM_KB change them; FUZZ_VMEM_KB=
+  # turns the address-space limit off.
   envv+=("GOMEMLIMIT=${FUZZ_GOMEMLIMIT:-1536MiB}")
   local vmem="${FUZZ_VMEM_KB-6291456}"
   [ "${FUZZ_RACE:-0}" = 1 ] && vmem=""

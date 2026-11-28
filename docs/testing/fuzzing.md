@@ -64,7 +64,7 @@ manifest step.
 
 Each target's memory is bounded, so a target that grows fails itself and not
 its shard. `hack/fuzz.sh` gives every Go process of a run a `GOMEMLIMIT`
-(`FUZZ_GOMEMLIMIT`, 1536 MiB by default) and, outside `-race`, a hard
+(`FUZZ_GOMEMLIMIT`, 1536 MiB by default) and, outside `-race`, an
 address-space limit (`FUZZ_VMEM_KB`, 6 GiB). The weekly shards on GitHub run two
 workers a target. Before both, one target's workers held all 16 GB of a hosted
 runner, and the runner died with every later target of its shard unrun.
