@@ -1,6 +1,10 @@
 package snssqs_test
 
 import (
+	"context"
+	"errors"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,8 +13,50 @@ import (
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
 
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/driverkit"
 	sns "github.com/iqhive/iqmq/drivers/snssqs"
+	"github.com/iqhive/iqmq/drivers/sqs/sqsfake"
 )
+
+// failPolicyWrites is a BackendWithAPI queues value whose next fail writes of
+// a queue's access policy are refused, which counts the policy writes it is
+// asked for in writes, which reports created as every queue's
+// CreatedTimestamp (the fake reports none), and which, with vanish set,
+// deletes the queue at the next read of its ARN, as an operator deleting it
+// just after the driver created it.
+type failPolicyWrites struct {
+	s       *sqsfake.Server
+	fail    atomic.Int32
+	writes  atomic.Int32
+	vanish  atomic.Bool
+	created string
+}
+
+func (q *failPolicyWrites) GetQueueAttributes(ctx context.Context, in *awssqs.GetQueueAttributesInput, opts ...func(*awssqs.Options)) (*awssqs.GetQueueAttributesOutput, error) {
+	if slices.Contains(in.AttributeNames, sqstypes.QueueAttributeNameQueueArn) && q.vanish.CompareAndSwap(true, false) {
+		if _, err := q.s.DeleteQueue(ctx, &awssqs.DeleteQueueInput{QueueUrl: in.QueueUrl}); err != nil {
+			return nil, err
+		}
+	}
+	out, err := q.s.GetQueueAttributes(ctx, in, opts...)
+	if err == nil && q.created != "" {
+		if out.Attributes == nil {
+			out.Attributes = map[string]string{}
+		}
+		out.Attributes[string(sqstypes.QueueAttributeNameCreatedTimestamp)] = q.created
+	}
+	return out, err
+}
+
+func (q *failPolicyWrites) SetQueueAttributes(ctx context.Context, in *awssqs.SetQueueAttributesInput, opts ...func(*awssqs.Options)) (*awssqs.SetQueueAttributesOutput, error) {
+	if _, ok := in.Attributes[string(sqstypes.QueueAttributeNamePolicy)]; ok {
+		q.writes.Add(1)
+		if q.fail.Add(-1) >= 0 {
+			return nil, errors.New("throttled")
+		}
+	}
+	return q.s.SetQueueAttributes(ctx, in, opts...)
+}
 
 // The backend remembers what it resolved, and something other than this
 // backend can change the topology underneath it: a second process, `iqmq
@@ -293,6 +339,102 @@ func TestAnExistingSubscriptionsQueuePolicyIsCheckedAndARecreatedQueueGetsOne(t 
 		if queuePolicy(t, b, name) == "" {
 			t.Errorf("EnsureSubscription recreated the queue of (%q, s) and answered nil, and the queue has no "+
 				"access policy: on a real account SNS cannot deliver into it", tp)
+		}
+	})
+	// The recreation and the policy write are two calls. When the write
+	// failed, the queue stayed, and the retry found it there, took the path
+	// for a queue it had not created, and left it with no policy.
+	failedWrite := func(t *testing.T) (*harness, *failPolicyWrites, mq.Admin, mq.SubscriptionSpec, string) {
+		t.Helper()
+		h := open(t)
+		tp := topic(t, "policy-retry")
+		h.provision(tp, "s")
+		name := h.queue(tp, "s")
+		if _, err := h.queues.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{
+			QueueUrl: aws.String(h.queues.QueueURL(name)),
+		}); err != nil {
+			t.Fatalf("DeleteQueue: %v", err)
+		}
+		queues := &failPolicyWrites{s: h.queues, created: "1764370000"}
+		queues.fail.Store(1)
+		back, err := sns.BackendWithAPI(t.Context(), h.sns, h.queues, queues, h.sns, driverkit.ClientBorrowed, h.cfg)
+		if err != nil {
+			t.Fatalf("BackendWithAPI: %v", err)
+		}
+		client := mq.NewClient(back)
+		t.Cleanup(func() { _ = client.Close() })
+		admin, err := client.Admin()
+		if err != nil {
+			t.Fatalf("Admin: %v", err)
+		}
+		spec := mq.SubscriptionSpec{Topic: tp, Name: "s"}
+		if err := admin.EnsureSubscription(t.Context(), spec); err == nil {
+			t.Fatalf("EnsureSubscription answered nil though its policy write failed")
+		}
+		if h.queues.QueueURL(name) == "" {
+			t.Fatalf("the failed EnsureSubscription did not recreate the queue; the premise does not hold")
+		}
+		return h, queues, admin, spec, name
+	}
+	t.Run("a recreated queue whose policy write failed", func(t *testing.T) {
+		h, _, admin, spec, name := failedWrite(t)
+		if err := admin.EnsureSubscription(t.Context(), spec); err != nil {
+			t.Fatalf("EnsureSubscription again: %v", err)
+		}
+		if queuePolicy(t, h, name) == "" {
+			t.Errorf("EnsureSubscription of (%q, s) answered nil after a retry, and the queue it recreated has no "+
+				"access policy: on a real account SNS cannot deliver into it", spec.Topic)
+		}
+	})
+	t.Run("a call that may not create writes no policy it owes", func(t *testing.T) {
+		_, queues, admin, spec, _ := failedWrite(t)
+		queues.fail.Store(1)
+		if err := admin.DeleteSubscription(t.Context(), spec.Topic, spec.Name); err != nil {
+			t.Fatalf("DeleteSubscription after a failed policy write = %v", err)
+		}
+		if n := queues.writes.Load(); n != 1 {
+			t.Errorf("DeleteSubscription wrote the queue's policy: %d writes, want the failed one only", n)
+		}
+	})
+	t.Run("a queue created again by hand since is left as it is", func(t *testing.T) {
+		h, queues, admin, spec, name := failedWrite(t)
+		if _, err := h.queues.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{
+			QueueUrl: aws.String(h.queues.QueueURL(name)),
+		}); err != nil {
+			t.Fatalf("DeleteQueue: %v", err)
+		}
+		if _, err := h.queues.CreateQueue(t.Context(), &awssqs.CreateQueueInput{QueueName: aws.String(name)}); err != nil {
+			t.Fatalf("CreateQueue: %v", err)
+		}
+		queues.created = "1764370100"
+		if err := admin.EnsureSubscription(t.Context(), spec); err != nil {
+			t.Fatalf("EnsureSubscription: %v", err)
+		}
+		if got := queuePolicy(t, h, name); got != "" {
+			t.Errorf("EnsureSubscription wrote a policy onto a queue an operator created after this backend's: %s", got)
+		}
+	})
+	t.Run("a queue deleted as it was created owes nothing", func(t *testing.T) {
+		h, queues, admin, spec, name := failedWrite(t)
+		if _, err := h.queues.DeleteQueue(t.Context(), &awssqs.DeleteQueueInput{
+			QueueUrl: aws.String(h.queues.QueueURL(name)),
+		}); err != nil {
+			t.Fatalf("DeleteQueue: %v", err)
+		}
+		queues.vanish.Store(true)
+		if err := admin.EnsureSubscription(t.Context(), spec); err == nil {
+			t.Fatalf("EnsureSubscription answered nil though the queue it created was deleted")
+		}
+		if _, err := h.queues.CreateQueue(t.Context(), &awssqs.CreateQueueInput{QueueName: aws.String(name)}); err != nil {
+			t.Fatalf("CreateQueue: %v", err)
+		}
+		queues.created = "1764370200"
+		if err := admin.EnsureSubscription(t.Context(), spec); err != nil {
+			t.Fatalf("EnsureSubscription: %v", err)
+		}
+		if got := queuePolicy(t, h, name); got != "" {
+			t.Errorf("EnsureSubscription wrote a policy onto a queue an operator created after this backend's "+
+				"was deleted: %s", got)
 		}
 	})
 	// Under AutoCreate a TypedAdmin call resolves the subscription with

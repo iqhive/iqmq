@@ -71,9 +71,14 @@ type Backend struct {
 	// resolved to, for SubscriptionForTest; nothing answers from it, because
 	// Ensure and the open are the calls whose job is to find out
 	// ([Backend.subscription]).
-	mu     sync.Mutex
-	arns   map[string]string
-	subs   map[string]resolvedSub
+	mu   sync.Mutex
+	arns map[string]string
+	subs map[string]resolvedSub
+	// owed maps the name of each queue this backend created and has not
+	// yet seen carry an access policy to that queue's CreatedTimestamp
+	// ([Backend.locate]). The creation and the policy write are two calls,
+	// and a retry after a failed write finds the queue there.
+	owed   map[string]string
 	srcs   map[*source]struct{}
 	sinks  map[*sink]struct{}
 	closed bool
@@ -93,14 +98,15 @@ type resolvedSub struct {
 	// ARN is the subscription's own ARN.
 	ARN string
 	// subCreated and queueCreated are the resolution creating the
-	// subscription and the queue; either one has written the queue's access
-	// policy already ([Backend.allowTopic]).
-	subCreated, queueCreated bool
+	// subscription and the queue, and policyChecked the resolution writing
+	// the policy it owed a queue this backend created; each has checked or
+	// written the queue's access policy already ([Backend.allowTopic]).
+	subCreated, queueCreated, policyChecked bool
 }
 
 // init finishes construction once the clients exist.
 func (b *Backend) init(native any, own driverkit.Ownership, closeNative func() error) error {
-	b.arns, b.subs = map[string]string{}, map[string]resolvedSub{}
+	b.arns, b.subs, b.owed = map[string]string{}, map[string]resolvedSub{}, map[string]string{}
 	b.srcs, b.sinks = map[*source]struct{}{}, map[*sink]struct{}{}
 	caps, err := capabilities(b.cfg)
 	if err != nil {

@@ -685,10 +685,14 @@ not refused; a condition value written unquoted, such as
 `"aws:SecureTransport": false`, is read as its text. The policy is written
 when the driver creates the subscription, or creates the queue of one that
 was already there (after a hand deletion), whichever call does it, a
-`TypedAdmin` call under `AutoCreate` included; a
-queue with no policy that the driver did not create is left as it is, so an
-emulator set up by hand keeps working, and on a real account such a
-subscription receives nothing. Earlier versions looked at the policy only when
+`TypedAdmin` call under `AutoCreate` included. When that write fails, the
+queue stays, and the next call on the same backend that may create writes the
+policy, as long as the queue's `CreatedTimestamp` shows it is the one the
+backend created (a service that reports none always matches). A new process
+does not, so retry the call that failed before a restart. A queue with no
+policy that the driver did not create is left as it is, so an emulator set up
+by hand keeps working, and on a real account such a subscription receives
+nothing. Earlier versions looked at the policy only when
 they created the subscription, so a policy replaced later was opened without a
 word and a recreated queue was left with none. `Config.NoQueuePolicy` turns the
 whole step off. Neither emulator enforces the policy, so **no test in this
