@@ -907,6 +907,53 @@ func javaFingerprint(canonical string) []byte {
 	return h[:]
 }
 
+// TestJavasFingerprintOfAnErrorTypeIsAccepted (hunt 11 cx11-7): Java's
+// SchemaNormalization writes an error type as "record" (Schema.Type has no
+// ERROR; an error is a RECORD with isError set), and this codec wrote it as
+// "error", so every single-object body Java wrote for a schema that is, or
+// holds, an error type was refused as ErrSchemaMismatch. The fingerprints are
+// Apache Avro 1.12.0's parsingFingerprint64, as Java's header carries them.
+func TestJavasFingerprintOfAnErrorTypeIsAccepted(t *testing.T) {
+	for _, tc := range []struct {
+		name, schema, canonical, java string
+		datum                         []byte
+	}{
+		{
+			"at the top level",
+			`{"type":"error","name":"Err","fields":[{"name":"msg","type":"string"}]}`,
+			`{"name":"Err","type":"record","fields":[{"name":"msg","type":"string"}]}`,
+			"8224055e26365859",
+			[]byte{0x02, 'x'},
+		},
+		{
+			"in a field",
+			`{"type":"record","name":"Outer","fields":[{"name":"e","type":{"type":"error","name":"Fault","fields":[{"name":"code","type":"int"}]}}]}`,
+			`{"name":"Outer","type":"record","fields":[{"name":"e","type":{"name":"Fault","type":"record","fields":[{"name":"code","type":"int"}]}}]}`,
+			"5216904321226e1d",
+			[]byte{0x02},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hexOf(javaFingerprint(tc.canonical)); got != tc.java {
+				t.Fatalf("the CRC-64-AVRO of Java's form = %s, Java wrote %s", got, tc.java)
+			}
+			c := newCodec(t, iqavro.Config{Schema: tc.schema, Framing: iqavro.FramingSingleObject})
+			body := slices.Concat([]byte{0xc3, 0x01}, javaFingerprint(tc.canonical), tc.datum)
+			var v any
+			if err := c.Unmarshal(body, &v); err != nil {
+				t.Fatalf("a body with Java's fingerprint %s = %v", tc.java, err)
+			}
+			own, err := c.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(own[10:], tc.datum) {
+				t.Fatalf("the body decoded to a value that encodes as %x, want the datum %x", own[10:], tc.datum)
+			}
+		})
+	}
+}
+
 // TestABadTargetIsReportedBeforeTheBody: a target that is not a non-nil
 // pointer is the caller's error (codec.ErrNilTarget, InvalidArgument), and it
 // is reported as one whatever the body holds. A body over the limit or one

@@ -59,7 +59,10 @@ type Config struct {
 	// and must still fetch from references written against the old -- and it
 	// is honest about what it then does: it asks its own store for the key
 	// regardless of which store the reference named, so it is only correct
-	// while both names address the same objects.
+	// while both names address the same objects. It does not widen which
+	// keys the store reads: s3store reads only its own prefix and answers a
+	// key under another with ErrWrongStore, so a change of prefix needs a
+	// Store that sends each key to the store whose prefix it has.
 	AllowForeignStore bool
 
 	// digestNamed distinguishes "the caller did not set Digest" from "the

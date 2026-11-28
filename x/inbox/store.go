@@ -2,6 +2,8 @@ package inbox
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 
 	"github.com/iqhive/iqmq/internal/errcode"
@@ -86,7 +88,9 @@ var errBadMaxEntries error = errcode.New(errcode.InvalidConfig, "iqmq/x/inbox: M
 type MemoryOptions struct {
 	// MaxEntries bounds the recorded keys. Zero takes
 	// [DefaultMaxEntries]; negative is refused, with an error that carries
-	// CodeInvalidConfig, rather than read as unbounded.
+	// CodeInvalidConfig, rather than read as unbounded. A key longer than 64
+	// bytes is recorded as its SHA-256 digest, so the bound holds the bytes
+	// too.
 	MaxEntries int
 }
 
@@ -107,9 +111,10 @@ type MemoryOptions struct {
 // Once on a key whose handler is still running waits -- for the first to
 // commit, when it reports a duplicate without calling its fn, or to roll back,
 // when it takes the key and runs its own fn -- and gives up with the context's
-// error if its context ends first, which the middleware treats as a store that
-// could not answer. It used to hold one mutex across every fn, which
-// serialised the whole process behind its slowest handler and hid from any
+// error if its context ends first, which the middleware returns without
+// running the handler, under either OnUnavailable policy. It used to hold one
+// mutex across every fn, which serialised the whole process behind its
+// slowest handler and hid from any
 // test written against it the interleaving production is guaranteed to have.
 //
 // **fn must not call Once again for its own key**, or it waits for itself.
@@ -159,6 +164,22 @@ func NewMemoryStore(opt MemoryOptions) (*MemoryStore, error) {
 	return &MemoryStore{max: opt.MaxEntries, keys: make(map[string]chan struct{}, 64)}, nil
 }
 
+// maxTableKey is the longest key a [MemoryStore] records as it is. A longer
+// one is recorded as its SHA-256 digest (tableKey), so the store is bounded in
+// bytes as well as in keys: the key is taken from the message, and 1 MiB keys
+// made the default table 98 GiB.
+const maxTableKey = 64
+
+// tableKey returns the form of key the store records. A digest's form is
+// longer than maxTableKey, so it cannot equal a key recorded as it is.
+func tableKey(key string) string {
+	if len(key) <= maxTableKey {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // Once implements [Store].
 //
 // A duplicate -- the path a replayed topic takes for every message -- takes
@@ -168,6 +189,7 @@ func (s *MemoryStore) Once(ctx context.Context, key string, fn func(context.Cont
 	if key == "" {
 		return false, ErrEmptyKey
 	}
+	key = tableKey(key)
 	s.mu.Lock()
 	for {
 		if s.closed {
@@ -262,6 +284,7 @@ func (s *MemoryStore) Len() int {
 // transaction is still in flight is not recorded yet -- the view another
 // transaction gets of an uncommitted row -- and Has does not wait for it.
 func (s *MemoryStore) Has(key string) bool {
+	key = tableKey(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	inFlight, known := s.keys[key]

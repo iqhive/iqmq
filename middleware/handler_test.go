@@ -72,6 +72,80 @@ func TestRecoverLetsAnOrdinaryResultThrough(t *testing.T) {
 	}
 }
 
+// outcomeRecorder is a middleware.Recorder that keeps the outcomes.
+type outcomeRecorder struct {
+	mu       sync.Mutex
+	outcomes []string
+}
+
+func (r *outcomeRecorder) HandlerDuration(_, _, outcome string, _ time.Duration) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.outcomes = append(r.outcomes, outcome)
+}
+
+func (r *outcomeRecorder) got() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.outcomes)
+}
+
+// TestRecoverIsAnErrorOnlyToTheMiddlewareOutsideIt (hunt 11 cx11-13): Recover's
+// doc said that placed at the head of a chain every middleware inside it
+// observes an ordinary error return. mq.Chain's head is the OUTERMOST
+// middleware, and a panic unwinds through everything inside Recover before
+// Recover sees it: Metrics recorded nothing and Logging logged nothing. The
+// doc now says what the code does, which this pins from both sides.
+func TestRecoverIsAnErrorOnlyToTheMiddlewareOutsideIt(t *testing.T) {
+	panicking := mq.HandlerFunc(func(context.Context, *mq.Delivery) error { panic("boom") })
+	for _, recoverFirst := range []bool{true, false} {
+		rec := &outcomeRecorder{}
+		var logged bytes.Buffer
+		mws := []mq.Middleware{middleware.Metrics(rec, nil), middleware.Logging(slog.New(slog.NewTextHandler(&logged, nil)))}
+		if recoverFirst {
+			mws = append([]mq.Middleware{middleware.Recover(nil)}, mws...)
+		} else {
+			mws = append(mws, middleware.Recover(nil))
+		}
+		err := mq.Chain(mws...)(panicking).Handle(context.Background(), delivery("x"))
+		var pe *mq.PanicError
+		if !errors.As(err, &pe) {
+			t.Fatalf("recoverFirst=%v: Handle = %v, want a *mq.PanicError", recoverFirst, err)
+		}
+		saw := len(rec.got()) > 0 && logged.Len() > 0
+		if recoverFirst && saw {
+			t.Errorf("Metrics and Logging inside Recover observed the panic as an error (%v, %q)", rec.got(), logged.String())
+		}
+		if !recoverFirst && !saw {
+			t.Errorf("Metrics and Logging outside Recover did not observe the panic as an error (%v, %q)", rec.got(), logged.String())
+		}
+	}
+}
+
+// TestFilterAndDedupReportNoErrorForWhatTheySkip (hunt 11 cx11-14):
+// ErrFiltered and ErrDuplicate were documented as the causes Filter and Dedup
+// report, and nothing returned or passed them. Their docs now say so, and this
+// pins it: both ack what they skip and return nil, and their observers are
+// called with no error.
+func TestFilterAndDedupReportNoErrorForWhatTheySkip(t *testing.T) {
+	next := mq.HandlerFunc(func(context.Context, *mq.Delivery) error { return nil })
+	filtered := 0
+	f := middleware.FilterWith(func(*mq.Delivery) bool { return false }, func(context.Context, *mq.Delivery) { filtered++ })(next)
+	if err := f.Handle(context.Background(), delivery("x")); err != nil || filtered != 1 {
+		t.Fatalf("Filter of a rejected delivery = %v (observer called %d times); want nil and one call", err, filtered)
+	}
+	duplicates := 0
+	d := middleware.Dedup(middleware.DedupConfig{OnDuplicate: func(context.Context, *mq.Delivery, string) { duplicates++ }})(next)
+	for range 2 {
+		if err := d.Handle(context.Background(), delivery2("x", "id-1")); err != nil {
+			t.Fatalf("Dedup = %v, want nil", err)
+		}
+	}
+	if duplicates != 1 {
+		t.Fatalf("OnDuplicate called %d times, want 1", duplicates)
+	}
+}
+
 // ---------------------------------------------------------------- Timeout
 
 func TestTimeoutBoundsTheHandler(t *testing.T) {

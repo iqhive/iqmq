@@ -474,3 +474,35 @@ func TestADeadHoldersClaimLapsesAfterTheLease(t *testing.T) {
 		t.Fatalf("a duplicate an hour after the commit reported %v and ran the handler %d time(s), want nil and 1: the committed claim took the lease, not the Window", err, len(h.bodies))
 	}
 }
+
+// TestAnEmptyKeyIsAMissingKeyNotAnOutage (hunt 10 mx10-10): a KeyFunc that
+// reports a key but derives "" reached Store.Claim, which refuses it with
+// ErrEmptyKey, and the middleware read that as a store that could not answer.
+// Under OnUnavailableRetry the delivery was sent back on every attempt,
+// whatever OnMissingKey said, and counted as Refused. x/inbox treats the same
+// "" as a missing key, and so does this middleware now.
+func TestAnEmptyKeyIsAMissingKeyNotAnOutage(t *testing.T) {
+	for _, policy := range []idempotency.MissingKey{idempotency.MissingKeyProcess, idempotency.MissingKeyFail} {
+		in, _ := newGuard(t, func(c *idempotency.Config) {
+			c.Key = func(*mq.Delivery) (string, bool) { return "", true }
+			c.OnUnavailable = idempotency.OnUnavailableRetry
+			c.OnMissingKey = policy
+		})
+		h := &counting{}
+		err := in.Middleware()(h).Handle(t.Context(), delivery("", "body"))
+		got := in.Counts()
+		if got.NoKey != 1 || got.Refused != 0 {
+			t.Errorf("an empty key under %v: counts = %+v, want NoKey=1 and Refused=0", policy, got)
+		}
+		switch policy {
+		case idempotency.MissingKeyProcess:
+			if err != nil || len(h.bodies) != 1 {
+				t.Errorf("an empty key under MissingKeyProcess: err=%v, handler calls=%d; want nil and one", err, len(h.bodies))
+			}
+		default:
+			if !errors.Is(err, idempotency.ErrMissingKey) || len(h.bodies) != 0 {
+				t.Errorf("an empty key under MissingKeyFail: err=%v, handler calls=%d; want ErrMissingKey and none", err, len(h.bodies))
+			}
+		}
+	}
+}

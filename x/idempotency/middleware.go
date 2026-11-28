@@ -10,7 +10,8 @@ import (
 )
 
 // KeyFunc derives the idempotency key of one delivery, and reports whether
-// there is one.
+// there is one. An empty key is taken as none, whatever the bool says, and
+// Config.OnMissingKey decides.
 //
 // It has no default. A store keyed on the wrong thing is worse than no store:
 // two distinct messages that derive one key make the second a false duplicate,
@@ -281,7 +282,10 @@ func (i *Interceptor) Middleware() mq.Middleware {
 func (i *Interceptor) handle(ctx context.Context, next mq.Handler, d *mq.Delivery) error {
 	i.c.seen.Add(1)
 	key, ok := i.cfg.Key(d)
-	if !ok {
+	if !ok || key == "" {
+		// An empty key is a missing one, as x/inbox reads it: the store
+		// refuses it (ErrEmptyKey), which read as an outage and ignored
+		// OnMissingKey.
 		i.c.noKey.Add(1)
 		if i.cfg.OnMissingKey == MissingKeyFail {
 			return ErrMissingKey

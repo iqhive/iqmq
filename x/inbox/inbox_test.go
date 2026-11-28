@@ -3,6 +3,8 @@ package inbox_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -540,3 +542,46 @@ func (s *taggingStore) Once(ctx context.Context, key string, fn func(context.Con
 }
 
 func (s *taggingStore) Close() error { return s.inner.Close() }
+
+// TestTheMemoryStoreIsBoundedInBytes (hunt 11 cx11-2): the store is bounded in
+// recorded keys and kept each key whole, and the key is taken from the
+// message, so a producer that wrote 1 MiB keys made the default table about
+// 98 GiB. A long key is kept as its digest, and still reads as recorded.
+func TestTheMemoryStoreIsBoundedInBytes(t *testing.T) {
+	const (
+		n       = 32
+		keySize = 1 << 20
+	)
+	ctx := context.Background()
+	s := memStore(t, inbox.MemoryOptions{})
+	key := func(i int) string { return strings.Repeat("k", keySize-8) + fmt.Sprintf("%08d", i) }
+	ran := 0
+	work := func(context.Context) error { ran++; return nil }
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range n {
+		if first, err := s.Once(ctx, key(i), work); err != nil || !first {
+			t.Fatalf("Once %d = %v, %v", i, first, err)
+		}
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if retained := int64(after.HeapAlloc) - int64(before.HeapAlloc); retained > 4<<20 {
+		t.Errorf("%d recorded keys of %d bytes retain %.1f MiB: at DefaultMaxEntries (%d) that is %.1f GiB",
+			n, keySize, float64(retained)/(1<<20), inbox.DefaultMaxEntries,
+			float64(retained)/n*inbox.DefaultMaxEntries/(1<<30))
+	}
+	// Keys that differ only past the first 64 bytes are distinct.
+	for i := range n {
+		if first, err := s.Once(ctx, key(i), work); err != nil || first {
+			t.Fatalf("Once %d again = %v, %v; want a duplicate", i, first, err)
+		}
+		if !s.Has(key(i)) {
+			t.Fatalf("Has(key %d) = false", i)
+		}
+	}
+	if ran != n || s.Len() != n || s.Has(key(n)) {
+		t.Fatalf("ran %d, Len %d, Has(an unrecorded long key) %v; want %d, %d, false", ran, s.Len(), s.Has(key(n)), n, n)
+	}
+}

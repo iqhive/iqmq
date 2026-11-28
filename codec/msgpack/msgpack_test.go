@@ -2,11 +2,15 @@ package msgpack_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
+	"math"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	mp "github.com/vmihailenco/msgpack/v5"
 
@@ -516,4 +520,341 @@ func TestMapDeterminismStopsAtTheMapTypesTheLibrarySorts(t *testing.T) {
 // reason.
 func reasonIs(err, want error) bool {
 	return codec.Reason(err) == want //nolint:errorlint // identity is the question; errors.Is answers a different one
+}
+
+// extension returns an ext8 of type 1 whose payload is p.
+func extension(p ...byte) []byte { return append([]byte{0xc7, byte(len(p)), 0x01}, p...) }
+
+// map32 returns a map32 header claiming n pairs.
+func map32(n uint32) []byte { return binary.BigEndian.AppendUint32([]byte{0xdf}, n) }
+
+// TestAnExtensionIsNotReadAsAMapPastItsLength (hunt 11 cx11-1): decoding into
+// a map, vmihailenco/msgpack skips an extension's header and reads its payload
+// as the map (Decoder.DecodeMapLen), with the pairs following in the stream
+// past the payload's length. The validator walks a payload as opaque bytes, so
+// a map header there was allocated from unvalidated: an eight-byte body
+// claiming 4,294,967,295 pairs ended the process ("fatal error: out of
+// memory") decoding into a map[string]any, and typed maps allocated 80 MiB.
+// Unmarshal now refuses that read unless the payload is exactly one valid map.
+func TestAnExtensionIsNotReadAsAMapPastItsLength(t *testing.T) {
+	fixext8 := func(p []byte) []byte { return append([]byte{0xd7, 0x01}, append(p, 0, 0, 0)...) }
+	for _, tc := range []struct {
+		name   string
+		body   []byte
+		target func() any
+	}{
+		{"map[string]any, ext8, 2^20 pairs", extension(map32(1 << 20)...), func() any { return new(map[string]any) }},
+		{"map[string]any, ext8, 2^32-1 pairs", extension(map32(math.MaxUint32)...), func() any { return new(map[string]any) }},
+		{"map[string]string, ext8", extension(map32(math.MaxUint32)...), func() any { return new(map[string]string) }},
+		{"map[string]int64, fixext8", fixext8(map32(math.MaxUint32)), func() any { return new(map[string]int64) }},
+		{
+			"struct field, fixext8", append([]byte{0x81, 0xa1, 'M'}, fixext8(map32(math.MaxUint32))...),
+			func() any { return new(struct{ M map[string]string }) },
+		},
+		// A nil payload byte decodes the map as nil and leaves the rest of the
+		// payload to be read as the next element: here a map32 claim.
+		{
+			"[]map[string]string, a nil and then a claim",
+			append(append([]byte{0x92}, extension(append([]byte{0xc0}, map32(math.MaxUint32)...)...)...), 0xc0),
+			func() any { return new([]map[string]string) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := iqmsgpack.Validate(tc.body, iqmsgpack.Config{}); err != nil {
+				t.Fatalf("Validate(% x) = %v: the body is well formed (an extension's payload is opaque)", tc.body, err)
+			}
+			c := iqmsgpack.New()
+			_ = c.Unmarshal(tc.body, tc.target()) // warm the pools
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			err := c.Unmarshal(tc.body, tc.target())
+			runtime.ReadMemStats(&after)
+			if grew := after.TotalAlloc - before.TotalAlloc; grew > 1<<20 {
+				t.Errorf("a %d-byte body allocated %d bytes (err %v): a map header inside an extension's payload was allocated from",
+					len(tc.body), grew, err)
+			}
+			var de *codec.DecodeError
+			if !errors.As(err, &de) {
+				t.Errorf("Unmarshal(% x) = %v (%T), want a *codec.DecodeError", tc.body, err, err)
+			}
+			var m map[string]string
+			if err := c.Unmarshal([]byte{0x81, 0xa1, 'k', 0xa1, 'v'}, &m); err != nil || m["k"] != "v" {
+				t.Fatalf("the codec does not decode a valid map after the refusal: %v, %v", m, err)
+			}
+		})
+	}
+}
+
+// TestExtensionPayloadsShareTheElementLimit (review 12 B3): each extension
+// payload holding one map was walked with the whole remaining element budget
+// and nothing was charged back, so a body of many such extensions decoded far
+// past MaxElements into a map target (24,100 values under a limit of 1,000;
+// at the defaults, 5.4M values and 151 MiB from a 7.9 MiB body). A payload's
+// values now count with the body's, in Validate and Unmarshal alike, and a
+// payload that does not fit what is left is not read as a map.
+func TestExtensionPayloadsShareTheElementLimit(t *testing.T) {
+	const limit = 1000
+	cfg := iqmsgpack.Config{MaxElements: limit}
+	c := iqmsgpack.NewWithConfig(cfg)
+	// One map16 of 120 fixint pairs: 243 bytes, 241 values.
+	payload := make([]byte, 0, 243)
+	payload = append(payload, 0xde, 0, 120)
+	for i := range 120 {
+		payload = append(payload, byte(i), 0x01)
+	}
+	array := func(n int, tail ...byte) (wrapped, plain []byte) {
+		wrapped = []byte{0xdc, 0, byte(n + len(tail))}
+		plain = []byte{0xdc, 0, byte(n + len(tail))}
+		for range n {
+			wrapped = append(append(wrapped, 0xc7, byte(len(payload)), 0x01), payload...)
+			plain = append(plain, payload...)
+		}
+		return append(wrapped, tail...), append(plain, tail...)
+	}
+
+	wrapped, plain := array(100)
+	if err := iqmsgpack.Validate(plain, cfg); err != iqmsgpack.ErrTooManyElements { //nolint:errorlint // identity, see reasonIs
+		t.Fatalf("control: the maps unwrapped = %v, want ErrTooManyElements", err)
+	}
+	var got []map[int]int
+	err := c.Unmarshal(wrapped, &got)
+	decoded := 1
+	for _, m := range got {
+		decoded += 1 + 2*len(m)
+	}
+	if err == nil || decoded > limit {
+		t.Errorf("MaxElements %d: a %d-byte body of extensions decoded %d values into a map target (err %v)", limit, len(wrapped), decoded, err)
+	}
+
+	// Four payloads fit (968 values with the body's five), and the 40 values
+	// after them do not.
+	tail := make([]byte, 40)
+	wrapped, _ = array(4, tail...)
+	if err := iqmsgpack.Validate(wrapped, cfg); err != iqmsgpack.ErrTooManyElements { //nolint:errorlint // identity, see reasonIs
+		t.Errorf("Validate of four map payloads and 40 values under MaxElements %d = %v, want ErrTooManyElements", limit, err)
+	}
+	if err := c.Unmarshal(wrapped, new([]any)); err != iqmsgpack.ErrTooManyElements { //nolint:errorlint // identity, see reasonIs
+		t.Errorf("Unmarshal of four map payloads and 40 values under MaxElements %d = %v, want ErrTooManyElements", limit, err)
+	}
+	// A payload that is not a map is opaque and costs nothing.
+	opaque := append([]byte(nil), wrapped...)
+	for i := 3; i < len(opaque); i += 3 + len(payload) {
+		if opaque[i] == 0xc7 && i < 3+4*(3+len(payload)) {
+			opaque[i+3] = 0x00
+		}
+	}
+	if err := iqmsgpack.Validate(opaque, cfg); err != nil {
+		t.Errorf("Validate of four opaque payloads and 40 values = %v, want nil", err)
+	}
+}
+
+// TestAnExtensionHoldingOneMapStillDecodesIntoAMap keeps the library's
+// feature the refusal above is carved from: an extension whose payload is
+// exactly one map (or nil) decodes into a map target.
+func TestAnExtensionHoldingOneMapStillDecodesIntoAMap(t *testing.T) {
+	c := iqmsgpack.New()
+	var m map[string]string
+	if err := c.Unmarshal(extension(0x81, 0xa1, 'k', 0xa1, 'v'), &m); err != nil || len(m) != 1 || m["k"] != "v" {
+		t.Fatalf("an extension holding one map into a map[string]string = %v, %v, want map[k:v]", m, err)
+	}
+	var s struct{ M map[string]any }
+	body := append([]byte{0x81, 0xa1, 'M'}, extension(0x81, 0xa1, 'k', 0x07)...)
+	if err := c.Unmarshal(body, &s); err != nil || s.M["k"] != int8(7) {
+		t.Fatalf("an extension holding one map into a struct's map field = %v, %v", s.M, err)
+	}
+	m = map[string]string{"old": "x"}
+	if err := c.Unmarshal(extension(0xc0), &m); err != nil || m != nil {
+		t.Fatalf("an extension holding a nil into a map = %v, %v, want nil", m, err)
+	}
+}
+
+// TestATimestampDecodesWhateverItsPayloadStartsWith: about one timestamp in
+// 12 has a payload whose first byte is a map header (0x80 to 0x8f, 0xde,
+// 0xdf), so neither the validator nor Unmarshal may refuse an extension for
+// that byte alone.
+func TestATimestampDecodesWhateverItsPayloadStartsWith(t *testing.T) {
+	type event struct {
+		At   time.Time
+		Tags map[string]string
+	}
+	c := iqmsgpack.New()
+	for _, ns := range []int64{0x20000000, 0x23ffffff, 0x37ffffff, 0x37800000} {
+		at := time.Unix(1790000000, ns).UTC()
+		body, err := c.Marshal(at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got time.Time
+		if err := c.Unmarshal(body, &got); err != nil || !got.Equal(at) {
+			t.Fatalf("Unmarshal(% x) into a time.Time = %v, %v, want %v", body, got, err, at)
+		}
+		var v any
+		if err := c.Unmarshal(body, &v); err != nil {
+			t.Fatalf("Unmarshal(% x) into an any: %v", body, err)
+		}
+		eb, err := c.Marshal(event{At: at, Tags: map[string]string{"a": "b"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var e event
+		if err := c.Unmarshal(eb, &e); err != nil || !e.At.Equal(at) || e.Tags["a"] != "b" {
+			t.Fatalf("Unmarshal(% x) into a struct with a time and a map = %+v, %v", eb, e, err)
+		}
+	}
+}
+
+// TestAnUnhashableKeyIsADecodeError (hunt 11 cx11-3): a map[any]any target and
+// a three-byte body whose one key is an array or a map. The library sets the
+// pair with reflect.Value.SetMapIndex and panicked; the body is a value the
+// target cannot hold, which is a *codec.DecodeError.
+func TestAnUnhashableKeyIsADecodeError(t *testing.T) {
+	c := iqmsgpack.New()
+	for _, tc := range []struct {
+		name   string
+		body   []byte
+		target func() any
+	}{
+		{"array key", []byte{0x81, 0x90, 0x01}, func() any { return new(map[any]any) }},
+		{"map key", []byte{0x81, 0x80, 0x01}, func() any { return new(map[any]any) }},
+		{"struct field", []byte{0x81, 0xa1, 'M', 0x81, 0x90, 0x01}, func() any { return new(struct{ M map[any]any }) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						t.Fatalf("Unmarshal(% x) panicked: %v", tc.body, p)
+					}
+				}()
+				err = c.Unmarshal(tc.body, tc.target())
+			}()
+			var de *codec.DecodeError
+			if !errors.As(err, &de) {
+				t.Fatalf("Unmarshal(% x) = %v (%T), want a *codec.DecodeError", tc.body, err, err)
+			}
+			var m map[any]any
+			if err := c.Unmarshal([]byte{0x81, 0x01, 0x02}, &m); err != nil || m[int8(1)] != int8(2) {
+				t.Fatalf("the codec does not decode a valid map after the refusal: %v, %v", m, err)
+			}
+		})
+	}
+}
+
+type envelope struct {
+	Kind string
+	Meta any
+	List []any
+}
+
+// TestAReusedTargetDecodesTheNextMessage (hunt 11 cx11-4): a consumer that
+// decodes every message into one reused value. The library cannot decode into
+// a value an interface holds unless it is a non-nil pointer: it refused the
+// second, identical and valid, message as corrupt (an any at the top level) or
+// panicked (an any field). encoding/json replaces such a value, and so does
+// Unmarshal now.
+func TestAReusedTargetDecodesTheNextMessage(t *testing.T) {
+	c := iqmsgpack.New()
+	for _, tc := range []struct {
+		name  string
+		value any
+		fresh func() any
+	}{
+		{"an any holding a map", map[string]any{"a": int8(1)}, func() any { return new(any) }},
+		{"an any holding a number", int8(7), func() any { return new(any) }},
+		{"an any holding a nil pointer", int8(7), func() any { var v any = (*order)(nil); return &v }},
+		{"a field holding a map", envelope{Kind: "k", Meta: map[string]any{"a": "b"}}, func() any { return new(envelope) }},
+		{"a field holding a number", envelope{Kind: "k", Meta: int8(7)}, func() any { return new(envelope) }},
+		{"a field holding a string", envelope{Kind: "k", Meta: "s"}, func() any { return new(envelope) }},
+		{"a slice of anys", envelope{Kind: "k", List: []any{"a", int8(1), map[string]any{"b": "c"}}}, func() any { return new(envelope) }},
+		{"a []any", []any{"a", int8(1)}, func() any { return new([]any) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := c.Marshal(tc.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := tc.fresh()
+			if err := c.Unmarshal(body, target); err != nil {
+				t.Fatalf("first decode: %v", err)
+			}
+			first := reflect.ValueOf(target).Elem().Interface()
+			var second error
+			func() {
+				defer func() {
+					if p := recover(); p != nil {
+						t.Fatalf("the second decode of the same valid body into the reused target panicked: %v", p)
+					}
+				}()
+				second = c.Unmarshal(body, target)
+			}()
+			if second != nil {
+				t.Fatalf("the second decode of the same valid body into the reused target = %v (code %v)", second, errcode.CodeOf(second))
+			}
+			if got := reflect.ValueOf(target).Elem().Interface(); !reflect.DeepEqual(got, first) {
+				t.Fatalf("the second decode gave %#v, the first %#v", got, first)
+			}
+		})
+	}
+}
+
+// heldText decodes itself through a pointer receiver, which the library
+// cannot call on a value an interface holds.
+type heldText struct{ S string }
+
+func (h *heldText) UnmarshalText(b []byte) error { h.S = string(b); return nil }
+
+// TestAReusedAnyTakesAnotherTypeFromTheNextMessage (hunt 11 cx11-4, review 12
+// B1): the next message puts a value of another type in the reused any field.
+// The library returned an error for these, not a panic, so the first round of
+// the fix, which retried only on a panic, still refused the valid message as
+// corrupt. The result is what a fresh target decodes.
+func TestAReusedAnyTakesAnotherTypeFromTheNextMessage(t *testing.T) {
+	c := iqmsgpack.New()
+	for _, tc := range []struct {
+		name          string
+		first, second envelope
+	}{
+		{"number then map", envelope{Kind: "k", Meta: int8(7)}, envelope{Kind: "k", Meta: map[string]any{"a": "b"}}},
+		{"string then number", envelope{Kind: "k", Meta: "s"}, envelope{Kind: "k", Meta: int8(7)}},
+		{"map then string", envelope{Kind: "k", Meta: map[string]any{"a": "b"}}, envelope{Kind: "k", Meta: "s"}},
+		{"slice then map", envelope{Kind: "k", Meta: []any{"a"}}, envelope{Kind: "k", Meta: map[string]any{"a": "b"}}},
+		{"bool then number", envelope{Kind: "k", Meta: true}, envelope{Kind: "k", Meta: int8(7)}},
+		{"slice element number then string", envelope{Kind: "k", List: []any{int8(1)}}, envelope{Kind: "k", List: []any{"x"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b1, err := c.Marshal(tc.first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b2, err := c.Marshal(tc.second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reused, fresh envelope
+			if err := c.Unmarshal(b1, &reused); err != nil {
+				t.Fatalf("first decode: %v", err)
+			}
+			if err := c.Unmarshal(b2, &fresh); err != nil {
+				t.Fatalf("fresh decode: %v", err)
+			}
+			if err := c.Unmarshal(b2, &reused); err != nil {
+				t.Fatalf("the second valid message into the reused target = %v (code %v)", err, errcode.CodeOf(err))
+			}
+			if !reflect.DeepEqual(reused, fresh) {
+				t.Fatalf("the reused target holds %#v, a fresh one %#v", reused, fresh)
+			}
+		})
+	}
+	t.Run("a held value whose decoder takes a pointer", func(t *testing.T) {
+		body, err := c.Marshal(envelope{Kind: "k", Meta: "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := envelope{Meta: heldText{}}
+		if err := c.Unmarshal(body, &e); err != nil || e.Meta != "x" {
+			t.Fatalf("Unmarshal into a target whose any holds a heldText = %#v, %v (code %v); want Meta \"x\", as encoding/json gives",
+				e.Meta, err, errcode.CodeOf(err))
+		}
+	})
 }

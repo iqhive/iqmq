@@ -2,6 +2,9 @@ package middleware_test
 
 import (
 	"context"
+	"fmt"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -155,5 +158,57 @@ func TestDedupForgetsAKeyWhoseKeptDeliveryIsNackedLater(t *testing.T) {
 	_ = r.stop()
 	if n := duplicates.Load(); n != 0 {
 		t.Fatalf("Dedup acked %d redelivery(ies) of a kept delivery nacked after its handler returned as a duplicate", n)
+	}
+}
+
+// TestTheLRUStoreIsBoundedInBytes (hunt 11 cx11-2): Dedup's default key is the
+// message ID, which on the consume side is whatever the producer wrote, and
+// the default LRUStore is bounded in keys and kept each key whole. A producer
+// that set 1 MiB IDs made the store retain 1 MiB per message after the message
+// was gone: 16 GiB at the default capacity. A long key is kept as its digest,
+// and is still seen and forgotten as itself.
+func TestTheLRUStoreIsBoundedInBytes(t *testing.T) {
+	const (
+		n      = 32
+		idSize = 1 << 20
+	)
+	ctx := context.Background()
+	store := mustNewLRUStore(t, middleware.DefaultDedupCapacity)
+	var calls atomic.Int64
+	h := middleware.Dedup(middleware.DedupConfig{Store: store})(mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+		calls.Add(1)
+		return nil
+	}))
+	id := func(i int) string { return strings.Repeat("x", idSize-8) + fmt.Sprintf("%08d", i) }
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range n {
+		if err := h.Handle(ctx, delivery2("body", id(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if retained := int64(after.HeapAlloc) - int64(before.HeapAlloc); retained > 4<<20 {
+		t.Errorf("after %d deliveries with %d-byte IDs (each handled and gone), the Dedup store retains %.1f MiB: at DefaultDedupCapacity (%d keys) that is %.1f GiB",
+			n, idSize, float64(retained)/(1<<20), middleware.DefaultDedupCapacity,
+			float64(retained)/n*middleware.DefaultDedupCapacity/(1<<30))
+	}
+	// IDs that differ only past the first 64 bytes are distinct.
+	for i := range n {
+		if seen, err := store.Seen(ctx, id(i)); err != nil || !seen {
+			t.Fatalf("Seen(id %d) = %v, %v; want seen", i, seen, err)
+		}
+	}
+	if seen, _ := store.Seen(ctx, id(n)); seen {
+		t.Fatal("Seen of a new long ID = true")
+	}
+	store.Forget(ctx, id(n))
+	if seen, _ := store.Seen(ctx, id(n)); seen {
+		t.Fatal("a forgotten long ID is still seen")
+	}
+	if calls.Load() != n || store.Len() != n+1 {
+		t.Fatalf("handler calls %d, Len %d; want %d, %d", calls.Load(), store.Len(), n, n+1)
 	}
 }

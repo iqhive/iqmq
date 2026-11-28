@@ -10,7 +10,13 @@
 //     and 0xd4–0xd8 families) pass through the validator as opaque payloads,
 //     and the decoder resolves whatever the library resolves — time.Time by
 //     default. Registering an application ext type is the caller's business
-//     with the library's own API, not a surface this package adds.
+//     with the library's own API, not a surface this package adds. An ext
+//     decoder that reads its payload from the decoder rather than as bytes
+//     is refused a payload that starts with a map header or a nil and is not
+//     exactly one map within the limits, and an extension inside such a
+//     payload that the library would read as a map is refused too, so a
+//     map[string]map[string]int target refuses an extension holding a map
+//     whose value is another such extension (see Untrusted input).
 //   - **No canonical form.** Map keys are sorted (SetSortMapKeys), so one
 //     build's output is a function of the value, which is what a dedup key
 //     computed and compared inside one deployment needs. MessagePack itself
@@ -42,6 +48,21 @@
 //   - MaxElements over the whole body, which bounds the total work;
 //   - MaxDepth on container nesting.
 //
+// The walk takes an extension's payload as opaque bytes, and the library
+// does too except in one place: decoding into a map, it skips an extension's
+// header and reads the payload as the map, with the pairs read on past the
+// payload's length. An eight-byte body, an extension whose payload is a map32
+// header claiming 4,294,967,295 pairs, ended the process that way ("fatal
+// error: out of memory"). The validator cannot refuse such a body (about one
+// timestamp in 12 has a payload that starts with a map header), so Unmarshal
+// lets the library read a payload as a map only when the payload is exactly
+// one map, or a nil, within the limits left where the extension sits; any
+// other such read is a *codec.DecodeError before the library allocates from
+// it. The values of such a payload count against MaxElements with the rest of
+// the body, in Validate as in Unmarshal, so the limit holds for the whole body
+// however many such extensions it carries. A payload inside such a payload is
+// never read as a map.
+//
 // Validate is exported because it is useful without a decode — a driver
 // deciding whether to hand a body on can ask — and because a check nobody can
 // call from outside is a check nobody tests.
@@ -51,6 +72,8 @@
 package msgpack
 
 import (
+	"encoding"
+	"fmt"
 	"io"
 	"reflect"
 	"sync"
@@ -267,27 +290,193 @@ func (c *msgpackCodec) AppendMarshal(dst []byte, v any) ([]byte, error) {
 // holding its own address, still overflows the stack in vmihailenco/msgpack.
 // A MessagePack nil decodes into a pointer as nil: Typed[*T] decodes a body
 // that Typed[*T].Encode(nil) wrote to a nil *T (nilableTarget).
+//
+// A target used again keeps what an earlier decode put in it, and the
+// library cannot decode into a value an interface holds unless it is a
+// non-nil pointer. So, as encoding/json does, the interface v points at is
+// set to nil first when it holds anything else; and when a decode fails
+// (an error or a panic) and the target has such an interface deeper in it,
+// Unmarshal sets every such interface to nil and decodes the body again,
+// once. Unlike encoding/json, that second decode also clears such an
+// interface in a field the body leaves out, and a decode method of the
+// target's own (DecodeMsgpack, UnmarshalMsgpack and the like) runs in both
+// decodes. A panic while decoding, the library's (such as a map key a
+// map[any]any cannot hold) or one in the target's own decode method, is a
+// *codec.DecodeError.
 func (c *msgpackCodec) Unmarshal(data []byte, v any) error {
 	t, err := nilableTarget(v)
 	if err != nil {
 		return err
 	}
-	if err := validate(data, c.lim); err != nil {
+	st, _ := c.decoders.Get().(*decState)
+	w := walker{lim: c.lim, collect: true, traps: st.r.traps[:0]}
+	err = w.walk(data, 0, false)
+	st.r.traps = w.traps
+	if err != nil {
+		c.decoders.Put(st)
 		if errcode.CodeOf(err) == errcode.CorruptMessage {
 			return &codec.DecodeError{ContentType: ContentType, Err: err}
 		}
 		return err
 	}
-	st, _ := c.decoders.Get().(*decState)
-	st.r.b, st.r.i = data, 0
-	st.d.ResetReader(&st.r)
-	derr := st.d.Decode(t)
-	st.r.b, st.r.i = nil, 0
-	c.decoders.Put(st)
+	clearHeldAt(t)
+	panicked, derr := decode(st, data, t)
+	// The library panics on a held value of the body's own shape and returns
+	// an error for one of another shape (an int where the body has a map, a
+	// type whose decoder takes a pointer), so either may be a held value.
+	if (panicked || derr != nil) && clearHeld(t, w.deepest) {
+		if panicked {
+			next, _ := c.decoders.Get().(*decState)
+			next.r.traps, st.r.traps = st.r.traps, next.r.traps
+			st = next
+		}
+		panicked, derr = decode(st, data, t)
+	}
+	if !panicked {
+		// After a panic the library decoder's state is not known, so it is
+		// left to the collector rather than pooled.
+		c.decoders.Put(st)
+	}
 	if derr != nil {
 		return &codec.DecodeError{ContentType: ContentType, Err: derr}
 	}
 	return nil
+}
+
+// decode runs the library's decoder over data into t, and returns a panic in
+// it as an error.
+func decode(st *decState, data []byte, t any) (panicked bool, err error) {
+	st.r.reset(data)
+	st.d.ResetReader(&st.r)
+	defer func() {
+		st.r.reset(nil)
+		if p := recover(); p != nil {
+			panicked, err = true, fmt.Errorf("msgpack: the decoder panicked: %v", p)
+		}
+	}()
+	return false, st.d.Decode(t)
+}
+
+// clearHeldAt sets the interface the target t points at to nil when it holds a
+// value the library cannot decode into (holdsValue). nilableTarget stops at
+// such an interface.
+func clearHeldAt(t any) {
+	if e := reflect.ValueOf(t).Elem(); e.Kind() == reflect.Interface && holdsValue(e) && e.CanSet() {
+		e.SetZero()
+	}
+}
+
+// holdsValue reports whether the non-nil interface i holds something the
+// library cannot decode into: anything but a non-nil pointer.
+func holdsValue(i reflect.Value) bool {
+	if i.IsNil() {
+		return false
+	}
+	h := i.Elem()
+	return h.Kind() != reflect.Pointer || h.IsNil()
+}
+
+// clearHeld sets to nil every interface in the target t that holds a value the
+// library cannot decode into, and reports whether it set any. It goes where
+// the library writes: through pointers and the pointers interfaces hold,
+// struct fields, array elements and slice elements up to the slice's capacity
+// (the library reuses them), no deeper than the body's deepest container. It
+// does not go into maps, whose values the library makes afresh, nor into a
+// type that decodes itself.
+func clearHeld(t any, deepest int) bool {
+	w := heldWalk{seen: map[heldKey]struct{}{}, deepest: deepest}
+	w.value(reflect.ValueOf(t), 0)
+	return w.cleared
+}
+
+// heldWalk is clearHeld's state. seen holds the pointers it has been through,
+// so a target that leads back to itself is walked once.
+type heldWalk struct {
+	seen    map[heldKey]struct{}
+	deepest int
+	cleared bool
+}
+
+type heldKey struct {
+	p uintptr
+	t reflect.Type
+}
+
+// value walks v, which sits inside depth containers of the body.
+func (w *heldWalk) value(v reflect.Value, depth int) {
+	switch v.Kind() {
+	case reflect.Interface:
+		switch {
+		case v.IsNil():
+		case holdsValue(v):
+			if v.CanSet() {
+				v.SetZero()
+				w.cleared = true
+			}
+		default:
+			w.value(v.Elem(), depth)
+		}
+	case reflect.Pointer:
+		if v.IsNil() {
+			return
+		}
+		k := heldKey{v.Pointer(), v.Type()}
+		if _, ok := w.seen[k]; ok {
+			return
+		}
+		w.seen[k] = struct{}{}
+		w.value(v.Elem(), depth)
+	case reflect.Struct:
+		if depth >= w.deepest || decodesItself(v.Type()) {
+			return
+		}
+		t := v.Type()
+		for i := range t.NumField() {
+			switch f := t.Field(i); {
+			case f.Anonymous:
+				// An embedded struct's fields are the outer struct's.
+				w.value(v.Field(i), depth)
+			case f.IsExported():
+				w.value(v.Field(i), depth+1)
+			}
+		}
+	case reflect.Slice, reflect.Array:
+		if depth >= w.deepest || scalar(v.Type().Elem().Kind()) || decodesItself(v.Type()) {
+			return
+		}
+		if v.Kind() == reflect.Slice {
+			v = v.Slice(0, v.Cap())
+		}
+		for i := range v.Len() {
+			w.value(v.Index(i), depth+1)
+		}
+	default:
+		// A scalar, or a map, whose values the library makes afresh.
+	}
+}
+
+// decodesItself reports whether the library decodes a t through a method of
+// t or *t rather than by its fields or elements.
+func decodesItself(t reflect.Type) bool {
+	for _, x := range []reflect.Type{t, reflect.PointerTo(t)} {
+		if x.Implements(customDecoderType) || x.Implements(unmarshalerType) ||
+			x.Implements(binaryUnmarshalerType) || x.Implements(textUnmarshalerType) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	customDecoderType     = reflect.TypeFor[mp.CustomDecoder]()
+	unmarshalerType       = reflect.TypeFor[mp.Unmarshaler]()
+	binaryUnmarshalerType = reflect.TypeFor[encoding.BinaryUnmarshaler]()
+	textUnmarshalerType   = reflect.TypeFor[encoding.TextUnmarshaler]()
+)
+
+// scalar reports whether k holds no interface the library could write into.
+func scalar(k reflect.Kind) bool {
+	return k >= reflect.Bool && k <= reflect.Complex128 || k == reflect.String
 }
 
 // nilableTarget is codec.Target that stops one pointer short: it follows and
@@ -414,7 +603,10 @@ func sameTarget(a, b reflect.Value) bool {
 
 // Validate reports whether data is a well-formed MessagePack body within c's
 // limits, without decoding it and without allocating anything proportional to
-// what the body declares.
+// what the body declares. The values in an extension payload that is one map
+// count against MaxElements, as the decoder may read them (see the package
+// comment), so Validate refuses for its element count every body Unmarshal
+// does.
 //
 // It is the check the specification requires, exposed so that a caller who is not decoding
 // can still apply it — and so that it is reachable from a test in another
@@ -448,10 +640,28 @@ type decState struct {
 
 // byteReader is an io.Reader over a byte slice that also implements
 // io.ByteScanner, which is what the decoder asks for.
+//
+// traps are the offsets of the extension payloads the library must not read
+// as a map (walker), in ascending order, and next is the first of them not
+// behind i. The library reads such a payload's first byte with ReadByte only
+// when it has skipped the extension's header to decode a map; it reads a
+// payload it decodes as an extension (a timestamp) with Read. So ReadByte at a
+// trap refuses, before the library has allocated anything from what follows.
 type byteReader struct {
-	b []byte
-	i int
+	b     []byte
+	i     int
+	traps []int
+	next  int
 }
+
+// errExtensionAsMap (CorruptMessage) reports an extension the library was
+// about to decode into a map, whose payload is not exactly one map within the
+// limits: it would have read the map's pairs from past the payload's length,
+// unvalidated, or more values than MaxElements leaves.
+var errExtensionAsMap = errcode.New(errcode.CorruptMessage,
+	"codec/msgpack: an extension where the target has a map, and its payload is not one map within the limits")
+
+func (r *byteReader) reset(b []byte) { r.b, r.i, r.next = b, 0, 0 }
 
 func (r *byteReader) Read(p []byte) (int, error) {
 	if r.i >= len(r.b) {
@@ -466,9 +676,20 @@ func (r *byteReader) ReadByte() (byte, error) {
 	if r.i >= len(r.b) {
 		return 0, io.EOF
 	}
+	if r.trapped() {
+		return 0, errExtensionAsMap
+	}
 	b := r.b[r.i]
 	r.i++
 	return b, nil
+}
+
+// trapped reports whether i is a trap.
+func (r *byteReader) trapped() bool {
+	for r.next < len(r.traps) && r.traps[r.next] < r.i {
+		r.next++
+	}
+	return r.next < len(r.traps) && r.traps[r.next] == r.i
 }
 
 func (r *byteReader) UnreadByte() error {

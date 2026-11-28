@@ -117,6 +117,12 @@ func FuzzDecode(f *testing.F) {
 // FuzzEncodeDecodeRoundTrip: every body survives framing and unframing, for
 // every registered coding, and the framed form is always parseable by the
 // decoder that will meet it.
+//
+// The encoders and the decoder are built once, as a program builds them.
+// Built on every exec, each with a registry and a pool of deflate writers of
+// its own, they held 16 GB across eight fuzz workers within 90 s, the whole
+// memory of a hosted runner: the weekly fuzz shard that reached this target
+// was killed (exit 143) and lost every result after it (hunt 11 ci11-5).
 func FuzzEncodeDecodeRoundTrip(f *testing.F) {
 	f.Add([]byte(nil), uint8(1))
 	f.Add([]byte("hello"), uint8(0))
@@ -124,17 +130,23 @@ func FuzzEncodeDecodeRoundTrip(f *testing.F) {
 	f.Add(incompressible(1024), uint8(2))
 	f.Add([]byte(compress.Magic), uint8(3))
 
+	encoders := make([]*compress.Encoder, len(allCodecs))
+	for i, c := range allCodecs {
+		e, err := compress.NewEncoder(compress.Config{Codec: c.id, MinSize: 1})
+		if err != nil {
+			f.Fatal(err)
+		}
+		encoders[i] = e
+	}
+	d, err := compress.NewDecoder(compress.Config{MaxDecompressed: 1 << 24})
+	if err != nil {
+		f.Fatal(err)
+	}
+
 	f.Fuzz(func(t *testing.T, body []byte, codec uint8) {
-		id := allCodecs[int(codec)%len(allCodecs)].id
-		e, err := compress.NewEncoder(compress.Config{Codec: id, MinSize: 1})
-		if err != nil {
-			t.Fatal(err)
-		}
-		d, err := compress.NewDecoder(compress.Config{MaxDecompressed: 1 << 24})
-		if err != nil {
-			t.Fatal(err)
-		}
-		framed, err := e.Encode(body)
+		i := int(codec) % len(allCodecs)
+		id := allCodecs[i].id
+		framed, err := encoders[i].Encode(body)
 		if err != nil {
 			t.Fatalf("Encode(%d bytes) = %v", len(body), err)
 		}

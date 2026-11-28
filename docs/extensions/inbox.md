@@ -145,7 +145,13 @@ still running waits for that handler's transaction to commit (and is then a
 duplicate) or roll back (and then runs); deliveries of different keys run
 concurrently, exactly as two transactions inserting different rows into a
 table with a unique index do. A waiter whose context ends stops waiting and is
-treated as a store that could not answer, so the delivery is retried.
+treated as a store that could not answer, so the delivery is retried, and it
+is never run under `OnUnavailableProcess`: the key's holder is still running,
+and running the waiter too would run one message twice at once.
+
+A key longer than 64 bytes is recorded as its SHA-256 digest, so the bound holds
+the bytes as well as the keys: the key comes from the message, and a producer
+that wrote 1 MiB keys made the default table about 98 GiB.
 
 It used to hold one mutex across every handler, which serialised the whole
 process behind its slowest handler and meant a test written against it never

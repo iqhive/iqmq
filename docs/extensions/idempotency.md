@@ -81,7 +81,9 @@ max-attempts policy dead-letters everything it is sent.
 
 An unkeyed message is **processed, unguarded**, and counted: a topic that
 mixes keyed and unkeyed messages is ordinary, and refusing them would make
-adding this middleware a breaking change to a running service.
+adding this middleware a breaking change to a running service. A `KeyFunc`
+that reports a key of `""` has found none, as `x/inbox` reads it: the store
+refuses an empty key, and that refusal used to be read as an outage.
 
 Both defaults are the opposite of [`x/inbox`](inbox.md)'s, and that page
 explains why.
@@ -92,7 +94,9 @@ explains why.
 evicted to stay inside the bound is a claim that will read as `StatusFirst`
 before its window lapsed. `Stats.Evicted` is how many. A non-zero `Evicted`
 with a duplicate rate that matters means `MaxEntries` is too small, and
-nothing raises it for you.
+nothing raises it for you. A key longer than 64 bytes is held as its SHA-256
+digest, so the bound holds the bytes too: the key comes from a header the
+publisher writes, and 1 MiB keys made the default table 98 GiB.
 
 A full table first drops an entry whose window has lapsed, wherever it sits,
 and counts it in `Stats.Expired`. That matters because the middleware claims

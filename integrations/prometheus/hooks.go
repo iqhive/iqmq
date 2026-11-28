@@ -38,7 +38,7 @@ func (p *publisherSeries) get(topic string) *pubEntry {
 	return p.entries.get(p.m.topicLabel(topic), p.build, p.buildOverflow)
 }
 
-func (p *publisherSeries) buildOverflow() *pubEntry { return p.build(p.m.card.Overflow) }
+func (p *publisherSeries) buildOverflow() *pubEntry { return p.build(p.m.overflowTopic()) }
 
 func (p *publisherSeries) build(topic string) *pubEntry {
 	m := p.m
@@ -107,8 +107,7 @@ func (c *consumerSeries) buildOutcome(k outcomeKey) prom.Observer {
 }
 
 func (c *consumerSeries) buildOutcomeOverflow() prom.Observer {
-	o := c.m.card.Overflow
-	return c.buildOutcome(outcomeKey{conKey{o, o}, o})
+	return c.buildOutcome(outcomeKey{c.m.overflowKey(), c.m.card.Overflow})
 }
 
 // get resolves the children for a topic and subscription.
@@ -117,7 +116,7 @@ func (c *consumerSeries) get(topic, sub string) *conEntry {
 }
 
 func (c *consumerSeries) buildOverflow() *conEntry {
-	return c.build(conKey{c.m.card.Overflow, c.m.card.Overflow})
+	return c.build(c.m.overflowKey())
 }
 
 func (c *consumerSeries) build(k conKey) *conEntry {

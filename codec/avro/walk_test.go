@@ -584,6 +584,88 @@ func TestArraysAndMapsCountAgainstTheNestingBound(t *testing.T) {
 	})
 }
 
+// scalarChainSchema is a list whose every node carries an array of longs,
+// which the library encodes, and decodes into a []int64, without counting it
+// as a level.
+// scalarChain is a list whose every node carries an array of T: longs and
+// strings, which the library encodes, and decodes into a []int64 or a
+// []string, without counting the array as a level, and bytes, which it counts.
+type scalarChain[T any] struct {
+	Xs   []T             `avro:"xs"`
+	Next *scalarChain[T] `avro:"next"`
+}
+
+func scalarChainSchema(items string) string {
+	return `{"type":"record","name":"ScalarChain","namespace":"iqmq.test","fields":[
+  {"name":"xs","type":{"type":"array","items":"` + items + `"}},
+  {"name":"next","type":["null","ScalarChain"]}]}`
+}
+
+// checkChainAtTheBound marshals chains of n-1, n and n+1 records, n the
+// bound, each record with an array of item, and holds the codec to decoding
+// whatever it encoded, into the Go type and into an any. encodesAtTheBound is
+// whether the library's encoder writes the chain of exactly n records, which
+// it does when it does not count the array as a level.
+func checkChainAtTheBound[T any](t *testing.T, items string, item T, encodesAtTheBound bool) {
+	t.Helper()
+	c := newCodec(t, iqavro.Config{Schema: scalarChainSchema(items)})
+	for _, n := range []int{iqavro.MaxDepthForTest - 1, iqavro.MaxDepthForTest, iqavro.MaxDepthForTest + 1} {
+		var head *scalarChain[T]
+		for range n {
+			head = &scalarChain[T]{Next: head}
+		}
+		head.Xs = []T{item}
+		deepest := head
+		for deepest.Next != nil {
+			deepest = deepest.Next
+		}
+		deepest.Xs = []T{item, item}
+		body, err := c.Marshal(head)
+		switch {
+		case n > iqavro.MaxDepthForTest:
+			if err == nil {
+				t.Errorf("%s, n=%d: Marshal encoded a value deeper than the bound", items, n)
+			}
+			continue
+		case n == iqavro.MaxDepthForTest && !encodesAtTheBound:
+			if err == nil {
+				t.Errorf("%s, n=%d: Marshal encoded the chain; this case expects the encoder to count the array", items, n)
+			}
+			continue
+		case err != nil:
+			t.Fatalf("%s, n=%d: Marshal: %v", items, n, err)
+		}
+		var got scalarChain[T]
+		if err := c.Unmarshal(body, &got); err != nil {
+			t.Errorf("%s, n=%d: Marshal encoded the value in %d bytes, and the same codec's Unmarshal refuses it: %v", items, n, len(body), err)
+		}
+		var generic any
+		if err := c.Unmarshal(body, &generic); err != nil {
+			t.Errorf("%s, n=%d: Unmarshal into an any, which the library decodes counting the array: %v", items, n, err)
+		}
+	}
+}
+
+// TestTheCodecDecodesItsOwnOutputAtTheNestingBound (hunt 11 cx11-8, review 12
+// B2): the walk counted an array of scalars as a level, which the library's
+// encoder does not, so a value 10,000 records deep with such an array in its
+// deepest record was encoded by Marshal and refused by the same codec's
+// Unmarshal: every consumer dead-lettered what the producer published. Such
+// an array (booleans, ints, longs, floats, doubles, strings) is not a level
+// now, and the library's generic decoder, which counts it, has the one level
+// more it can add. An array of bytes the encoder counts, so Marshal refuses
+// that chain at the bound first.
+func TestTheCodecDecodesItsOwnOutputAtTheNestingBound(t *testing.T) {
+	checkChainAtTheBound(t, "long", int64(7), true)
+	checkChainAtTheBound(t, "string", "s", true)
+	checkChainAtTheBound(t, "bytes", []byte{1}, false)
+	// An array of records is still a level.
+	nested := newCodec(t, iqavro.Config{Schema: nestSchema})
+	half := iqavro.MaxDepthForTest / 2
+	body := append(append(bytes.Repeat([]byte{0x02}, half), 0x00), make([]byte, half)...)
+	refused(t, "an array of records one level past the bound", nested.Unmarshal(body, new(nest)), iqavro.ErrDepthForTest)
+}
+
 // optSchema holds a union in a record.
 const optSchema = `{"type":"record","name":"Opt","fields":[{"name":"v","type":["null","long"]}]}`
 

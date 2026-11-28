@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/x/inbox"
 )
 
@@ -305,5 +306,56 @@ func TestOnceRacesClose(t *testing.T) {
 		if n := afterClose.Load(); n != 0 {
 			t.Fatalf("round %d: %d fn started after Close returned", i, n)
 		}
+	}
+}
+
+// TestAnEndedWaitDoesNotRunTheHandlerBesideTheHolder (hunt 10 mx10-9): a
+// redelivery waits in MemoryStore.Once while another worker's handler holds
+// the same key, and its context ends (a handler timeout, a shutdown). Once
+// returned the context's error, which the middleware read as a store that
+// could not answer, and under OnUnavailableProcess it ran the handler,
+// unguarded and with the ended context, beside the first: two concurrent runs
+// of one message with no outage at all.
+func TestAnEndedWaitDoesNotRunTheHandlerBesideTheHolder(t *testing.T) {
+	store := memStore(t, inbox.MemoryOptions{})
+	var running, overlapped atomic.Int32
+	release := make(chan struct{})
+	entered := make(chan struct{}, 2)
+	h, _ := guarded(t, inbox.Config{Store: store, OnUnavailable: inbox.OnUnavailableProcess},
+		mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+			if running.Add(1) > 1 {
+				overlapped.Add(1)
+			}
+			entered <- struct{}{}
+			<-release
+			running.Add(-1)
+			return nil
+		}))
+	first := make(chan error, 1)
+	go func() { first <- h.Handle(context.Background(), delivery("op-1")) }()
+	<-entered
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	second := make(chan error, 1)
+	go func() { second <- h.Handle(ctx, delivery("op-1")) }()
+	var err error
+	select {
+	case <-entered:
+		close(release)
+		err = <-second
+	case err = <-second:
+		close(release)
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("the second delivery neither ran the handler nor returned")
+	}
+	if ferr := <-first; ferr != nil {
+		t.Fatalf("the first delivery: %v", ferr)
+	}
+	if n := overlapped.Load(); n != 0 {
+		t.Errorf("the handler ran %d time(s) for op-1 while another run of op-1 held the key", n)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the second delivery = %v, want its context's error", err)
 	}
 }

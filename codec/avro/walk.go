@@ -18,12 +18,22 @@ import (
 // iqhive/avro v2.36.0 the library counts them against its Config.MaxDepth,
 // which New sets to this same bound. The walk counts the same levels the same
 // way, so it refuses with errDepth every body the library would refuse for its
-// depth, before the library sees it. (The library does not count the array of a
-// slice of scalars, which it decodes without a step of recursion, so at the
-// bound the walk can refuse a body the library would decode into one.) Without
-// a bound a recursive schema nested as deep as MaxBytes allowed (one byte per
-// level, so 8 Mi levels at the default), which is more stack than a goroutine
-// has.
+// depth, before the library sees it.
+//
+// One array is not a level: an array of booleans, ints, longs, floats, doubles
+// or strings, which the library's encoder, and its decoder into a slice of the
+// matching Go type, read without a step of recursion and do not count. The
+// walk counted it, so a value Marshal wrote at the bound with one in its
+// deepest record was refused by the same codec (hunt 11 cx11-8). The library's
+// generic decoder (into an any, or a slice of another Go type) does count it,
+// and as nothing nests in such an array it adds at most one level: New gives
+// the decoder a bound of maxDepth+1 and the encoder maxDepth, so the library
+// never refuses a body the walk passed, and the walk never refuses a body
+// Marshal wrote.
+//
+// Without a bound a recursive schema nested as deep as MaxBytes allowed (one
+// byte per level, so 8 Mi levels at the default), which is more stack than a
+// goroutine has.
 //
 // 10,000 is the bound encoding/json and protobuf-go settled on for the same
 // problem, and the library's default. It is far deeper than any message a
@@ -348,6 +358,11 @@ func (w *datumWalk) walk(i, depth int) error {
 		}
 		return w.walk(n.kids[idx], depth)
 	case walkArray, walkMap:
+		if n.kind == walkArray && w.plan.nodes[n.kids[0]].scalar() {
+			// Not a level (see maxDepth).
+			w.enter(depth)
+			return w.blocks(n, depth)
+		}
 		if depth >= maxDepth {
 			return errDepth
 		}
@@ -355,6 +370,20 @@ func (w *datumWalk) walk(i, depth int) error {
 		return w.blocks(n, depth+1)
 	default:
 		return errValue
+	}
+}
+
+// scalar reports whether n is a boolean, an int, a long, a float, a double or
+// a string: an array of one is read by the library's scalar array codecs,
+// which do not count it as a level. walkBytes is a string or bytes; the
+// library counts an array of bytes (its encoder too, so Marshal refuses one
+// at the bound first), and the decoders' one level more covers it.
+func (n *walkNode) scalar() bool {
+	switch n.kind {
+	case walkBoolean, walkInt, walkLong, walkFloat, walkDouble, walkBytes:
+		return true
+	default:
+		return false
 	}
 }
 

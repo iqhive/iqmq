@@ -139,11 +139,14 @@ type Cardinality struct {
 	// Overflow is the label value every combination past MaxSeries is
 	// folded into. Empty means DefaultOverflow. It is one series and not a
 	// dropped observation: a fold that discarded the event would make the
-	// totals disagree with the broker's.
+	// totals disagree with the broker's. Bytes that are not valid UTF-8
+	// become U+FFFD, as in a topic: a Prometheus label value must be UTF-8,
+	// and such a value panicked in the hook at the first event past
+	// MaxSeries.
 	Overflow string
 	// OmitTopic replaces every topic label value with the empty string,
-	// which PromQL treats as an absent label. It is the control for a
-	// deployment whose topic names are per-tenant.
+	// which PromQL treats as an absent label, the overflow series' included.
+	// It is the control for a deployment whose topic names are per-tenant.
 	OmitTopic bool
 	// OmitSubscription does the same for the subscription label.
 	OmitSubscription bool
@@ -157,6 +160,7 @@ func (c Cardinality) resolve() Cardinality {
 	if c.Overflow == "" {
 		c.Overflow = DefaultOverflow
 	}
+	c.Overflow = labelValue(c.Overflow)
 	return c
 }
 
@@ -336,6 +340,25 @@ func (m *Metrics) subLabel(sub string) string {
 	return labelValue(sub)
 }
 
+// overflowTopic is the topic label value of an overflow series: Overflow, or
+// the empty string under OmitTopic, which replaces every topic label value.
+func (m *Metrics) overflowTopic() string {
+	if m.card.OmitTopic {
+		return ""
+	}
+	return m.card.Overflow
+}
+
+// overflowKey is the topic and subscription label values of an overflow
+// series, each empty when its Omit control is set.
+func (m *Metrics) overflowKey() conKey {
+	k := conKey{topic: m.overflowTopic(), sub: m.card.Overflow}
+	if m.card.OmitSubscription {
+		k.sub = ""
+	}
+	return k
+}
+
 // labelValue makes a broker-supplied string safe to use as a Prometheus label
 // value.
 //
@@ -370,17 +393,20 @@ type conKey struct {
 // bounded by the cardinality control.
 //
 // A read is an atomic load and a map lookup and allocates nothing, which is
-// what puts the event paths at zero allocations per message; the mutex is
-// taken only to admit a key the map does not hold, which happens at most
-// MaxSeries times per family plus once for the overflow key. Nothing is
-// called while the mutex is held.
+// what puts the event paths at zero allocations per message. The mutex is
+// taken for a key the map does not hold only while the family has room, to
+// admit it, and the series is built with it held, so that two events for one
+// new key cannot build two. Once the family is full, a key the map does not
+// hold is answered from the overflow series without the mutex: before, every
+// event for a folded topic took it, so a wildcard subscription over more
+// topics than MaxSeries serialised every hook call on one lock.
 type cache[K comparable, V any] struct {
 	mu    sync.Mutex
 	m     atomic.Pointer[map[K]V]
 	limit int
-	// over is the overflow series, built on the first key past the limit.
-	over     V
-	overOnce sync.Once
+	// over is the overflow series, set on the first key past the limit. The
+	// map is full from then on, as it never shrinks.
+	over atomic.Pointer[V]
 }
 
 // get returns the series for k, building it when the key is new and the family has room, and folding onto the overflow series when it has not.
@@ -389,6 +415,9 @@ func (c *cache[K, V]) get(k K, build func(K) V, overflow func() V) V {
 		if v, ok := (*m)[k]; ok {
 			return v
 		}
+	}
+	if o := c.over.Load(); o != nil {
+		return *o
 	}
 	return c.admit(k, build, overflow)
 }
@@ -408,8 +437,12 @@ func (c *cache[K, V]) admit(k K, build func(K) V, overflow func() V) V {
 		n = len(*old)
 	}
 	if c.limit >= 0 && n >= c.limit {
-		c.overOnce.Do(func() { c.over = overflow() })
-		return c.over
+		if o := c.over.Load(); o != nil {
+			return *o
+		}
+		o := overflow()
+		c.over.Store(&o)
+		return o
 	}
 	next := make(map[K]V, n+1)
 	if old != nil {

@@ -236,8 +236,16 @@ S3 cannot tell a consumer that a payload is gone rather than forbidden, and
 this store will retry those payloads instead of dead-lettering them.
 
 Keys are the prefix followed by 32 random hex characters, and a reference
-naming any other key is `ErrPayloadGone` **without a request**: a forged
-reference cannot read another object in the bucket into a handler. The limit is
+naming any other key is refused **without a request**: a forged reference
+cannot read another object in the bucket into a handler. The refusal is
+`ErrPayloadGone`, except for a key in the shape a store with another prefix
+issues, which is `ErrWrongStore`: a change of `Prefix` leaves the references
+already in the broker under the old one, and those messages are retried under
+the runner's failure policy rather than dead-lettered on the first attempt, as
+`ErrPayloadGone` had them (a policy with a bound on attempts still
+dead-letters them once it is spent). `AllowForeignStore` does not widen
+what a store reads, so a consumer moving between prefixes needs a `Store` of its
+own that sends each key to the store whose prefix it has. The limit is
 decided from the response's `Content-Length` before the body is read, and a
 body with no length is read no further than the limit — a test fetches a
 chunked 64 MiB body with a 64 KiB limit and holds the allocation under 8 MiB.

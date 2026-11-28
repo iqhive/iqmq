@@ -269,11 +269,15 @@
 // byte of the value read before their block, plus 1024 for the body, or
 // MaxSliceElements where that is smaller), counted as the library counts them
 // so that the library never refuses such a body the walk passed; and records,
-// arrays and maps nested more than 10,000
-// deep, counted as the library counts them against its own MaxDepth, which New
-// sets to the same bound, so the library never refuses a body for its depth
-// that the walk passed. An element that costs a byte is already bounded by
-// MaxBytes, so only zero-byte elements (null, a fixed of size 0, a record of
+// arrays and maps nested more than 10,000 deep, counted as the library's
+// encoder counts them: an array of booleans, ints, longs, floats, doubles or
+// strings is not a level, as the encoder and the decoder into a slice of that
+// Go type do not count it. New sets the encoder's MaxDepth to the same bound, so the
+// codec decodes whatever it encodes, and its decoders' to one more, as the
+// generic decoder counts that array and nothing nests in it, so the library
+// never refuses a body for its depth that the walk passed. An element that
+// costs a byte is already bounded by MaxBytes, so only zero-byte elements
+// (null, a fixed of size 0, a record of
 // nothing else) need a budget of their own, and the walk counts those rather
 // than visiting them, which keeps it linear in the body.
 //
@@ -471,13 +475,17 @@ func New(c Config) (codec.Codec, error) {
 	// The limits go into the frozen API, which is the ONLY way they are
 	// applied: hamba/avro's DefaultConfig had no bound worth the name, and the
 	// library's is never used here.
-	api := avro.Config{
+	cfg := avro.Config{
 		TagKey: c.TagKey,
-		// The walk's bound, counted as the library counts it (walk.go).
+		// The walk's bound, counted as the library's encoder counts it, and
+		// one more for its decoders (walk.go, maxDepth).
 		MaxDepth:          maxDepth,
 		MaxSliceAllocSize: elems,
 		MaxByteSliceSize:  strMax,
-	}.Freeze()
+	}
+	api := cfg.Freeze()
+	cfg.MaxDepth = maxDepth + 1
+	readAPI := cfg.Freeze()
 	ac := &avroCodec{
 		api:          api,
 		schema:       schema,
@@ -504,7 +512,7 @@ func New(c Config) (codec.Codec, error) {
 		// never read. bufSize 0 asks for none, which hamba/avro honoured;
 		// iqhive/avro allocates its Config.ReadBufSize, 512 bytes by default,
 		// whatever it is given, once for each reader the pool makes.
-		return avro.NewReader(nil, 0, avro.WithReaderConfig(api))
+		return avro.NewReader(nil, 0, avro.WithReaderConfig(readAPI))
 	}
 	return ac, nil
 }

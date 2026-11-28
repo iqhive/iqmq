@@ -880,6 +880,51 @@ func TestAJSONMediaTypeInAnyCaseReencodesToJSON(t *testing.T) {
 	}
 }
 
+// TestATimeRFC3339CannotWriteIsRefusedOnEncode (hunt 11 cx11-15): RFC 3339
+// writes a year in four digits, and the decoder reads only that, so an event
+// time after year 9999 or before year 0 was published in either mode and then
+// refused by every consumer as corrupt. Marshal and Binding.Encode refuse it
+// with InvalidArgument; the years at the edges still round-trip.
+func TestATimeRFC3339CannotWriteIsRefusedOnEncode(t *testing.T) {
+	c := ce.New()
+	b := ce.NewBinding()
+	for _, tc := range []struct {
+		at      time.Time
+		refused bool
+	}{
+		{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), true},
+		{time.Date(-1, 12, 31, 0, 0, 0, 0, time.UTC), true},
+		// 9999-12-31T23:30 in UTC-1 is year 10000 in UTC, which both modes write.
+		{time.Date(9999, 12, 31, 23, 30, 0, 0, time.FixedZone("x", -3600)), true},
+		{time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.UTC), false},
+		{time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC), false},
+	} {
+		e := sample(t)
+		e.SetTime(tc.at)
+		out, err := c.Marshal(e)
+		body, hs, berr := b.Encode(e)
+		if tc.refused {
+			if errcode.CodeOf(err) != errcode.InvalidArgument {
+				t.Errorf("Marshal of time %v = %s, %v; want InvalidArgument", tc.at, out, err)
+			}
+			if errcode.CodeOf(berr) != errcode.InvalidArgument {
+				t.Errorf("Binding.Encode of time %v = %v, %v; want InvalidArgument", tc.at, hs, berr)
+			}
+			continue
+		}
+		if err != nil || berr != nil {
+			t.Fatalf("time %v: Marshal %v, Encode %v", tc.at, err, berr)
+		}
+		var back, viaBinary event.Event
+		if err := c.Unmarshal(out, &back); err != nil || !back.Time().Equal(tc.at) {
+			t.Errorf("Marshal wrote %s, which Unmarshal reads as %v, %v; want %v", out, back.Time(), err, tc.at)
+		}
+		if err := b.Decode(body, hs, &viaBinary); err != nil || !viaBinary.Time().Equal(tc.at) {
+			t.Errorf("Binding.Encode wrote %v, which Decode reads as %v, %v; want %v", hs, viaBinary.Time(), err, tc.at)
+		}
+	}
+}
+
 // TestABadTargetIsReportedBeforeTheBody: a target that is not a non-nil
 // pointer is the caller's error (codec.ErrNilTarget), whatever the body holds.
 // A body over the limit was refused first.

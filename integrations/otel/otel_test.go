@@ -282,9 +282,14 @@ func TestABoundPublisherStillNamesItsDestination(t *testing.T) {
 	if err := bound(ctx, "", []*mq.Message{{Body: []byte("x")}}, nil); err != nil {
 		t.Fatal(err)
 	}
-	// And a call that names its own topic wins over the bound one, so the
-	// same middleware is right on an unbound publisher.
+	// The bound topic wins over one the call carries, which a bound handle
+	// ignores (TestABoundPublisherSpanNamesWhereAForwardedMessageWent).
 	if err := bound(ctx, "invoices", []*mq.Message{{Body: []byte("x")}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// With no bound topic, the call's names the span.
+	unbound := i.PublishMiddlewareFor("")(func(context.Context, string, []*mq.Message, []mq.PublishOption) error { return nil })
+	if err := unbound(ctx, "invoices", []*mq.Message{{Body: []byte("x")}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	names := map[string]int{}
@@ -294,8 +299,45 @@ func TestABoundPublisherStillNamesItsDestination(t *testing.T) {
 	if names["publish"] != 1 {
 		t.Errorf("the plain middleware over a bound publisher produced %v, want one unnamed publish span", names)
 	}
-	if names["publish orders"] != 1 || names["publish invoices"] != 1 {
+	if names["publish orders"] != 2 || names["publish invoices"] != 1 {
 		t.Errorf("PublishMiddlewareFor produced %v", names)
+	}
+}
+
+// TestABoundPublisherSpanNamesWhereAForwardedMessageWent (hunt 11 cx11-9):
+// every mq.PublisherHandle is bound and ignores Message.Topic, but the kafka,
+// nats, jetstream and redis drivers fill a received Message.Topic with the
+// SOURCE topic and CloneMessage keeps it. The call's topic won over the bound
+// one, so a forwarder's publish span named the topic the message came from as
+// its destination.
+func TestABoundPublisherSpanNamesWhereAForwardedMessageWent(t *testing.T) {
+	i, sr := tracing(t, otelmq.Config{})
+	const out = "out"
+	cl, c := realClient(t, i, out, "sink")
+	ctx := context.Background()
+	pub, err := cl.Publisher(ctx, mq.PublisherConfig{Topic: out})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pub.Close() })
+	wrapped, err := middleware.WrapPublisher(pub, i.PublishMiddlewareFor(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	forwarded := &mq.Message{Topic: "in", Body: []byte("x")}
+	if err := wrapped.Publish(ctx, forwarded); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]mq.Delivery, 1)
+	if n, err := c.Receive(ctx, buf); err != nil || n != 1 {
+		t.Fatalf("Receive on %q = %d, %v: the message did not go to the bound topic", out, n, err)
+	}
+	_ = buf[0].Ack()
+	sp := findSpan(t, sr, "publish "+out)
+	for _, kv := range sp.Attributes() {
+		if string(kv.Key) == "messaging.destination.name" && kv.Value.AsString() != out {
+			t.Errorf("the publish span has messaging.destination.name=%q, but the message was published to %q", kv.Value.AsString(), out)
+		}
 	}
 }
 
@@ -830,6 +872,36 @@ func TestOmitSubscriptionKeepsTheGroupOffTheSpan(t *testing.T) {
 		if a.Key == "messaging.consumer.group.name" && a.Value.String() != "other" {
 			t.Errorf("messaging.consumer.group.name = %q, want the overflow value",
 				a.Value.String())
+		}
+	}
+}
+
+// TestTheOverflowValueIsMadeValidUTF8 (hunt 11 cx11-11): attributeValue makes
+// every topic and subscription valid UTF-8, because an OTLP exporter fails the
+// whole batch on an invalid proto3 string, but Cardinality.Overflow, which
+// names the destination under OmitTopic and past MaxSeries, was used as given.
+func TestTheOverflowValueIsMadeValidUTF8(t *testing.T) {
+	for _, card := range []otelmq.Cardinality{
+		{OmitTopic: true, OmitSubscription: true, Overflow: "other\xff"},
+		{MaxSeries: 1, Overflow: "other\xff"},
+	} {
+		i, sr := tracing(t, otelmq.Config{Cardinality: card})
+		send := i.PublishMiddlewareFor("")(func(context.Context, string, []*mq.Message, []mq.PublishOption) error { return nil })
+		for _, topic := range []string{"orders", "invoices"} {
+			if err := send(context.Background(), topic, []*mq.Message{{Body: []byte("x")}}, nil); err != nil {
+				t.Fatal(err)
+			}
+			i.Hooks().OnReceive(context.Background(), mq.ReceiveEvent{Topic: topic, Subscription: "s", Messages: 1})
+		}
+		for _, s := range sr.Ended() {
+			if !utf8.ValidString(s.Name()) {
+				t.Errorf("%+v: span name %q is not valid UTF-8: an OTLP export of its batch fails", card, s.Name())
+			}
+			for _, kv := range s.Attributes() {
+				if !utf8.ValidString(kv.Value.String()) {
+					t.Errorf("%+v: attribute %s=%q is not valid UTF-8", card, kv.Key, kv.Value.String())
+				}
+			}
 		}
 	}
 }

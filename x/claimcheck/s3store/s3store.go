@@ -116,8 +116,19 @@ func entityTooLarge(err error) bool {
 }
 
 // Get implements [claimcheck.Store].
+//
+// It reads only a key this store could have issued (see "Keys" in the package
+// documentation), and makes no request for any other. A key in the shape a
+// store with another prefix issues is [claimcheck.ErrWrongStore]: it is
+// configuration, as a change of Prefix leaves every reference already in the
+// broker under the old one, and answering ErrPayloadGone dead-lettered all of
+// them on the first attempt though their objects were still in the bucket.
+// The runner retries ErrWrongStore under its failure policy instead.
 func (s *Store) Get(ctx context.Context, key string, maxBytes int64) ([]byte, error) {
 	if !s.validKey(key) {
+		if hexTail(key) {
+			return nil, claimcheck.ErrWrongStore
+		}
 		return nil, claimcheck.ErrPayloadGone
 	}
 	if s.isClosed() {
@@ -185,10 +196,16 @@ func classify(err error) error {
 // validKey reports whether key is one this store could have issued: its
 // prefix, then exactly 32 lower-case hex characters.
 func (s *Store) validKey(key string) bool {
-	if len(key) != len(s.prefix)+keyLen || key[:len(s.prefix)] != s.prefix {
+	return len(key) == len(s.prefix)+keyLen && key[:len(s.prefix)] == s.prefix && hexTail(key)
+}
+
+// hexTail reports whether key ends in 32 lower-case hex characters, the shape
+// of a key some store of this package issued, whatever its prefix.
+func hexTail(key string) bool {
+	if len(key) < keyLen {
 		return false
 	}
-	for i := len(s.prefix); i < len(key); i++ {
+	for i := len(key) - keyLen; i < len(key); i++ {
 		c := key[i]
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false

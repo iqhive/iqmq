@@ -76,11 +76,16 @@ var (
 	// ErrCircuitOpen (CodeUnavailable) reports a delivery the circuit breaker
 	// refused without calling the handler.
 	ErrCircuitOpen error = errcode.New(errcode.Unavailable, "iqmq/middleware: circuit is open")
-	// ErrFiltered (CodeInvalidArgument) is the cause Filter reports to its
-	// observer for a delivery the predicate rejected.
+	// ErrFiltered (CodeInvalidArgument) names a delivery the Filter predicate
+	// rejected, for a caller that records one from FilterWith's observer.
+	// Nothing in this package returns or reports it: Filter acks such a
+	// delivery and returns nil, and the observer is given no error.
 	ErrFiltered error = errcode.New(errcode.InvalidArgument, "iqmq/middleware: delivery filtered out")
-	// ErrDuplicate (CodeConflict) is the cause Dedup reports for a delivery
-	// whose key the store had already seen.
+	// ErrDuplicate (CodeConflict) names a delivery whose key Dedup's store had
+	// already seen, for a caller that records one from DedupConfig.OnDuplicate.
+	// Nothing in this package returns or reports it: Dedup acks such a
+	// delivery and returns nil, and OnDuplicate is given the key, not an
+	// error.
 	ErrDuplicate error = errcode.New(errcode.Conflict, "iqmq/middleware: duplicate delivery")
 	// ErrTooLarge (CodeMessageTooLarge) reports a body whose decompressed
 	// size would exceed the configured limit. Nothing that large is ever

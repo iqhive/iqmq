@@ -62,8 +62,12 @@ func (i *Instrumentation) PublishMiddleware() mq.PublishMiddleware {
 //	pub, _ := client.Publisher(ctx, mq.PublisherConfig{Topic: "orders"})
 //	wrapped, err := middleware.WrapPublisher(pub, i.PublishMiddlewareFor("orders"))
 //
-// A topic the call itself carries always wins over this one, so the same
-// middleware is correct on an unbound publisher too.
+// A non-empty bound topic wins over a topic the call carries, because the
+// handle ignores Message.Topic: a message forwarded from a delivery (the
+// kafka, nats, jetstream and redis drivers fill a received Message.Topic with
+// the topic it came from, and CloneMessage keeps it) goes to the bound topic,
+// and its span used to name the source. With bound empty, the call's topic
+// names the span, as PublishMiddleware does.
 func (i *Instrumentation) PublishMiddlewareFor(bound string) mq.PublishMiddleware {
 	if !i.tracing {
 		return identityPublish
@@ -75,9 +79,9 @@ func (i *Instrumentation) PublishMiddlewareFor(bound string) mq.PublishMiddlewar
 				i.injectAll(ctx, ms)
 				return next(ctx, topic, ms, opts)
 			}
-			named := topic
+			named := bound
 			if named == "" {
-				named = bound
+				named = topic
 			}
 			set := i.setFor(opPublish, named, "")
 			ctx, sp := i.tracer.Start(ctx, set.name, set.start...)

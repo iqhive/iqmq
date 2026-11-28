@@ -24,10 +24,17 @@ import (
 //     what actually decoded.
 //  3. Every rejection is classified: ErrTooLarge, ErrTooManyElements or
 //     ErrTooDeep for a limit, and a *codec.DecodeError carrying
-//     CorruptMessage for a malformed body. Nothing else.
+//     CorruptMessage for a malformed body. Nothing else. That holds for
+//     typed targets too (maps, a map[any]any, a struct with a map, a slice
+//     of maps and an any), which the library reads differently: decoding
+//     into a map it reads an extension's payload as the map, which an any
+//     never reaches (hunt 11 cx11-1, cx11-3).
 //  4. A body that decodes re-encodes, and the second round trip is identical
 //     to the first.
 //  5. The append path produces exactly what Marshal produces.
+//  6. A body a fresh struct target takes, one used for every earlier input
+//     takes too (hunt 11 cx11-4: a reused any field refused the next valid
+//     message as corrupt or panicked).
 func FuzzMsgpack(f *testing.F) {
 	seeds := [][]byte{
 		{},
@@ -61,6 +68,10 @@ func FuzzMsgpack(f *testing.F) {
 		{0xd4, 0xff, 0x00},
 		{0xd8, 0x01},
 		{0xc7, 0x02, 0x00, 0x01, 0x02},
+		{0xc7, 0x05, 0x01, 0xdf, 0xff, 0xff, 0xff, 0xff},                     // an extension holding a map32 header
+		{0xc7, 0x05, 0x01, 0x81, 0xa1, 'k', 0x01},                            // an extension holding one map
+		{0x81, 0xa1, 'M', 0xd7, 0x01, 0xdf, 0xff, 0xff, 0xff, 0xff, 0, 0, 0}, // a map field holding a fixext8
+		{0x81, 0x90, 0x01}, // an array as a map key
 		{0xca, 0, 0, 0, 0},
 		{0xcb, 0, 0, 0, 0, 0, 0, 0, 0},
 		{0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
@@ -74,6 +85,9 @@ func FuzzMsgpack(f *testing.F) {
 	}
 	def := iqmsgpack.New()
 	app := def.(codec.Appender)
+	// reused is decoded into by every input this worker runs, which the
+	// fuzzing engine calls one at a time.
+	reused := new(fuzzTarget)
 	f.Fuzz(func(t *testing.T, data []byte) {
 		// 1. Validate is total at every limit setting, including unlimited.
 		for _, cfg := range []iqmsgpack.Config{
@@ -83,6 +97,24 @@ func FuzzMsgpack(f *testing.F) {
 		} {
 			if err := iqmsgpack.Validate(data, cfg); err != nil {
 				classifyValidate(t, data, err)
+			}
+		}
+
+		// 3, typed targets. A count read unchecked ends the fuzzing process.
+		for _, target := range []any{new(map[string]any), new(map[string]string), new(map[any]any)} {
+			if err := def.Unmarshal(data, target); err != nil {
+				classifyUnmarshal(t, data, err)
+			}
+		}
+		// 6. A reused struct target.
+		freshErr := def.Unmarshal(data, new(fuzzTarget))
+		if freshErr != nil {
+			classifyUnmarshal(t, data, freshErr)
+		}
+		if err := def.Unmarshal(data, reused); err != nil {
+			classifyUnmarshal(t, data, err)
+			if freshErr == nil {
+				t.Fatalf("a fresh struct target takes %x and the reused one refuses it: %v", data, err)
 			}
 		}
 
@@ -125,6 +157,14 @@ func FuzzMsgpack(f *testing.F) {
 			t.Fatalf("AppendMarshal = %x, want %x (%v)", ap, append([]byte("P"), first...), err)
 		}
 	})
+}
+
+// fuzzTarget is a struct target whose fields reach the library's typed map,
+// slice and interface decoders.
+type fuzzTarget struct {
+	M map[string]string
+	L []map[string]any
+	A any
 }
 
 // classifyValidate holds Validate's own errors to the four sentinels it

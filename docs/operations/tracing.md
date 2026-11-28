@@ -41,7 +41,10 @@ if st, err := admin.Stats(ctx, "orders", "billing"); err == nil {
 Use `PublishMiddlewareFor("orders")` for a publisher bound to a topic.
 `mq.PublishFunc`'s topic argument is read from `Message.Topic`, and the specification says
 a bound publisher *ignores* `Message.Topic` — so the chain sees an empty one,
-and a span built from it would have no `messaging.destination.name`.
+and a span built from it would have no `messaging.destination.name`. The bound
+topic also wins over the one the message carries: a message forwarded from a
+delivery still holds the topic it was received from, and its span names where
+it went.
 
 ## The four spans
 

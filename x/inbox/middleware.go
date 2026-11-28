@@ -49,7 +49,10 @@ const (
 	// than the inbox's database — which the package documentation explains
 	// is already the case this pattern does not cover. Its cost is a
 	// duplicate side effect for the duration of the outage, and it should be
-	// chosen only by someone who has read that paragraph.
+	// chosen only by someone who has read that paragraph. A delivery whose
+	// own context ended while the store answered is not run: the store may
+	// have been waiting for another worker that holds the key, and the
+	// context's error is returned.
 	OnUnavailableProcess
 )
 
@@ -196,6 +199,12 @@ func settledWithoutAck(d *mq.Delivery) bool {
 	return d.Settled() && !d.Acked()
 }
 
+// contextEnded reports whether err is ctx's own error: the context ended
+// while the store was answering.
+func contextEnded(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, ctx.Err())
+}
+
 // postponed reports whether err asks the runner to offer the delivery again
 // without counting an attempt, which means the handler did not run.
 func postponed(err error) bool {
@@ -294,9 +303,13 @@ func (m *Middleware) Wrap() mq.Middleware {
 				return ackDuplicate(d)
 			default:
 				// fn was never called and the store reported an error, so
-				// this is the store's failure and nobody else's.
+				// this is the store's failure and nobody else's. When the
+				// error is the delivery's own context ending, the store may
+				// have been waiting for another worker holding the key
+				// (MemoryStore does), and running the handler would run it
+				// beside that worker: it is returned whatever the policy.
 				m.counts.unavailable.Add(1)
-				if m.cfg.OnUnavailable == OnUnavailableProcess {
+				if m.cfg.OnUnavailable == OnUnavailableProcess && !contextEnded(ctx, err) {
 					return next.Handle(ctx, d)
 				}
 				return err

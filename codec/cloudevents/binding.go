@@ -75,6 +75,10 @@ func (b Binding) Prefix() string { return b.prefix }
 // The body aliases the event's data and is not copied. A publisher that owns
 // its buffer (the specification) may pass it straight through; one that mutates the event
 // afterwards must copy.
+//
+// An event whose time RFC 3339 cannot write (outside the years 0000 to 9999 in
+// UTC) is refused with an InvalidArgument error, as Marshal refuses it: Decode
+// cannot read such a time.
 func (b Binding) Encode(e *event.Event) (body []byte, headers []Header, err error) {
 	if e == nil {
 		return nil, nil, ErrNotEvent
@@ -89,6 +93,9 @@ func (b Binding) Encode(e *event.Event) (body []byte, headers []Header, err erro
 	}
 	if xerr := checkExtensions(e); xerr != nil {
 		return nil, nil, errcode.New(errcode.InvalidArgument, "codec/cloudevents: "+xerr.Error())
+	}
+	if terr := checkTime(e); terr != nil {
+		return nil, nil, terr
 	}
 	ext := e.Extensions()
 	headers = make([]Header, 0, 8+len(ext))

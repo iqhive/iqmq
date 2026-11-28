@@ -118,7 +118,9 @@ type Cardinality struct {
 	// and only an explicit negative removes a bound.
 	MaxSeries int
 	// Overflow is the destination name a combination past MaxSeries is
-	// folded onto. Empty means DefaultOverflow.
+	// folded onto. Empty means DefaultOverflow. Bytes that are not valid
+	// UTF-8 become U+FFFD, as in a topic, because an OTLP exporter fails
+	// the whole batch on such a span name or attribute.
 	Overflow string
 	// OmitTopic reports the destination as Overflow for every topic. It is
 	// the control for a deployment whose topic names are per-tenant.
@@ -134,6 +136,7 @@ func (c Cardinality) resolve() Cardinality {
 	if c.Overflow == "" {
 		c.Overflow = DefaultOverflow
 	}
+	c.Overflow = attributeValue(c.Overflow)
 	return c
 }
 
@@ -347,9 +350,14 @@ func (i *Instrumentation) buildSet(k setKey) *attrSet {
 
 // cache is a copy-on-write map from an attribute key to its built state.
 //
-// A read is an atomic load and a map lookup and allocates nothing; the mutex
-// is taken only to admit a key the map does not hold, at most MaxSeries times
-// plus once for the overflow key. Nothing is called while it is held.
+// A read is an atomic load and a map lookup and allocates nothing. The mutex
+// is taken to admit a key the map does not hold, while the map has room or
+// for a folded key it has not admitted yet, and the state is built with it
+// held, so that two events for one new key cannot build two. Once the map is
+// full, a key it does not hold is folded and the folded key looked up without
+// the mutex: before, every span for a folded topic took it, so a wildcard
+// subscription over more topics than MaxSeries serialised every span start on
+// one lock.
 type cache[K comparable, V any] struct {
 	mu    sync.Mutex
 	m     atomic.Pointer[map[K]V]
@@ -360,6 +368,12 @@ func (c *cache[K, V]) get(k K, build func(K) V, fold func(K) K) V {
 	if m := c.m.Load(); m != nil {
 		if v, ok := (*m)[k]; ok {
 			return v
+		}
+		// The map holds the folded keys too, so it stays full once it is.
+		if c.limit >= 0 && len(*m) >= c.limit {
+			if v, ok := (*m)[fold(k)]; ok {
+				return v
+			}
 		}
 	}
 	return c.admit(k, build, fold)

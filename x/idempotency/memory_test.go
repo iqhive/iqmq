@@ -1,8 +1,12 @@
 package idempotency_test
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -353,5 +357,59 @@ func TestStatsSumToClaims(t *testing.T) {
 	}
 	if st.Aborts != 1 {
 		t.Errorf("Stats().Aborts = %d, want 1", st.Aborts)
+	}
+}
+
+// TestTheMemoryStoreIsBoundedInBytes (hunt 11 cx11-2): the table is bounded
+// in entries, and the key comes from a header the publisher writes
+// (KeyFromHeader), so the publisher chose the table's size: 1 MiB keys made
+// the default table 98 GiB. A long key is kept as its digest, and still
+// claims, commits and reads as a duplicate as itself.
+func TestTheMemoryStoreIsBoundedInBytes(t *testing.T) {
+	const (
+		n       = 32
+		keySize = 1 << 20
+	)
+	ctx := context.Background()
+	s, err := idempotency.NewMemoryStore(idempotency.MemoryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	key := func(i int) string { return strings.Repeat("k", keySize-8) + fmt.Sprintf("%08d", i) }
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := range n {
+		c, err := s.Claim(ctx, key(i), time.Hour)
+		if err != nil || c.Status != idempotency.StatusFirst {
+			t.Fatalf("Claim %d = %v, %v", i, c.Status, err)
+		}
+		if err := s.Commit(ctx, c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if retained := int64(after.HeapAlloc) - int64(before.HeapAlloc); retained > 4<<20 {
+		t.Errorf("%d committed claims with %d-byte keys retain %.1f MiB: at DefaultMaxEntries (%d) that is %.1f GiB, chosen by the publisher",
+			n, keySize, float64(retained)/(1<<20), idempotency.DefaultMaxEntries,
+			float64(retained)/n*idempotency.DefaultMaxEntries/(1<<30))
+	}
+	// Keys that differ only past the first 64 bytes are distinct.
+	for i := range n {
+		if c, err := s.Claim(ctx, key(i), time.Hour); err != nil || c.Status != idempotency.StatusDuplicate {
+			t.Fatalf("Claim %d again = %v, %v; want a duplicate", i, c.Status, err)
+		}
+	}
+	c, err := s.Claim(ctx, key(n), time.Hour)
+	if err != nil || c.Status != idempotency.StatusFirst {
+		t.Fatalf("Claim of a new long key = %v, %v; want first", c.Status, err)
+	}
+	if err := s.Abort(ctx, c); err != nil {
+		t.Fatalf("Abort of a long key's claim: %v", err)
+	}
+	if st := s.Stats(); st.Entries != n || st.Lost != 0 {
+		t.Fatalf("Stats = %+v; want %d entries and nothing lost", st, n)
 	}
 }

@@ -143,7 +143,12 @@ iqmqprom.Config{
 ```
 
 The fold is a relabelling and not a discard: the observation is still counted,
-on the overflow series. A message identifier is never a label.
+on the overflow series. A message identifier is never a label. Under
+`OmitTopic` or `OmitSubscription` the overflow series keeps that label empty
+too, and an `Overflow` value that is not valid UTF-8 has U+FFFD in place of
+each invalid byte, as a topic does (Prometheus panics on such a label value).
+Once a family is full, an event for a new topic finds the overflow series
+without taking the family's lock.
 
 `OmitTopic` and `OmitSubscription` put several handles or queues on one
 series, and the families `AddConsumer`, `AddPublisher`, `AddMemory` and

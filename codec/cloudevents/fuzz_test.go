@@ -2,9 +2,11 @@ package cloudevents_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/cloudevents/sdk-go/v2/event"
 
@@ -26,7 +28,10 @@ import (
 //     the first;
 //  5. the two content modes agree: an event that came out of the structured
 //     codec survives a trip through the binary binding with its attributes
-//     intact. A binding whose two modes disagree is worse than one mode.
+//     intact. A binding whose two modes disagree is worse than one mode;
+//  6. the input as a binary-mode body re-encodes to a structured body that is
+//     JSON, from which a JSON reader and the codec both get the data back
+//     (hunt 11 cx11-6: bytes that are not UTF-8 were written raw).
 //
 // The specification names FuzzProto and FuzzMsgpack. This target exists because
 // CloudEvents has the largest untrusted surface of the four -- a JSON
@@ -65,7 +70,32 @@ func FuzzCloudEvents(f *testing.F) {
 	}
 	structured := ce.New()
 	binding := ce.NewBinding()
+	binaryHeaders := []ce.Header{
+		{Name: "ce-specversion", Value: ce.SpecVersion},
+		{Name: "ce-id", Value: "1"},
+		{Name: "ce-source", Value: "/s"},
+		{Name: "ce-type", Value: "t"},
+		{Name: "content-type", Value: "application/octet-stream"},
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
+		// 6. Binary mode to structured mode.
+		var fromBinary event.Event
+		if err := binding.Decode(data, binaryHeaders, &fromBinary); err != nil {
+			classify(t, "binary", data, err)
+		} else {
+			out, err := structured.Marshal(&fromBinary)
+			if err != nil {
+				t.Fatalf("structured Marshal of a binary-mode event: %v (body %q)", err, data)
+			}
+			if !utf8.Valid(out) || !json.Valid(out) {
+				t.Fatalf("a binary-mode body re-encoded structured is not JSON: %q", out)
+			}
+			var back event.Event
+			if err := structured.Unmarshal(out, &back); err != nil || !bytes.Equal(back.Data(), fromBinary.Data()) {
+				t.Fatalf("the structured body %q decodes to data %q, %v; want %q", out, back.Data(), err, fromBinary.Data())
+			}
+		}
+
 		var e event.Event
 		if err := structured.Unmarshal(data, &e); err != nil {
 			classify(t, "structured", data, err)

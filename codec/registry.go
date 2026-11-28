@@ -197,8 +197,10 @@ func (r *Registry) Negotiate(accept string) (Codec, error) {
 		}
 		return ranges[i].rank > ranges[j].rank
 	})
+	all := indexRanges(ranges)
+	cts := r.ContentTypes()
 	for _, mr := range ranges {
-		if c := r.match(mr, ranges); c != nil {
+		if c := r.match(mr, all, cts); c != nil {
 			return c, nil
 		}
 	}
@@ -212,9 +214,42 @@ type mediaRange struct {
 	rank int // 2 exact, 1 type/*, 0 */*
 }
 
+// rangeIndex is what an Accept list says about the content types, read once
+// per Negotiate: the highest q the list's exact ranges give each type, the
+// highest q its type/* ranges give each top-level type, and the highest q of
+// its */* ranges (-1 when it has none). A range's match then costs the same
+// whatever the list's length. Negotiate used to read the whole list again for
+// every range and registered type, so a 64 KB list from a remote sender took
+// 2 s.
+type rangeIndex struct {
+	exact    map[string]int
+	types    map[string]int
+	wildcard int
+}
+
+func indexRanges(ranges []mediaRange) rangeIndex {
+	all := rangeIndex{exact: make(map[string]int), types: make(map[string]int), wildcard: -1}
+	for _, o := range ranges {
+		switch o.rank {
+		case 2:
+			if q, ok := all.exact[o.m.Media]; !ok || o.q > q {
+				all.exact[o.m.Media] = o.q
+			}
+		case 1:
+			if q, ok := all.types[o.m.Type]; !ok || o.q > q {
+				all.types[o.m.Type] = o.q
+			}
+		default:
+			all.wildcard = max(all.wildcard, o.q)
+		}
+	}
+	return all
+}
+
 // match returns the codec satisfying one media range, or nil. all is the whole
-// list, which decides what a wildcard range may stand for.
-func (r *Registry) match(mr mediaRange, all []mediaRange) Codec {
+// list, which decides what a wildcard range may stand for, and cts the
+// registered content types in sorted order.
+func (r *Registry) match(mr mediaRange, all rangeIndex, cts []string) Codec {
 	if mr.q == 0 {
 		return nil
 	}
@@ -239,7 +274,7 @@ func (r *Registry) match(mr mediaRange, all []mediaRange) Codec {
 	if c := r.Fallback(); c != nil && (mr.rank == 0 || strings.HasPrefix(c.ContentType(), mr.m.Type+"/")) && !namedNarrower(all, mr, c.ContentType()) {
 		return c
 	}
-	for _, ct := range r.ContentTypes() {
+	for _, ct := range cts {
 		if (mr.rank == 0 || strings.HasPrefix(ct, mr.m.Type+"/")) && !namedNarrower(all, mr, ct) {
 			r.mu.RLock()
 			c := r.byType[ct]
@@ -262,39 +297,32 @@ func (r *Registry) match(mr mediaRange, all []mediaRange) Codec {
 // content type ct. Such a range sets ct's q, so mr must not select ct: without
 // this, "application/json;q=0, */*" rejected JSON at its own position in the
 // list and then took it anyway through the wildcard.
-func namedNarrower(all []mediaRange, mr mediaRange, ct string) bool {
+func namedNarrower(all rangeIndex, mr mediaRange, ct string) bool {
 	media, typ, _, _, ok := mediaOf(ct)
 	if !ok {
 		return false
 	}
-	for _, o := range all {
-		switch {
-		case o.rank <= mr.rank:
-		case o.rank == 2 && o.m.Media == media:
-			return true
-		case o.rank == 1 && o.m.Type == typ:
-			return true
-		}
-	}
-	return false
+	_, exact := all.exact[media]
+	_, typed := all.types[typ]
+	return mr.rank < 2 && exact || mr.rank < 1 && typed
 }
 
 // refused reports whether the list gives the content type ct a q of 0: the
-// most specific range that covers it (RFC 9110 §12.5.1) has q 0. A type no
-// range covers is not refused.
-func refused(all []mediaRange, ct string) bool {
+// most specific range that covers it (RFC 9110 §12.5.1) has q 0, and where
+// several ranges of that specificity cover it, the highest q among them is 0.
+// A type no range covers is not refused.
+func refused(all rangeIndex, ct string) bool {
 	media, typ, _, _, ok := mediaOf(ct)
 	if !ok {
 		return false
 	}
-	rank, q := -1, 0
-	for _, o := range all {
-		covers := o.rank == 0 || (o.rank == 1 && o.m.Type == typ) || (o.rank == 2 && o.m.Media == media)
-		if covers && o.rank > rank {
-			rank, q = o.rank, o.q
-		}
+	if q, ok := all.exact[media]; ok {
+		return q == 0
 	}
-	return rank >= 0 && q == 0
+	if q, ok := all.types[typ]; ok {
+		return q == 0
+	}
+	return all.wildcard == 0
 }
 
 // parseAccept splits an Accept header into media ranges with their q values.

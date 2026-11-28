@@ -108,6 +108,20 @@
 // content type for such an event, from either content mode: decode e.Data()
 // with encoding/json there.
 //
+// # Binary data and times in a structured body
+//
+// Data under a media type that is not JSON is written as a JSON string when it
+// is UTF-8 and in data_base64 when it is not. Binding.Decode keeps a
+// binary-mode body as data the SDK does not mark as base64, and the SDK wrote
+// it as a string of the raw bytes, which is not JSON; an event re-encoded from
+// a binary-mode delivery of a protobuf or compressed body reached other
+// readers with its data corrupted or was refused by them.
+//
+// RFC 3339 writes a year in four digits, so Marshal and Binding.Encode refuse
+// an event whose time is outside the years 0000 to 9999 in UTC with an
+// InvalidArgument error. The decoder of either mode cannot read such a time,
+// so the event was published and then refused as corrupt by every consumer.
+//
 // # What this package does NOT do
 //
 //   - **No JSON batch mode.** `application/cloudevents-batch+json` is a JSON
@@ -320,8 +334,10 @@ type structured struct {
 func (structured) ContentType() string { return ContentType }
 
 // Marshal implements codec.Codec. It refuses, with an InvalidArgument error,
-// an event whose specversion is not 1.0 and one whose data is not the JSON its
-// datacontenttype says it is (see "Data under a JSON media type").
+// an event whose specversion is not 1.0, one whose data is not the JSON its
+// datacontenttype says it is (see "Data under a JSON media type") and one
+// whose time RFC 3339 cannot write. Data that is not JSON and not UTF-8 is
+// written in data_base64 (see "Binary data and times in a structured body").
 func (s structured) Marshal(v any) ([]byte, error) {
 	e, err := eventOf(v)
 	if err != nil {
@@ -345,8 +361,24 @@ func (s structured) Marshal(v any) ([]byte, error) {
 	// The SDK writes such data after `"data":` as it stands, so data that is
 	// not one JSON value made a body that is not JSON, or one whose extra
 	// members override the event's own attributes once it is decoded.
-	if writesDataRaw(e) && !json.Valid(e.DataEncoded) {
+	if terr := checkTime(e); terr != nil {
+		return nil, terr
+	}
+	raw := writesDataRaw(e)
+	if raw && !json.Valid(e.DataEncoded) {
 		return nil, errDataNotJSONToEncode
+	}
+	// Binding.Decode keeps a binary-mode body as data that is not marked
+	// base64, as sdk-go's own binding does, and the SDK writes such data as a
+	// JSON string of the raw bytes: bytes that are not UTF-8 made a body that
+	// is not JSON, which encoding/json reads back with U+FFFD in place of each
+	// and strict readers refuse. The CloudEvents JSON format carries binary
+	// data in data_base64. MarshalJSON has a value receiver, so the caller's
+	// event is not changed.
+	if !raw && !e.DataBase64 && e.DataEncoded != nil && !utf8.Valid(e.DataEncoded) {
+		binary := *e
+		binary.DataBase64 = true
+		return binary.MarshalJSON()
 	}
 	return e.MarshalJSON()
 }
@@ -358,6 +390,23 @@ var (
 	errDataNotJSON = errcode.New(errcode.CorruptMessage,
 		"codec/cloudevents: data is not one JSON value, and datacontenttype says it is JSON")
 )
+
+// errTimeUnwritable (InvalidArgument) reports an event time RFC 3339 cannot
+// write: it writes a year in four digits, and the decoder of either mode reads
+// only that, so every consumer refused such an event as corrupt.
+var errTimeUnwritable = errcode.New(errcode.InvalidArgument,
+	"codec/cloudevents: time is outside the years 0000 to 9999 in UTC, which RFC 3339 cannot write")
+
+// checkTime refuses an event whose time, in UTC as both modes write it, is
+// outside the years RFC 3339 can write.
+func checkTime(e *event.Event) error {
+	if t := e.Time(); !t.IsZero() {
+		if y := t.UTC().Year(); y < 0 || y > 9999 {
+			return errTimeUnwritable
+		}
+	}
+	return nil
+}
 
 // writesDataRaw reports whether the SDK's encoder writes e's data into a
 // structured body as it stands, rather than as a JSON string: data that is

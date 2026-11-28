@@ -1093,3 +1093,67 @@ func TestAnUnknownOutcomeIsBoundedByMaxSeries(t *testing.T) {
 		t.Errorf("overflow series count = %v, want 2 (o3 and o4 folded)", got)
 	}
 }
+
+// TestOmittedLabelsStayEmptyOnTheOverflowSeries (hunt 11 cx11-10): OmitTopic
+// replaces EVERY topic label value with the empty string, and OmitSubscription
+// every subscription label value, but the consumer families' overflow series
+// was built with Overflow for both, so once per-tenant subscriptions passed
+// MaxSeries a topic="other" series appeared under OmitTopic.
+func TestOmittedLabelsStayEmptyOnTheOverflowSeries(t *testing.T) {
+	for _, card := range []iqmqprom.Cardinality{
+		{MaxSeries: 2, OmitTopic: true},
+		{MaxSeries: 2, OmitSubscription: true},
+	} {
+		reg, m := newMetrics(t, card)
+		h := m.Hooks()
+		rec := m.Recorder()
+		for n := range 4 {
+			topic, sub := "tenant-"+strconv.Itoa(n), "s-"+strconv.Itoa(n)
+			h.OnReceive(context.Background(), mq.ReceiveEvent{Topic: topic, Subscription: sub, Messages: 1})
+			rec.HandlerDuration(topic, sub, "o"+strconv.Itoa(n), time.Millisecond)
+		}
+		families, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range families {
+			for _, mt := range f.GetMetric() {
+				for _, l := range mt.GetLabel() {
+					if l.GetName() == "topic" && card.OmitTopic && l.GetValue() != "" ||
+						l.GetName() == "subscription" && card.OmitSubscription && l.GetValue() != "" {
+						t.Errorf("%+v: %s has a series with %s=%q", card, f.GetName(), l.GetName(), l.GetValue())
+					}
+				}
+			}
+		}
+		labels := map[string]string{"topic": "", "subscription": "other"}
+		if card.OmitSubscription {
+			labels = map[string]string{"topic": "other", "subscription": ""}
+		}
+		if got := sample(t, reg, "iqmq_consume_messages_total", labels); got != 2 {
+			t.Errorf("%+v: the overflow series counted %v, want the 2 folded", card, got)
+		}
+	}
+}
+
+// TestAnOverflowValueThatIsNotUTF8IsMadeValid (hunt 11 cx11-11): New accepted
+// any Cardinality.Overflow, and the first event past MaxSeries handed it to
+// WithLabelValues, which panics on a value that is not valid UTF-8: on the
+// goroutine that published, inside the hook, whenever the cardinality first
+// overflowed. It is made valid as a topic is.
+func TestAnOverflowValueThatIsNotUTF8IsMadeValid(t *testing.T) {
+	reg, m := newMetrics(t, iqmqprom.Cardinality{MaxSeries: 1, Overflow: "other\xff"})
+	h := m.Hooks()
+	defer func() {
+		if v := recover(); v != nil {
+			t.Fatalf("the first overflowing event panicked in the hook: %v", v)
+		}
+	}()
+	for _, topic := range []string{"a", "b"} {
+		h.OnPublishDone(context.Background(), mq.PublishDoneEvent{Topic: topic, Messages: 1})
+		h.OnReceive(context.Background(), mq.ReceiveEvent{Topic: topic, Subscription: topic, Messages: 1})
+	}
+	if got := sample(t, reg, "iqmq_publish_messages_total", map[string]string{"topic": "other�", "outcome": "success"}); got != 1 {
+		t.Errorf("the overflow series counted %v, want 1", got)
+	}
+}

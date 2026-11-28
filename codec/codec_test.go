@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/internal/testguard"
@@ -743,6 +744,39 @@ func TestNegotiateIgnoresEmptyListElements(t *testing.T) {
 	r.SetFallback(Raw())
 	if c, err := r.Negotiate(","); err != nil || c.ContentType() != ContentTypeOctetStream {
 		t.Errorf("Negotiate(\",\") = %v, %v; want the fallback, as for an empty list", c, err)
+	}
+}
+
+// TestNegotiateWorkIsLinearInTheAcceptList (hunt 11 cx11-5): Negotiate reads
+// an Accept-style value a remote sender writes, and it read the whole list
+// again for every range and every registered content type, so a 64 KB list
+// took 2 s. N wildcards, or N +json ranges, followed by one range that
+// refuses every registered type make every range consult the whole list.
+func TestNegotiateWorkIsLinearInTheAcceptList(t *testing.T) {
+	r := NewDefaultRegistry()
+	for name, list := range map[string]func(n int) string{
+		"wildcards": func(n int) string { return strings.Repeat("*/*,", n) + "application/*;q=0" },
+		"suffixes":  func(n int) string { return strings.Repeat("application/x+json,", n) + "application/json;q=0" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			timeFor := func(n int) (time.Duration, int) {
+				accept := list(n)
+				start := time.Now()
+				c, err := r.Negotiate(accept)
+				el := time.Since(start)
+				if err == nil {
+					t.Fatalf("Negotiate(%d ranges then a refusal) selected %s", n, c.ContentType())
+				}
+				return el, len(accept)
+			}
+			small, smallLen := timeFor(2000)
+			big, bigLen := timeFor(16000)
+			t.Logf("%d-byte list: %v; %d-byte list: %v", smallLen, small, bigLen, big)
+			if big > 20*small && big > 200*time.Millisecond {
+				t.Errorf("Negotiate of a %d-byte list took %v, %.0f times the %v of an eight times smaller one: the work is quadratic in a value the sender writes",
+					bigLen, big, float64(big)/float64(small), small)
+			}
+		})
 	}
 }
 

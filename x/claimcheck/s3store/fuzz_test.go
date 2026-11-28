@@ -13,8 +13,10 @@ import (
 // makes a request to the bucket only when the key is exactly the prefix and
 // 32 lower-case hex characters -- the shape the store issues -- and answers
 // with nothing but the one payload it holds (for exactly its key),
-// ErrPayloadGone or ErrTooLarge. A request for any other shape would let a
-// forged reference read another object in the bucket into a handler.
+// ErrPayloadGone, ErrTooLarge, or ErrWrongStore for a key that ends in 32
+// lower-case hex characters under another prefix. A request for any other
+// shape would let a forged reference read another object in the bucket into
+// a handler.
 func FuzzGetKey(f *testing.F) {
 	fake := newFakeS3(f)
 	s := newStore(f, fake.client())
@@ -48,6 +50,10 @@ func FuzzGetKey(f *testing.F) {
 		case errors.Is(err, claimcheck.ErrPayloadGone), errors.Is(err, claimcheck.ErrTooLarge):
 			if got != nil {
 				t.Fatalf("Get(%q) failed with %v and returned %d bytes", k, err, len(got))
+			}
+		case errors.Is(err, claimcheck.ErrWrongStore):
+			if got != nil || shaped || len(k) < 32 || strings.Trim(k[len(k)-32:], "0123456789abcdef") != "" {
+				t.Fatalf("Get(%q) = %d bytes, ErrWrongStore, for a key that is not another prefix's", k, len(got))
 			}
 		default:
 			t.Fatalf("Get(%q) = %v, which is none of the answers a key can get", k, err)

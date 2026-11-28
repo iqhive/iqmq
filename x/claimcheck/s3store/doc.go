@@ -54,10 +54,18 @@
 //
 // The store names every object itself: Prefix followed by 32 random hex
 // characters. A reference is remote input, so its key is: a key that is not
-// in exactly that shape is ErrPayloadGone without a request being made. That
-// is what stops a forged reference from reading another object out of the
-// bucket -- a configuration file, another tenant's payload -- into a handler,
-// which with DigestNone nothing else would notice.
+// in exactly that shape is refused without a request being made. That is what
+// stops a forged reference from reading another object out of the bucket -- a
+// configuration file, another tenant's payload -- into a handler, which with
+// DigestNone nothing else would notice. The refusal is ErrPayloadGone, except
+// for a key in the shape a store with another prefix issues, which is
+// ErrWrongStore: a change of Prefix leaves every reference already in the
+// broker under the old one, and those messages are retried under the runner's
+// failure policy rather than dead-lettered on the first attempt (a policy with
+// a bound on attempts still dead-letters them when it is spent). x/claimcheck's
+// AllowForeignStore does not widen what a store reads, so a consumer moving
+// between prefixes needs a Store of its own that sends each Get to the store
+// whose prefix the key has.
 //
 // # Lifecycle
 //

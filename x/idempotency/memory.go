@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,8 @@ import (
 // size is chosen by whoever publishes to the topic, and this store's whole
 // purpose is to be the one a program can run without a Redis — so it is the
 // one most likely to be left with defaults in a process that must not grow.
+// The bound counts entries, and a key longer than 64 bytes is held as its
+// SHA-256 digest, so it bounds the bytes too.
 const DefaultMaxEntries = 100_000
 
 // MemoryOptions configures a [MemoryStore].
@@ -188,18 +191,35 @@ type memErr string
 
 func (e memErr) Error() string { return string(e) }
 
+// maxTableKey is the longest key a [MemoryStore] holds as it is. A longer one
+// is held as its SHA-256 digest (tableKey), so the table is bounded in bytes
+// as well as in entries: the key comes from a header the publisher writes, and
+// 1 MiB keys made the default table 98 GiB.
+const maxTableKey = 64
+
+// tableKey returns the form of key the table holds. A digest's form is longer
+// than maxTableKey, so it cannot equal a key held as it is.
+func tableKey(key string) string {
+	if len(key) <= maxTableKey {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // Claim implements [Store].
 func (s *MemoryStore) Claim(_ context.Context, key string, window time.Duration) (Claim, error) {
 	if err := validate(key, window); err != nil {
 		return Claim{}, err
 	}
+	held := tableKey(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return Claim{}, ErrClosed
 	}
 	now := s.clock.Now()
-	if el, ok := s.entries[key]; ok {
+	if el, ok := s.entries[held]; ok {
 		e := el.Value.(*memEntry)
 		if now.Before(e.expires) {
 			// A live entry. Touching it on a READ would be wrong: the LRU
@@ -229,8 +249,8 @@ func (s *MemoryStore) Claim(_ context.Context, key string, window time.Duration)
 		s.stats.claims.Add(1)
 		return Claim{Key: key, Status: StatusUnknown}, err
 	}
-	e := &memEntry{key: key, token: tok, expires: now.Add(window)}
-	s.entries[key] = s.lru.PushFront(e)
+	e := &memEntry{key: held, token: tok, expires: now.Add(window)}
+	s.entries[held] = s.lru.PushFront(e)
 	heap.Push(&s.byExpiry, e)
 	s.evictLocked()
 	s.stats.claims.Add(1)
@@ -243,12 +263,13 @@ func (s *MemoryStore) Commit(_ context.Context, c Claim) error {
 	if err := heldClaim(c); err != nil {
 		return err
 	}
+	held := tableKey(c.Key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	e, err := s.liveLocked(c)
+	e, err := s.liveLocked(held, c.Token)
 	if err != nil {
 		return err
 	}
@@ -258,7 +279,7 @@ func (s *MemoryStore) Commit(_ context.Context, c Claim) error {
 	// A commit starts the entry's window again, so it is touched: left where
 	// its claim put it, the key of a long handler was the first evicted
 	// although its window had only just begun.
-	s.lru.MoveToFront(s.entries[c.Key])
+	s.lru.MoveToFront(s.entries[e.key])
 	s.stats.commits.Add(1)
 	return nil
 }
@@ -268,32 +289,36 @@ func (s *MemoryStore) Abort(_ context.Context, c Claim) error {
 	if err := heldClaim(c); err != nil {
 		return err
 	}
+	held := tableKey(c.Key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	if _, err := s.liveLocked(c); err != nil {
+	e, err := s.liveLocked(held, c.Token)
+	if err != nil {
 		return err
 	}
-	s.dropLocked(s.entries[c.Key])
+	s.dropLocked(s.entries[e.key])
 	s.stats.aborts.Add(1)
 	return nil
 }
 
-// liveLocked resolves c to the entry it claims, or reports [ErrClaimLost].
+// liveLocked resolves a claim, by the form of its key the table holds
+// (tableKey, worked out before the lock is taken) and its token, to the entry
+// it claims, or reports [ErrClaimLost].
 //
 // The token comparison is what makes Commit and Abort safe against a lapsed
 // claim: without it, an Abort arriving after another worker re-claimed the key
 // would delete THEIR claim, and a Commit would mark THEIR work done.
-func (s *MemoryStore) liveLocked(c Claim) (*memEntry, error) {
-	el, ok := s.entries[c.Key]
+func (s *MemoryStore) liveLocked(held, token string) (*memEntry, error) {
+	el, ok := s.entries[held]
 	if !ok {
 		s.stats.lost.Add(1)
 		return nil, ErrClaimLost
 	}
 	e := el.Value.(*memEntry)
-	if e.token != c.Token || !s.clock.Now().Before(e.expires) {
+	if e.token != token || !s.clock.Now().Before(e.expires) {
 		s.stats.lost.Add(1)
 		return nil, ErrClaimLost
 	}

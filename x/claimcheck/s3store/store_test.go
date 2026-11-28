@@ -181,15 +181,65 @@ func TestAForgedKeyMakesNoRequest(t *testing.T) {
 	before := f.requests.Load()
 	for _, key := range []string{
 		"config/secrets.json", "../config/secrets.json", prefix + "../config/secrets.json",
-		prefix + strings.Repeat("a", 31), prefix + strings.Repeat("A", 32), strings.Repeat("a", 32),
+		prefix + strings.Repeat("a", 31), prefix + strings.Repeat("A", 32),
 		prefix + strings.Repeat("a", 32) + "/", "", prefix,
 	} {
 		if got, err := s.Get(context.Background(), key, 1<<20); !errors.Is(err, claimcheck.ErrPayloadGone) || got != nil {
 			t.Errorf("Get(%q) = (%q, %v), want ErrPayloadGone", key, got, err)
 		}
 	}
+	// A key in the shape another prefix's store issues is not read either.
+	for _, key := range []string{strings.Repeat("a", 32), "config/" + strings.Repeat("a", 32), "claims-v2/" + strings.Repeat("0", 32)} {
+		if got, err := s.Get(context.Background(), key, 1<<20); !errors.Is(err, claimcheck.ErrWrongStore) || got != nil {
+			t.Errorf("Get(%q) = (%q, %v), want ErrWrongStore", key, got, err)
+		}
+	}
 	if n := f.requests.Load() - before; n != 0 {
 		t.Fatalf("forged keys made %d request(s) to the bucket", n)
+	}
+}
+
+// TestAKeyUnderAnotherPrefixIsAWrongStoreNotAGonePayload (hunt 11 cx11-16): a
+// deployment moves its payloads from prefix claims/ to claims-v2/ in the same
+// bucket, which changes the store's default Name, so old references need
+// AllowForeignStore. The store reads only its own prefix, as a forged key must
+// not read another object, but it answered ErrPayloadGone for an old key: a
+// definite absence, so every message from before the change was dead-lettered
+// on its first attempt although its object is still in the bucket. It is a
+// configuration the next deployment can fix, ErrWrongStore, and the runner's
+// retries keep the message for it.
+func TestAKeyUnderAnotherPrefixIsAWrongStoreNotAGonePayload(t *testing.T) {
+	f := newFakeS3(t)
+	oldStore := newStore(t, f.client())
+	newStore, err := s3store.New(s3store.Options{Client: f.client(), Bucket: bucket, Prefix: "claims-v2/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := claimcheck.PublishCheckIn(claimcheck.Config{Store: oldStore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &mq.Message{Topic: "t", Body: bytes.Repeat([]byte("p"), 100<<10)}
+	if err := pub(func(context.Context, string, []*mq.Message, []mq.PublishOption) error { return nil })(context.Background(), "t", []*mq.Message{m}, nil); err != nil {
+		t.Fatal(err)
+	}
+	co, err := claimcheck.CheckOut(claimcheck.Config{Store: newStore, AllowForeignStore: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.requests.Load()
+	herr := co(mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+		t.Error("the handler ran with a payload the store does not read")
+		return nil
+	})).Handle(context.Background(), &mq.Delivery{Message: mq.Message{Topic: "t", Body: m.Body}})
+	if errors.Is(herr, claimcheck.ErrPayloadGone) || mq.CodeOf(herr) == mq.CodePoisonMessage {
+		t.Errorf("CheckOut of a reference under the old prefix = %v (code %v): the message is dead-lettered on its first attempt, its object still in the bucket", herr, mq.CodeOf(herr))
+	}
+	if !errors.Is(herr, claimcheck.ErrWrongStore) {
+		t.Errorf("CheckOut of a reference under the old prefix = %v, want ErrWrongStore", herr)
+	}
+	if n := f.requests.Load() - before; n != 0 {
+		t.Errorf("the store made %d request(s) for a key outside its prefix", n)
 	}
 }
 

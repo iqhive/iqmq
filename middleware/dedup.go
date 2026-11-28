@@ -3,6 +3,8 @@ package middleware
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"time"
 
@@ -259,6 +261,11 @@ func (f *inFlight) release(key string) {
 // recency list behind one mutex, holding at most Capacity keys and evicting
 // the least recently seen.
 //
+// A key longer than 64 bytes is held as its SHA-256 digest, so the bound holds
+// the bytes too: the default key is the message ID, which on the consume side
+// is whatever the producer wrote, and 1 MiB IDs made the default store hold
+// 16 GiB of messages already gone.
+//
 // It is a cache. See IdempotencyStore.
 //
 // The zero value is not usable; NewLRUStore returns a ready one. It is safe
@@ -289,8 +296,22 @@ func newLRUStore(capacity int) *LRUStore {
 	}
 }
 
+// maxHeldKey is the longest key an LRUStore holds as it is.
+const maxHeldKey = 64
+
+// heldKey returns the form of key an LRUStore holds. A digest's form is longer
+// than maxHeldKey, so it cannot equal a key held as it is.
+func heldKey(key string) string {
+	if len(key) <= maxHeldKey {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // Seen records key and reports whether it was already present.
 func (s *LRUStore) Seen(_ context.Context, key string) (bool, error) {
+	key = heldKey(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.items[key]; ok {
@@ -311,6 +332,7 @@ func (s *LRUStore) Seen(_ context.Context, key string) (bool, error) {
 
 // Forget removes key.
 func (s *LRUStore) Forget(_ context.Context, key string) {
+	key = heldKey(key)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e, ok := s.items[key]; ok {

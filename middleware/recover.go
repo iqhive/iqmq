@@ -34,9 +34,15 @@ const panicStackBytes = 8192
 // The runner already recovers (ConsumerHandle.Run, unless mq.WithoutRecovery
 // is given), and that recovery is OUTSIDE the middleware chain: a middleware
 // that wanted to log, count or convert the panic never sees it, because the
-// stack has already unwound past it. Recover placed at the head of a chain
-// recovers first, so every middleware inside it observes an ordinary error
-// return and the chain behaves the same way for a panic as for a failure.
+// stack has already unwound past it. Recover turns the panic into an error
+// where it sits, so the middleware OUTSIDE it observe an ordinary error return
+// and behave the same way for a panic as for a failure, while the ones inside
+// it are unwound by the panic as before. mq.Chain's first middleware is the
+// outermost, so to have Metrics or Logging record a panic as a failure, list
+// Recover after them:
+//
+//	mq.Chain(middleware.Metrics(rec, nil), middleware.Logging(logger), middleware.Recover(nil))
+//
 // It is also what a chain used outside the runner needs, since nothing else
 // is recovering there.
 func Recover(onPanic func(ctx context.Context, d *mq.Delivery, err *mq.PanicError)) mq.Middleware {

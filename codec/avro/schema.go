@@ -139,11 +139,11 @@ func writeCanonical(b *strings.Builder, s avro.Schema, seen map[string]bool) {
 	}
 	switch s := s.(type) {
 	case *avro.RecordSchema:
-		typ := "record"
-		if s.IsError() {
-			typ = "error"
-		}
-		b.WriteString(`{"name":"` + s.FullName() + `","type":"` + typ + `","fields":[`)
+		// An error type too: Java's Schema.Type has no ERROR, an error is a
+		// RECORD with isError set, and SchemaNormalization writes the type's
+		// name. Writing "error" refused every single-object body Java wrote
+		// for a schema holding one.
+		b.WriteString(`{"name":"` + s.FullName() + `","type":"record","fields":[`)
 		for i, f := range s.Fields() {
 			if i > 0 {
 				b.WriteByte(',')

@@ -19,6 +19,47 @@ import "encoding/binary"
 // elements, 64 GiB allocated by the library and a killed process — into
 // ErrMalformed.
 func validate(data []byte, l limits) error {
+	w := walker{lim: l}
+	return w.walk(data, 0, false)
+}
+
+// walker is one validation: the limits, the values counted so far against
+// MaxElements (elements), and, when collect is set (Unmarshal), the extension
+// payloads the decoder must not let the library read as a map (traps, as
+// offsets into the body, in ascending order) and the deepest container
+// nesting the body has (deepest).
+//
+// vmihailenco/msgpack v5.4.1 decoding into a map skips an extension's header
+// and reads what follows as the map (Decoder.DecodeMapLen), for an extension
+// type whose payload is itself a map. The pairs are then read on from the
+// stream, past the payload's declared length, so the validator, which walks a
+// payload as opaque bytes, has checked none of it: a map32 header there
+// claiming 4,294,967,295 pairs ended the process ("fatal error: out of
+// memory"), and a nil there leaves the rest of the payload to be read as the
+// next value. The validator cannot refuse such an extension for its first
+// byte, because about one timestamp in 12 has a payload that starts with a
+// map header, and it does not know the target. So each payload that starts
+// with a map header or a nil is walked as one value: if it is exactly one map
+// (or nil) within the limits left at that depth, the library's read of it is
+// the read of a checked map and ends where the payload does, and its values
+// count against MaxElements with the body's, so the limit bounds the whole
+// body however many such payloads it holds; otherwise its offset is a trap,
+// and the decoder's reader refuses the library's read of it
+// (byteReader.ReadByte). A timestamp is read through the reader's Read, so it
+// still decodes. Validate walks and counts such payloads the same way, so it
+// and Unmarshal refuse the same bodies.
+type walker struct {
+	lim      limits
+	collect  bool
+	traps    []int
+	deepest  int
+	elements int
+}
+
+// walk validates data, a whole body or (nested) one extension's payload at
+// offset base in the body.
+func (w *walker) walk(data []byte, base int, nested bool) error {
+	l := w.lim
 	if l.bytes >= 0 && len(data) > l.bytes {
 		return ErrTooLarge
 	}
@@ -35,7 +76,6 @@ func validate(data []byte, l limits) error {
 	// DefaultMaxDepth pays one growth, bounded by that limit.
 	var stack [DefaultMaxDepth]uint64
 	counts := stack[:0]
-	elements := 0
 	// pending is how many values are still expected at the current level;
 	// the top-level body is exactly one.
 	pending := uint64(1)
@@ -65,8 +105,8 @@ func validate(data []byte, l limits) error {
 		if i >= len(data) {
 			return ErrMalformed
 		}
-		elements++
-		if l.elements >= 0 && elements > l.elements {
+		w.elements++
+		if l.elements >= 0 && w.elements > l.elements {
 			return ErrTooManyElements
 		}
 		b := data[i]
@@ -74,6 +114,7 @@ func validate(data []byte, l limits) error {
 		pending--
 
 		var skip, children uint64
+		ext := false
 		switch {
 		case b <= 0x7f, b >= 0xe0: // fixint
 		case b >= 0x80 && b <= 0x8f: // fixmap
@@ -101,6 +142,7 @@ func validate(data []byte, l limits) error {
 				}
 				i = next
 				skip = n + 1 // + the ext type byte
+				ext = true
 			case 0xca:
 				skip = 4
 			case 0xcb:
@@ -111,6 +153,7 @@ func validate(data []byte, l limits) error {
 				skip = 1 << (b - 0xd0)
 			case 0xd4, 0xd5, 0xd6, 0xd7, 0xd8: // fixext 1/2/4/8/16
 				skip = 1 + 1<<(b-0xd4)
+				ext = true
 			case 0xd9, 0xda, 0xdb: // str 8/16/32
 				n, next, err := length(data, i, 1<<(b-0xd9))
 				if err != nil {
@@ -142,6 +185,10 @@ func validate(data []byte, l limits) error {
 		if skip > remaining {
 			return ErrMalformed
 		}
+		// i is at the ext type byte; the payload follows it.
+		if ext && skip > 1 && readAsMap(data[i+1]) {
+			w.elements += w.extension(data[i+1:i+int(skip)], base+i+1, nested, l.below(w.elements, len(counts)))
+		}
 		i += int(skip)
 
 		if children > 0 {
@@ -158,8 +205,62 @@ func validate(data []byte, l limits) error {
 			}
 			counts = append(counts, pending)
 			pending = children
+			w.deepest = max(w.deepest, len(counts))
 		}
 	}
+}
+
+// extension decides whether the library may read payload, an extension's
+// payload at offset at in the body, as a map (see walker), and returns the
+// values to charge against MaxElements: those of a payload that is one map
+// within sub, the limits left where the extension sits, and none for any
+// other, which is trapped. Inside a payload (nested) it traps without
+// walking, so the walk goes at most one payload deep. Nothing it finds
+// refuses the body: a payload is opaque to every target but a map.
+func (w *walker) extension(payload []byte, at int, nested bool, sub limits) int {
+	if nested {
+		w.trap(at)
+		return 0
+	}
+	mark := len(w.traps)
+	inner := walker{lim: sub, collect: w.collect, traps: w.traps}
+	if err := inner.walk(payload, at, true); err != nil {
+		w.traps = inner.traps[:mark]
+		w.trap(at)
+		return 0
+	}
+	w.traps = inner.traps
+	return inner.elements
+}
+
+// trap records a payload offset the library must not read as a map, when the
+// walk collects them.
+func (w *walker) trap(at int) {
+	if w.collect {
+		w.traps = append(w.traps, at)
+	}
+}
+
+// readAsMap reports whether the library's map decoder takes b as a map header
+// or as a nil (a nil map).
+func readAsMap(b byte) bool {
+	return b >= 0x80 && b <= 0x8f || b == 0xde || b == 0xdf || b == 0xc0
+}
+
+// below returns the limits left for a value inside depth open containers once
+// elements values have been counted. The byte limit was applied to the whole
+// body already. A payload walked within them can therefore fit the whole
+// remaining element budget, and what it uses is charged to the body
+// (extension), so the next payload has only what is left.
+func (l limits) below(elements, depth int) limits {
+	s := limits{bytes: -1, elements: -1, depth: -1}
+	if l.elements >= 0 {
+		s.elements = max(l.elements-elements, 0)
+	}
+	if l.depth >= 0 {
+		s.depth = max(l.depth-depth, 0)
+	}
+	return s
 }
 
 // length reads an n-byte big-endian length prefix at i and returns it with the

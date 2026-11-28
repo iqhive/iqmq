@@ -2,10 +2,12 @@ package cloudevents_test
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strconv"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/cloudevents/sdk-go/v2/event"
 
@@ -213,5 +215,77 @@ func TestPlusJSONDataIsReadAsJSON(t *testing.T) {
 	e = event.Event{}
 	if err := c.Unmarshal([]byte(body), &e); err != nil || string(e.Data()) != `{"a":7}` {
 		t.Fatalf("Unmarshal(%s) = data %s, %v; want {\"a\":7}", body, e.Data(), err)
+	}
+}
+
+// TestBinaryDataReencodedStructuredIsBase64 (hunt 11 cx11-6): Binding.Decode
+// keeps a binary-mode body as the event's data without marking it base64, as
+// sdk-go's own binding does, and the SDK writes such data into a structured
+// body as a JSON string of the raw bytes. Bytes that are not UTF-8 made a body
+// that is not JSON: encoding/json read the data back with U+FFFD in place of
+// each such byte, and strict readers refuse the event. The CloudEvents JSON
+// format carries binary data in data_base64, and so does Marshal now; data
+// that is UTF-8 is still written as a string.
+func TestBinaryDataReencodedStructuredIsBase64(t *testing.T) {
+	c := ce.New()
+	for _, tc := range []struct {
+		name, dct string
+		data      []byte
+		base64    bool
+	}{
+		{"bytes under octet-stream", "application/octet-stream", []byte{0x00, 0xff, 0xfe, 0x80, 'a'}, true},
+		{"bytes under no type", "", []byte{0xc3, 0x28}, true},
+		{"text under text/plain", "text/plain", []byte("héllo"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hs := []ce.Header{
+				{Name: "ce-specversion", Value: "1.0"},
+				{Name: "ce-id", Value: "1"},
+				{Name: "ce-source", Value: "/s"},
+				{Name: "ce-type", Value: "t"},
+			}
+			if tc.dct != "" {
+				hs = append(hs, ce.Header{Name: "content-type", Value: tc.dct})
+			}
+			var e event.Event
+			if err := ce.NewBinding().Decode(tc.data, hs, &e); err != nil {
+				t.Fatal(err)
+			}
+			out, err := c.Marshal(&e)
+			if tc.dct == "" {
+				// No type reads as JSON, and these bytes are not JSON.
+				if errcode.CodeOf(err) != errcode.InvalidArgument {
+					t.Fatalf("Marshal of non-JSON bytes under no datacontenttype = %s, %v; want InvalidArgument", out, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !utf8.Valid(out) || !json.Valid(out) {
+				t.Fatalf("Marshal = %q, which is not JSON", out)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(out, &m); err != nil {
+				t.Fatal(err)
+			}
+			var got []byte
+			if tc.base64 {
+				s, _ := m["data_base64"].(string)
+				if got, err = base64.StdEncoding.DecodeString(s); err != nil {
+					t.Fatalf("Marshal = %s: no data_base64 a standard JSON reader can decode (%v)", out, err)
+				}
+			} else {
+				s, _ := m["data"].(string)
+				got = []byte(s)
+			}
+			if !bytes.Equal(got, tc.data) {
+				t.Fatalf("Marshal = %s: a standard JSON reader gets data %q, the event carried %q", out, got, tc.data)
+			}
+			var back event.Event
+			if err := c.Unmarshal(out, &back); err != nil || !bytes.Equal(back.Data(), tc.data) {
+				t.Fatalf("the codec decodes its own output %s to data %q, %v; want %q", out, back.Data(), err, tc.data)
+			}
+		})
 	}
 }
