@@ -397,7 +397,7 @@ func TestReservedFrameHeader(t *testing.T) {
 		PropertyGroupID, PropertyScheduledDelay, PropertyScheduledTime,
 		PropertyClassicScheduledJob, PropertyDuplicateID, PropertyArtemisGroupID,
 		PropertyArtemisScheduled, "_AMQ_SOMETHING_A_FUTURE_RELEASE_ADDS", "selector",
-		"JMS_AMQP_NATIVE",
+		"JMS_AMQP_NATIVE", "original-destination",
 	} {
 		if !ReservedFrameHeader(key) {
 			t.Errorf("ReservedFrameHeader(%q) = false: it would be shadowed on publication and handed back as the application's on delivery", key)
@@ -437,7 +437,7 @@ func TestReservedFrameHeader(t *testing.T) {
 	}
 	// And Artemis's annotations are the AMQP 1.0 arm's own half: over STOMP
 	// they are nobody's.
-	for _, key := range []string{AnnotationDeliveryDelay, AnnotationDeliveryTime, "x-opt-jms-dest", "x-opt-jms-msg-type"} {
+	for _, key := range []string{AnnotationDeliveryDelay, AnnotationDeliveryTime, "x-opt-jms-dest", "x-opt-jms-msg-type", "x-opt-routing-type"} {
 		if !ReservedAnnotation(key) || ReservedFrameHeader(key) {
 			t.Errorf("ReservedAnnotation(%q) = %v and ReservedFrameHeader = %v, want true and false", key,
 				ReservedAnnotation(key), ReservedFrameHeader(key))
@@ -513,7 +513,7 @@ func TestTheNamesTheBrokersActOnAreNotCarried(t *testing.T) {
 	reserved := map[Kind][]string{
 		STOMP: slices.Concat([]string{"destination-type", "transaction", "JMS_AMQP_NATIVE", "JMSXGroupID", "_AMQ_GROUP_ID"}, both),
 		AMQP10: slices.Concat([]string{
-			"x-opt-delivery-delay", "x-opt-delivery-time", "x-opt-jms-dest", "x-opt-jms-msg-type", "x-opt-jms-reply-to",
+			"x-opt-delivery-delay", "x-opt-delivery-time", "x-opt-jms-dest", "x-opt-jms-msg-type", "x-opt-jms-reply-to", "x-opt-routing-type",
 			"JMSDeliveryMode", "JMSXGroupSeq",
 		}, both),
 	}

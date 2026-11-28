@@ -455,6 +455,52 @@ func TestAHeaderKeyOver255BytesIsNotCarriedNatively(t *testing.T) {
 	}
 }
 
+// TestACCOrBCCHeaderIsNotCarriedNatively is the profile's BrokerHeader:
+// RabbitMQ reads `CC` and `BCC` on an AMQP 0-9-1 publication as more routing
+// keys, as an array of them. A caller's header under either name went out as
+// an application property, reached a drivers/rabbitmq consumer of the same
+// queue as a string, and that consumer's delayed nack re-published it: RabbitMQ
+// answered 406, the consumer lost its channel and the nack reported
+// SettlementUnknown. drivers/rabbitmq refuses both names on publish, and this
+// profile now does as well.
+func TestACCOrBCCHeaderIsNotCarriedNatively(t *testing.T) {
+	profile, err := goldenConfig().Profile()
+	if err != nil {
+		t.Fatalf("building the profile: %v", err)
+	}
+	headed := func(key string) *mq.Message {
+		m := &mq.Message{Body: []byte("x")}
+		m.Headers.Add(key, []byte("audit"))
+		return m
+	}
+	for _, key := range []string{"CC", "BCC"} {
+		if err := core.Representable(profile, headed(key)); mq.CodeOf(err) != mq.CodeInvalidArgument {
+			t.Errorf("a %s header is representable (%v), want CodeInvalidArgument", key, err)
+		}
+	}
+	for _, key := range []string{"cc", "Cc", "XCC", "x-cc"} {
+		if err := core.Representable(profile, headed(key)); err != nil {
+			t.Errorf("a %s header is not representable: %v", key, err)
+		}
+	}
+
+	// The scripted peer takes no transfer, so this holds the refusal before
+	// any I/O; TestACCHeaderIsCarriedInTheEnvelopeOnABroker holds the other
+	// modes.
+	p := newPeer(t, rabbitProps("4.1.0"))
+	c := openClient(t, testConfig(p))
+	pub, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders"})
+	if err != nil {
+		t.Fatalf("opening a publisher: %v", err)
+	}
+	t.Cleanup(func() { _ = pub.Close() })
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := pub.Publish(ctx, headed("CC")); mq.CodeOf(err) != mq.CodeInvalidArgument {
+		t.Errorf("publishing a CC header = %v (code %v), want CodeInvalidArgument before any I/O", err, mq.CodeOf(err))
+	}
+}
+
 // TestTheConsumerTimeoutIsTheProfilesDeliveryLease is Config.ConsumerTimeout
 // reaching the core as Profile.DeliveryLease, which every delivery then reports
 // as its lease: RabbitMQ's 30 minutes when it is zero, the value given, and

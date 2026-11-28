@@ -1521,7 +1521,10 @@ func (s *Server) Deliver(dest string, msgs ...Message) ([]string, error) {
 		s.ids++
 		n := strconv.Itoa(s.ids)
 		if m.MessageID == "" {
-			m.MessageID = "srv-msg-" + n
+			// Classic's own form, connection, session, producer and
+			// sequence, as Classic stamps a message it stored (the STOMP
+			// driver refuses to settle one Classic cannot parse back).
+			m.MessageID = "ID:srv-msg:1:1:1:" + n
 		}
 		if m.AckID == "" {
 			m.AckID = "srv-ack-" + n

@@ -444,8 +444,14 @@ var (
 		"iqmq/activemq/stomp: neither broker reads a delay on a negative settlement, and this driver's requeue is a subscription reset that the broker answers at once; Nack with no delay, or use drivers/activemq")
 	errNoDeadLetterRoute = errcode.New(errcode.Unsupported,
 		"iqmq/activemq/stomp: measured, a NACK frame on Artemis acknowledges the delivery rather than dead-lettering it; set Config.DeadLetterTopic for a route this driver publishes to")
+	// errClassicCannotSettle is a settlement of a Classic delivery Classic will
+	// not let a STOMP consumer acknowledge or reject ([classicRefuses]).
+	errClassicCannotSettle = errcode.New(errcode.Unsupported,
+		"iqmq/activemq/stomp: ActiveMQ Classic cannot acknowledge or reject this delivery over STOMP: it is an AMQP 1.0 publication with its producer's message-id, or its message-id is not one Classic can parse, and Classic answers an ACK or NACK of it with an ERROR or by closing the connection, without applying it; the delivery is unsettled and a requeue still works; consume such messages with drivers/activemq, or publish them with no Message.ID")
 	errNoExtend = errcode.New(errcode.Unsupported,
 		"iqmq/activemq/stomp: STOMP grants no lease, so there is no deadline to extend: a delivery is this subscription's until the subscription goes away")
+	errNoPartition = errcode.New(errcode.Unsupported,
+		"iqmq/activemq/stomp: neither broker has partitions, so a Partition would be accepted and ignored; the message key travels as the JMSXGroupID message group")
 	errNoTopology = errcode.New(errcode.Unsupported,
 		"iqmq/activemq/stomp: STOMP has no topology frame; use drivers/activemq's Admin against Artemis, or the broker's own console")
 	errNilConn = errcode.New(errcode.InvalidArgument,

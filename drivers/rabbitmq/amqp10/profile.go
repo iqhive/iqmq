@@ -106,6 +106,20 @@ func (c Config) Profile() (core.Profile, error) {
 		// carried natively here
 		// (TestAHeaderKeyOver255BytesIsNotCarriedNatively).
 		MaxHeaderKeyBytes: rabbit.MaxNameLen,
+		// Undecodable is not the core's zero value. RabbitMQ 4 reads
+		// `undeliverable-here` as a rejection, which dead-letters the
+		// message or, on a queue with no dead-letter exchange, drops it,
+		// and it puts a delivery given back any other way at the head of
+		// the queue, where this link gets it again at once (measured on
+		// 4.3.5, classic and quorum queues). So the delivery is rejected
+		// onto the dead-letter exchange Config.DeadLetter records, and
+		// without one it is moved to the back of the queue, as
+		// drivers/rabbitmq does over AMQP 0-9-1
+		// (TestAnUndecodableDeliveryStaysInTheQueueOnABroker).
+		Undecodable: r.undecodable(),
+		// BrokerHeader reserves the two names RabbitMQ reads on an AMQP
+		// 0-9-1 publication as more routing keys ([brokerHeader]).
+		BrokerHeader: brokerHeader,
 		// DeliveryLease is the broker's consumer timeout, after which RabbitMQ
 		// 4.3 takes a delivery back from a quorum queue's consumer and sends
 		// that consumer nothing more. Reported as each delivery's lease, it
@@ -141,6 +155,31 @@ func (c Config) Profile() (core.Profile, error) {
 	}
 	return p, nil
 }
+
+// undecodable is what the core does with a delivery it cannot represent: a
+// rejection onto the queues' dead-letter exchange when [Config.DeadLetter]
+// says they have one, and a move to the back of the queue when it does not.
+func (c Config) undecodable() core.UndecodableRule {
+	if c.DeadLetter {
+		return core.UndecodableRejected
+	}
+	return core.UndecodableToBack
+}
+
+// brokerHeader is the profile's [core.Profile.BrokerHeader]: `CC` and `BCC`,
+// spelt so, which RabbitMQ reads on an AMQP 0-9-1 publication as
+// sender-selected distribution, more routing keys, and takes only as an array
+// of them.
+//
+// A caller's header under either name went out as an application property,
+// which RabbitMQ hands a drivers/rabbitmq consumer of the same queue as a
+// string header. That consumer's delayed nack re-published it, RabbitMQ
+// answered 406 PRECONDITION_FAILED, the consumer lost its channel and the
+// nack reported SettlementUnknown, for every delayed nack of that message
+// (measured on 4.3.5). drivers/rabbitmq refuses both names on publish, for
+// the same 406 on its own channel, so the two profiles carry the same
+// headers natively.
+func brokerHeader(key string) bool { return key == "CC" || key == "BCC" }
 
 // deliveryLease is the lease each delivery reports: the resolved
 // [Config.ConsumerTimeout], or none when it is negative.

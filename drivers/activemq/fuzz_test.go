@@ -39,9 +39,10 @@ import (
 // The reserved-prefix rule is the sharp edge. This profile declares
 // `AnnotationPrefix = "x-opt-"`, so a caller's header beginning `x-opt-` is
 // written to the annotation section by design -- which is what lets a caller
-// reach a broker control the portable API has no field for, and which means a
-// caller's `x-opt-delivery-delay` header would BE a delay. That is the case
-// this target is pointed at.
+// reach a broker annotation the portable API has no field for, and which would
+// make a caller's `x-opt-delivery-delay` header a delay. The profile reserves
+// that name and the brokers' other controls (`Profile.BrokerHeader`), so the
+// mapping refuses them. That is the case this target is pointed at.
 func FuzzActiveMQAnnotations(f *testing.F) {
 	// The seeds are the cases worth keeping, each one a thing that was
 	// either measured against a broker or would be a silent defect.

@@ -1477,6 +1477,17 @@ func (s *Source) deliveryFor(ctx context.Context, conn *gostomp.Conn, m *gostomp
 		return mq.DriverDelivery{}, false
 	}
 	raw.Body = m.Body
+	if s.b.cfg.Broker == activemq.Classic && m.Header != nil && m.Header.Get(amqpNativeHeader) == "true" {
+		// An AMQP 1.0 publication, whose body Classic hands over encoded.
+		// It used to reach the caller as the body, with nothing to say so
+		// (TestAClassicDeliveryOfAnAMQPPublicationCarriesItsPayload).
+		body, err := nativeBody(m.Body)
+		if err != nil {
+			s.giveBack(ctx, h, err)
+			return mq.DriverDelivery{}, false
+		}
+		raw.Body = body
+	}
 	// The two arguments are deliberately DIFFERENT messages: the specification recorded
 	// that `Envelope.Unwrap` must not be given the same pointer twice, and
 	// the shape of the defect is that the decode reads the body it is
@@ -1573,6 +1584,11 @@ func (s *Source) deliveryFor(ctx context.Context, conn *gostomp.Conn, m *gostomp
 func (s *Source) giveBack(ctx context.Context, h *held, cause error) {
 	s.undecodable.Add(1)
 	switch {
+	case classicRefuses(s.b.cfg.Broker, h.msg):
+		// Classic applies no ACK or NACK of it
+		// ([settler.refuseUnsettleable]), so it stays unacknowledged, as on
+		// Artemis with no topic. A copy to the topic would be published again
+		// on every redelivery.
 	case s.b.cfg.DeadLetterTopic != "":
 		ctx, cancel := s.untilClosed(ctx)
 		defer cancel()

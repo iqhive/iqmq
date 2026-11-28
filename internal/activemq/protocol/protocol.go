@@ -864,6 +864,10 @@ var stompProperties = map[string]struct{}{
 // `destination-type: ANYCAST` past every subscription of a fan-out topic, and
 // `transaction: tx1` was receipted and never delivered on Artemis and closed
 // the connection on Classic.
+//
+// And Classic writes `original-destination` on a delivery from a virtual
+// topic's consumer queue, the topic the message was published to: measured on
+// 6.2.0, a message published with no headers arrived with it.
 var stompFrameHeaders = map[string]struct{}{
 	"destination":      {},
 	"destination-type": {},
@@ -883,6 +887,10 @@ var stompFrameHeaders = map[string]struct{}{
 	"correlation-id":   {},
 	"selector":         {},
 	"transaction":      {},
+
+	// Written by Classic on a delivery, and not read off a SEND
+	// (FrameTranslator.Helper in activemq-stomp 6.2.0).
+	"original-destination": {},
 }
 
 // artemisPrefix is the prefix Artemis puts its own message properties under
@@ -899,11 +907,15 @@ const artemisPrefix = "_AMQ_"
 // `x-opt-delivery-delay`, and a JMS producer's message came back with
 // `x-opt-jms-dest` and `x-opt-jms-msg-type`, which a forwarder then
 // published as text and Artemis refused, "class java.lang.String cannot be
-// cast to class java.lang.Number". Every other `x-opt-` header is still an
-// annotation of the caller's.
+// cast to class java.lang.Number". `x-opt-routing-type` is the routing type
+// Artemis reads off every publication (AMQPMessage.getRoutingType casts it to a
+// Number), and a caller's, which goes out as text, was refused at the broker
+// the same way, under MetadataAdaptive as well, as CodeUnknown after I/O.
+// Every other `x-opt-` header is still an annotation of the caller's.
 var artemisAnnotations = map[string]struct{}{
 	AnnotationDeliveryDelay: {},
 	AnnotationDeliveryTime:  {},
+	"x-opt-routing-type":    {},
 }
 
 const artemisJMSAnnotations = "x-opt-jms-"

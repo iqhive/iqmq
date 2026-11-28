@@ -360,6 +360,63 @@ func TestACallersCCOrBCCHeaderIsRefusedBeforeAnyIO(t *testing.T) {
 	}
 }
 
+// TestACallersDeliveryCountHeaderIsRefusedBeforeAnyIO is a header RabbitMQ
+// writes. It counts a message's deliveries in `x-delivery-count` and, from
+// 4.3, `x-acquired-count`, and the driver reads both as the broker's count
+// and hands neither back, so a caller's header under either name was
+// published under MetadataNativeStrict and lost without a word (hunt 10,
+// ra10-11, measured on 3.13.7, 4.2.9 and 4.3.5). It is refused as a CC header
+// is now: with Unsupported before any I/O under MetadataNativeStrict, dropped
+// under MetadataLenientDrop, and carried in the envelope under
+// MetadataPortableEnvelope and MetadataAdaptive.
+func TestACallersDeliveryCountHeaderIsRefusedBeforeAnyIO(t *testing.T) {
+	_, client := openFake(t, declaring)
+	for _, tc := range []struct {
+		mode               mq.MetadataMode
+		published, arrives bool
+	}{
+		{mq.MetadataNativeStrict, false, false},
+		{mq.MetadataAdaptive, true, true},
+		{mq.MetadataLenientDrop, true, false},
+		{mq.MetadataPortableEnvelope, true, true},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			sub := "workers-" + strconv.Itoa(int(tc.mode))
+			cons := consumeOnWith(t, client, "orders", sub, func(c *mq.ConsumerConfig) { c.Metadata = tc.mode })
+			pub, err := client.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders", Metadata: tc.mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = pub.Close() })
+			for _, key := range []string{rq.DeliveryCountHeader, rq.AcquiredCountHeader} {
+				m := &mq.Message{Body: []byte("b-" + key)}
+				m.Headers.Add(key, []byte("50"))
+				err := pub.Publish(t.Context(), m)
+				if published := err == nil; published != tc.published {
+					t.Fatalf("a %s header = %v (code %v), want published %v", key, err, mq.CodeOf(err), tc.published)
+				}
+				if err != nil {
+					if mq.CodeOf(err) != mq.CodeUnsupported || mq.IsAmbiguous(err) {
+						t.Errorf("a %s header = %v (code %v, ambiguous %v), want CodeUnsupported before any I/O",
+							key, err, mq.CodeOf(err), mq.IsAmbiguous(err))
+					}
+					continue
+				}
+				d := receiveOne(t, cons)
+				if v, ok := d.Headers.Get(key); ok != tc.arrives || (ok && string(v) != "50") {
+					t.Errorf("the %s header arrived %v (%q), want %v", key, ok, v, tc.arrives)
+				}
+				if d.Info().Attempt != 1 {
+					t.Errorf("a %s header made the first delivery's Attempt %d, want 1", key, d.Info().Attempt)
+				}
+				if err := d.Ack(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // TestAdaptiveEnvelopesOnlyWhatTheNativeMappingRefuses is MetadataAdaptive's
 // half of the two tests above, read by a consumer that does not unwrap: a
 // message with a property over a shortstr or a `CC` or `BCC` header arrives as
@@ -1076,6 +1133,28 @@ func TestSeekIsRefused(t *testing.T) {
 			continue
 		}
 		_ = c.Close()
+	}
+}
+
+// TestAPartitionIsRefusedBeforeAnyIO is mq.Partition on a broker with no
+// partitions. The sink refused a priority without a priority queue, a delay
+// and a dedup key, and never read the partition, so the publication went out
+// and the partition was dropped without a word (hunt 10, ra10-9), where the
+// specification asks for ErrUnsupported before any I/O, as drivers/amqp10
+// answers.
+func TestAPartitionIsRefusedBeforeAnyIO(t *testing.T) {
+	_, client := openFake(t, declaring)
+	cons := consumeOn(t, client, "orders", "workers")
+	pub := publishOn(t, client, "orders")
+	err := pub.Publish(t.Context(), &mq.Message{Body: []byte("partitioned")}, mq.Partition(3))
+	if !errors.Is(err, mq.ErrUnsupported) || mq.IsAmbiguous(err) {
+		t.Fatalf("Publish with mq.Partition(3) = %v (code %v), want ErrUnsupported before any I/O", err, mq.CodeOf(err))
+	}
+	if err := pub.Publish(t.Context(), &mq.Message{Body: []byte("plain")}); err != nil {
+		t.Fatalf("the publication after the refusal: %v", err)
+	}
+	if d := receiveOne(t, cons); string(d.Body) != "plain" {
+		t.Errorf("the first delivery is %q, want the plain one: the refused publication reached the broker", d.Body)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/iqhive/iqmq/driverkit"
 	core "github.com/iqhive/iqmq/drivers/amqp10"
 	"github.com/iqhive/iqmq/internal/activemq"
+	"github.com/iqhive/iqmq/internal/activemq/protocol"
 )
 
 // Artemis's and Classic's per-message publication controls, as the brokers
@@ -100,6 +101,7 @@ func (c Config) Profile() (core.Profile, error) {
 		Dedup:            r.dedup(),
 		Durable:          r.durable(),
 		AnnotationPrefix: AnnotationPrefix,
+		BrokerHeader:     brokerHeader,
 		AutoCreates:      r.autoCreates(),
 		CheckBroker:      r.checkBroker,
 		ErrorRules:       errorRules,
@@ -175,6 +177,31 @@ func (c Config) dedup() core.SlotRule {
 		return core.SlotRule{}
 	}
 	return core.SlotRule{Slot: core.SlotApplicationProperty, Key: PropertyDuplicateID}
+}
+
+// brokerHeader is the profile's [core.Profile.BrokerHeader]: the names either
+// product acts on over AMQP 1.0, from the list the STOMP driver shares.
+//
+// Measured on Classic 6.2.0 with its scheduler on and Artemis 2.44.0, for what
+// the broker did with each header and not only whether it came back, up to
+// v1.1.4 a caller's header under one was carried and did harm: Classic's
+// scheduler delivered one publication with `AMQ_SCHEDULED_REPEAT: 3` and
+// `AMQ_SCHEDULED_PERIOD: 200` four times and skipped the driver's own delay on
+// one with a `scheduledJobId`; Classic expired one with `JMSExpiration: 1` on
+// arrival, delivered one with `JMSXDeliveryCount: 5` as attempt 5 and one with
+// `JMSRedelivered: true` as attempt 2 on their first delivery, and lost one
+// with `JMSDeliveryMode: 1` when it restarted; Artemis discarded the second of
+// two different messages with one `_AMQ_DUPL_ID`, and removed every STOMP
+// consumer a message with `JMSXGroupSeq: abc` was delivered to. And a delivery
+// handed back the broker's own: the `AMQ_SCHEDULED_DELAY` or
+// `x-opt-delivery-delay` of a message this driver had delayed, the
+// `_AMQ_DUPL_ID` of one it had de-duplicated, the caller's `JMSXDeliveryCount`,
+// and a JMS producer's `x-opt-jms-dest` and `x-opt-jms-msg-type`. Artemis
+// refused a forwarded copy of that last message, whose `x-opt-jms-dest` was
+// then text. Every other name is carried both ways, as before: none of them
+// changed what either product delivered, or whether it survived a restart.
+func brokerHeader(key string) bool {
+	return protocol.ReservedOverAMQP(key)
 }
 
 // durable is the profile's answer to `ConfirmDurable`.

@@ -11,6 +11,45 @@ import (
 	"github.com/iqhive/iqmq/driverkit"
 )
 
+// TestClassicSettleable holds [classicSettleable] to Classic's parse:
+// MessageId(String) reads the part after the last `:` with Long.parseLong, and
+// ProducerId(String) the producer and session numbers before it, each only
+// when there is a `:` before it. Non-ASCII digits, which Java reads, are
+// refused here. A parse is necessary and not sufficient: an AMQP 1.0
+// producer's id that parses still names no message Classic stored
+// (TestASettlementClassicWouldNotApplyIsRefused).
+func TestClassicSettleable(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		id   string
+		want bool
+	}{
+		{"ID:host-1-2-3:1:1:1:7", true},
+		{"ID:x:1:2:3", true},
+		{"x:1:2:3", true},
+		{"ID:a:b:c:1:2:3", true},
+		{"1:2", true},
+		{"x:5", true},
+		{"x:+5", true},
+		{"x:-5", true},
+		{"x:9223372036854775807", true},
+		{"x:9223372036854775808", false},
+		{"7", false},
+		{"", false},
+		{"x:", false},
+		{"x:5 ", false},
+		{"x:1_0", false},
+		{"ID:x:5", false},
+		{"ID:order-17", false},
+		{"ID:a:1:x:5", false},
+		{"x:\u0661\u0662", false},
+	} {
+		if got := classicSettleable(tc.id); got != tc.want {
+			t.Errorf("classicSettleable(%q) = %v, want %v", tc.id, got, tc.want)
+		}
+	}
+}
+
 // TestASettlementGoesOutOnTheDeliverysOwnConnection is [settler.conn]. It used
 // to ask the source for its connection, which re-dialled when the delivery's
 // had died after [settler.begin], and the ACK then went out on a socket that

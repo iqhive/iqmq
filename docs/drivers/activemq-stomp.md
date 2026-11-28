@@ -686,6 +686,52 @@ Both refusals happen **before** the token table is touched, so a delivery this
 driver will not settle **stays settleable**: a caller told "unsupported" has to
 be able to do something else with it.
 
+### A Classic delivery of an AMQP 1.0 publication
+
+Publishing through [the AMQP 1.0 driver](activemq.md) and consuming here, for a
+selector, is a deployment this page points at, and Classic treats such a
+message differently from one published over STOMP in two ways.
+
+**Classic hands over the encoded AMQP message, and the driver reads the payload
+out of it.** Classic stores an AMQP 1.0 publication as it arrived and sends a
+STOMP subscriber the whole encoded message as the frame's body, marked
+`JMS_AMQP_NATIVE: true`; it copies the application properties into frame
+headers. The driver reads the body out of the data sections, or an amqp-value
+that holds a binary, a string or a null, as the AMQP 1.0 driver would, and keeps
+the headers. A marked body it cannot carry, an amqp-sequence or an amqp-value of
+another type, is undecodable and goes where any undecodable delivery goes (see
+the consume path above). Up to v1.1.4 the encoded message was the body,
+measured on 6.2.0 as 33 bytes for a publication of the 9 bytes `from-amqp`, and
+the marker was filtered, so nothing said so. Artemis converts such a message
+itself. `Message.ID` stays empty on such a delivery, as on any delivery here
+that does not carry this driver's own `x-iqmq-id`, and Classic's markers
+`JMS_AMQP_HEADER` and `JMS_AMQP_PROPERTIES` reach you as headers.
+
+**Classic cannot settle one that has a message-id at all; it can only be
+requeued.** Classic stores an AMQP 1.0 publication under an identifier of its
+own and keeps the producer's message-id only as text, which it hands a STOMP
+subscriber as `message-id: ID:` and the id. Its `ACK` and `NACK` name the
+message by that text: Classic parses it back into one of its own identifiers and
+looks that up among the subscription's deliveries. An id that does not parse
+makes it throw NumberFormatException and close the connection; one that does
+parses to an identifier it never stored, and Classic answers ERROR "Unexpected
+ACK received", on which go-stomp closes the connection. Neither applies the
+frame. Measured on 6.2.0, through `drivers/activemq`, with every `Ack` answered
+nil: `Message.ID` "order-17" came back 4,264 times in 10 s, and "a:1:2:3",
+"ID:a:1:2:3" and "ID:host-1-2-3:1:1:1:7", the last in Classic's own form, about
+3,600 times in 6 s each, with the acknowledgements of other deliveries written
+after it on that connection lost too. So on Classic an `Ack`, a
+`Nack(NackDrop())` and a `Nack(NackDeadLetter())` of an AMQP 1.0 publication
+that carries a message-id, or of any delivery whose `message-id` Classic cannot
+parse, are refused with `ErrUnsupported` before any frame, and settle nothing;
+the delivery holds its prefetch slot until a requeue, which writes no `ACK` or
+`NACK`, or the end of the connection gives it back. An undecodable one is left
+unacknowledged rather than copied to `Config.DeadLetterTopic`, which would
+repeat on every redelivery. Such a message can be consumed with the AMQP 1.0
+driver. Published with no `Message.ID`, it carries Classic's own identifier and
+a STOMP consumer settles it as any other. Measured with the image's default
+`native` AMQP transformer. Artemis does not parse the id.
+
 ### What a requeue costs
 
 `FeatureNack` is **`EmulatedDurable` at subscription scope**, and every word of
@@ -1016,13 +1062,13 @@ carried as one of yours:
 
 | Names | Why | Use instead |
 |---|---|---|
-| STOMP's frame headers: `destination`, `destination-type`, `content-type`, `content-length`, `receipt`, `receipt-id`, `message-id`, `subscription`, `ack`, `redelivered`, `priority`, `expires`, `persistent`, `timestamp`, `reply-to`, `correlation-id`, `selector`, `transaction` | the frame's own. Measured: Artemis routed a message with `destination-type: ANYCAST` past every subscription of a fan-out topic, and `transaction: tx1` was receipted and never delivered on Artemis and closed the connection on Classic | the message's own fields: `Properties.ContentType`, `CorrelationID` and `ReplyTo`, `PublishOptions.Priority`, `TTL` and `Delay`, and `stomp.AddressQueue` for the routing type |
+| STOMP's frame headers: `destination`, `destination-type`, `content-type`, `content-length`, `receipt`, `receipt-id`, `message-id`, `subscription`, `ack`, `redelivered`, `priority`, `expires`, `persistent`, `timestamp`, `reply-to`, `correlation-id`, `selector`, `transaction`, and `original-destination` | the frame's own. Measured: Artemis routed a message with `destination-type: ANYCAST` past every subscription of a fan-out topic, and `transaction: tx1` was receipted and never delivered on Artemis and closed the connection on Classic. Classic writes `original-destination`, the topic a message was published to, on a delivery from a virtual topic's consumer queue, and up to v1.1.4 it reached you as a header nobody set | the message's own fields: `Properties.ContentType`, `CorrelationID` and `ReplyTo`, `PublishOptions.Priority`, `TTL` and `Delay`, and `stomp.AddressQueue` for the routing type |
 | every name that begins with `AMQ_SCHEDULED_`, and `scheduledJobId` | Classic's scheduler: `AMQ_SCHEDULED_REPEAT: 3` with `AMQ_SCHEDULED_PERIOD: 200` delivered one publication four times, and `AMQ_SCHEDULED_CRON` held one back until its schedule | `PublishOptions.Delay` or `DeliverAt` |
 | `JMSExpiration` | Classic sets the message's expiry from it, and `1` expired a message on arrival | `PublishOptions.TTL` |
 | `JMSXDeliveryCount`, `JMSRedelivered` | Classic sets the delivery count and the redelivered flag from them: `JMSXDeliveryCount: 5` arrived as attempt 5, redelivered, on its first delivery, and `JMSRedelivered: true` as attempt 2, so a runner counted the message exhausted at its first failure | nothing: the attempt is the broker's to count |
 | `JMSXGroupID` | this driver's own header for the message key | `Message.Key` |
 | every name that begins with `_AMQ_` | Artemis's own, `_AMQ_DUPL_ID` its de-duplication ID among them | `PublishOptions.DedupKey` |
-| `JMS_AMQP_NATIVE` | tells Classic the body is an encoded AMQP 1.0 message: a plain body with it failed every AMQP 1.0 consumer of the subscription | nothing: it is Classic's |
+| `JMS_AMQP_NATIVE` | tells Classic the body is an encoded AMQP 1.0 message: a plain body with it failed every AMQP 1.0 consumer of the subscription. On a delivery it marks an AMQP 1.0 publication, whose payload the driver reads out (see [A Classic delivery of an AMQP 1.0 publication](#a-classic-delivery-of-an-amqp-10-publication)) | nothing: it is Classic's |
 
 **Some JMS headers are held to the values Classic can read.** Classic sets the
 JMS field a SEND frame header is named after, and answers a value it cannot
@@ -1569,6 +1615,10 @@ itself, which was observed once against Artemis and not characterised further.
   `_AMQ_DUPL_ID` header. `FeatureIdempotentPublish` is withdrawn on **both**:
   neither broker has a producer epoch or a sequence number, so a retried
   publication is a **second message**.
+- **A partition is refused on both**, with `ErrUnsupported` before any I/O, as
+  `drivers/activemq` refuses it: neither broker has partitions, and the message
+  key travels as the `JMSXGroupID` message group. Up to v1.1.4 the SEND went out
+  and the partition was dropped without a word.
 - **`Backend.Native()` is the `*gostomp.Conn`**, which is the escape hatch. A
   caller that reaches for it owns what it does with it.
 - **Two scenarios must not share a topic on Artemis**, because the derived queue

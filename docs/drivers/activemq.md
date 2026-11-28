@@ -415,6 +415,40 @@ own message annotations: a caller's header under it belongs in the
 reserved `x-iqmq-` prefix is the driver's own, and a caller's header under it is
 refused rather than shadowed.
 
+**Some names are the brokers'**, and a header under one is not carried as one
+of yours:
+
+| Names | Why | Use instead |
+|---|---|---|
+| every name that begins with `AMQ_SCHEDULED_`, and `scheduledJobId` | Classic's scheduler: `AMQ_SCHEDULED_REPEAT: 3` with `AMQ_SCHEDULED_PERIOD: 200` delivered one publication four times, `AMQ_SCHEDULED_CRON` held one back until its schedule, a `scheduledJobId` made it skip this driver's own delay, and Classic hands back the `AMQ_SCHEDULED_DELAY` of a message this driver delayed | `PublishOptions.Delay` or `DeliverAt` |
+| `JMSExpiration` | Classic sets the message's expiry from it: measured, `JMSExpiration: 1` expired a message on arrival | `PublishOptions.TTL` |
+| `JMSXDeliveryCount`, `JMSRedelivered` | Classic sets the delivery count and the redelivered flag from them: `JMSXDeliveryCount: 5` arrived as attempt 5, redelivered, on its first delivery, `JMSRedelivered: true` as attempt 2, and Classic hands the count back, so a dead-letter copy started at attempt 5 again | nothing: the attempt is the broker's to count |
+| `JMSDeliveryMode` | Classic sets the delivery mode from it: a message published with `JMSDeliveryMode: 1` under `ConfirmDurable` was accepted and lost when the broker restarted | `Config.NonDurable` |
+| `JMSXGroupSeq` | a message published with `JMSXGroupSeq: abc` made Artemis remove every STOMP consumer it was delivered to ("AMQ222151: removing consumer which did not handle a message"), and it stayed undelivered there | the `iqmq-amqp-group-sequence` header, which is AMQP's `group-sequence` |
+| `_AMQ_DUPL_ID` | Artemis's de-duplication ID: a caller's made Artemis discard a different message that carried the same value, and Artemis hands back the one this driver wrote for a `PublishOptions.DedupKey` | `PublishOptions.DedupKey` |
+| `x-opt-delivery-delay`, `x-opt-delivery-time`, `x-opt-routing-type`, and every name that begins with `x-opt-jms-` | the Artemis annotations the broker reads: it hands back the delay of a message this driver delayed, and the `x-opt-jms-dest` and `x-opt-jms-msg-type` of a JMS producer's message, and refused a copy of that message whose `x-opt-jms-dest` had become text ("class java.lang.String cannot be cast to class java.lang.Number"). It refused a publication with a header `x-opt-routing-type` the same way, at the broker, as `CodeUnknown`, under `MetadataAdaptive` as well, up to v1.1.4 | `PublishOptions.Delay` or `DeliverAt`; a topic's routing type is the driver's |
+
+A header under a reserved name is refused **before any I/O** with
+`InvalidArgument` under `MetadataNativeStrict`. `MetadataPortableEnvelope` and
+`MetadataAdaptive` carry it in the envelope, where no broker reads it, and it
+comes back as it went out; `MetadataLenientDrop` drops it and counts it. A
+delivery's own application property or annotation under one of these names is
+left out of the message, in every mode, so a forwarder, or the runner's
+dead-letter copy, does not publish it again.
+
+Every other name is carried as it was before, both ways. Measured for what
+each product did with it (the delivery's key, identifiers, attempt and
+redelivered flag, its arrival, and whether it survived a restart), and not only
+for whether it came back: `JMSType`, `JMSCorrelationID`, `JMSReplyTo`,
+`JMSTimestamp`, `JMSPriority`, `JMSXGroupID`, `JMSXUserID`, a vendor's `JMS_`
+properties, `JMS_AMQP_NATIVE` and Artemis's other `_AMQ_` names changed nothing
+on either product, so they travel as application properties, and every other
+`x-opt-` header is still an annotation of yours. The STOMP
+driver reserves more, because more is read off a STOMP frame
+([activemq-stomp.md](activemq-stomp.md#reserved-names)). Up to v1.1.4 this
+driver reserved none of them. Measured on apache/activemq-classic:6.2.0 with
+its scheduler on and apache/activemq-artemis:2.44.0-alpine.
+
 **The limits, and why none is advertised:**
 
 | Limit | Advertised | Why |
@@ -890,6 +924,17 @@ requeue is a subscription reset whose cost falls on *every* delivery the consume
 was holding. A caller who nacks often, or who holds a deep prefetch, wants this
 driver and not that one. [activemq-stomp.md](activemq-stomp.md) states the whole
 finding first, because it is the one a reader most needs.
+
+Publishing through this driver to Classic and consuming over STOMP has one
+condition of its own: a message published with a `Message.ID` cannot be
+acknowledged or rejected over STOMP on Classic, only requeued. `Message.ID` is
+the AMQP message-id, Classic stores the message under an identifier of its own
+and keeps that id only as text, and its STOMP `ACK` and `NACK` name the message
+by the text, which never finds it. The STOMP driver refuses such a settlement
+rather than write a frame Classic answers with an ERROR or by closing the
+connection ([activemq-stomp.md](activemq-stomp.md#a-classic-delivery-of-an-amqp-10-publication)).
+A message published with no `Message.ID` carries Classic's own identifier and is
+settled over STOMP as any other.
 
 What criterion does **not** decide from a benchmark is the second
 term, perf. The benchmark measures the cost of the **property mapping**

@@ -1523,6 +1523,11 @@ func (s *sink) checkOptions(o *mq.PublishOptions) error {
 		// idempotent.
 		return errNoDeduplication
 	}
+	if o.PartitionSet {
+		// A queue has no partitions. The partition used to be dropped
+		// without a word (TestAPartitionIsRefusedBeforeAnyIO).
+		return errNoPartition
+	}
 	return nil
 }
 

@@ -3,6 +3,8 @@ package rabbitmq_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"regexp"
@@ -1573,6 +1575,242 @@ func TestACallersCCOrBCCHeaderIsRefusedBeforeAnyIOOnABroker(t *testing.T) {
 		if err := d.Ack(); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// ccPublication declares a queue of its own on the broker and publishes one
+// native message to the subscription's exchange with a valid sender-selected
+// distribution header naming that queue, as a native producer may. No queue
+// is bound to the exchange under the CC key, so the queue receives nothing
+// from the publication itself. depth reads how many messages the queue holds.
+func ccPublication(t *testing.T, cfg rq.Config, names rabbit.Names, body string) (depth func() int) {
+	t.Helper()
+	raw := rawChannel(t, cfg)
+	audit := cfg.Prefix + "audit"
+	if _, err := raw.QueueDeclare(audit, true, false, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ch := rawChannel(t, cfg)
+		_, _ = ch.QueuePurge(names.Queue, false)
+		_, _ = ch.QueueDelete(audit, false, false, false)
+	})
+	if err := raw.Publish(names.Exchange, names.RoutingKey, false, false, amqp.Publishing{
+		Headers: amqp.Table{"CC": []any{audit}},
+		Body:    []byte(body),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return func() int {
+		q, err := raw.QueueDeclarePassive(audit, true, false, false, false, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return q.Messages
+	}
+}
+
+// TestADelayedNackDoesNotRouteTheCCHeaderAgainOnABroker is
+// TestAParkedCopyLeavesTheOriginalRoutingHeadersOut on RabbitMQ: a delayed
+// nack re-published the delivery's header table, `CC` included, and RabbitMQ
+// routed the parked copy to the CC key on the default exchange, so every
+// delayed nack put one more copy of the message in the queue the key names.
+func TestADelayedNackDoesNotRouteTheCCHeaderAgainOnABroker(t *testing.T) {
+	cfg := brokerConfig(t)
+	cfg.DelayKind = delay.TTLDLX
+	cl, b := openSubscription(t, cfg, true)
+	names, err := b.Names("orders", "workers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dropSubscription(t, cfg, names) })
+	cons := consumeOn(t, cl, "orders", "workers")
+	depth := ccPublication(t, cfg, names, "cc")
+	d := receiveOne(t, cons)
+	if n := depth(); string(d.Body) != "cc" || n != 0 {
+		t.Fatalf("control: the delivery is %q and the CC queue holds %d, want \"cc\" and 0", d.Body, n)
+	}
+	if err := d.Nack(mq.NackDelay(time.Second)); err != nil {
+		t.Fatalf("NackDelay: %v", err)
+	}
+	back := receiveOne(t, cons)
+	if string(back.Body) != "cc" {
+		t.Errorf("the redelivery is %q, want \"cc\"", back.Body)
+	}
+	if err := back.Ack(); err != nil {
+		t.Fatal(err)
+	}
+	if n := depth(); n != 0 {
+		t.Errorf("the delayed nack put %d copies of the message in the queue its CC header names, want 0", n)
+	}
+}
+
+// TestAnUndecodableDeliveryDoesNotFloodTheCCQueueOnABroker: a consumer that
+// cannot map a delivery moves it to the back of its own queue, a
+// re-publication with the delivery's header table, and RabbitMQ routed every
+// round of that circulation to the CC key as well, about 500 copies a second
+// in the queue the key names from one publication.
+func TestAnUndecodableDeliveryDoesNotFloodTheCCQueueOnABroker(t *testing.T) {
+	cfg := brokerConfig(t)
+	cl, b := openSubscription(t, cfg, true)
+	names, err := b.Names("orders", "workers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dropSubscription(t, cfg, names) })
+	// A consumer that reads every message as an envelope cannot map a
+	// native one.
+	cons := consumeOnWith(t, cl, "orders", "workers", func(c *mq.ConsumerConfig) {
+		c.Metadata = mq.MetadataPortableEnvelope
+	})
+	depth := ccPublication(t, cfg, names, "not an envelope")
+	ctx, cancel := contextWithTimeout(t, 2*time.Second)
+	defer cancel()
+	n, _ := cons.Receive(ctx, make([]mq.Delivery, 1))
+	if n != 0 {
+		t.Fatalf("Receive handed over %d deliveries, want none: the consumer cannot map the message", n)
+	}
+	if got := depth(); got != 0 {
+		t.Errorf("one native message with a CC header put %d copies in the queue the header names within 2 s, want 0", got)
+	}
+}
+
+// TestOpenRidesOutAVhostConnectionLimitOnABroker is TestOpenDialsAgainWhatMayPass
+// on RabbitMQ: a vhost at its connection limit, which RabbitMQ refuses with 530
+// NOT_ALLOWED at `connection.open`, lifted 2 s later. Round 1 of the re11-1 fix
+// read the 530 as a refusal for good and failed Open after 5 ms; v1.1.4 opened
+// once the limit was lifted, about 3 s in, and so does this (review 12, B2).
+func TestOpenRidesOutAVhostConnectionLimitOnABroker(t *testing.T) {
+	cfg := brokerConfig(t)
+	container := os.Getenv("IQMQ_RABBITMQ_CONTAINER")
+	if container == "" {
+		t.Skip("set IQMQ_RABBITMQ_CONTAINER to the broker's docker container, to set a vhost limit with rabbitmqctl")
+	}
+	cfg.Vhost = strings.TrimSuffix(cfg.Prefix, ".") + "-limited"
+	cfg.ReconnectBase, cfg.ReconnectMax = 50*time.Millisecond, 200*time.Millisecond
+	rabbitmqctl(t, container, "add_vhost", cfg.Vhost)
+	t.Cleanup(func() { rabbitmqctl(t, container, "delete_vhost", cfg.Vhost) })
+	rabbitmqctl(t, container, "set_permissions", "-p", cfg.Vhost, cfg.Username, ".*", ".*", ".*")
+	rabbitmqctl(t, container, "set_vhost_limits", "-p", cfg.Vhost, `{"max-connections": 0}`)
+	var lift sync.WaitGroup
+	var liftErr error
+	lift.Go(func() {
+		time.Sleep(2 * time.Second)
+		liftErr = exec.Command("docker", "exec", container, "rabbitmqctl", "clear_vhost_limits", "-p", cfg.Vhost).Run()
+	})
+	ctx, cancel := contextWithTimeout(t, 20*time.Second)
+	defer cancel()
+	start := time.Now()
+	cl, err := rq.Open(ctx, cfg)
+	lift.Wait()
+	if liftErr != nil {
+		t.Fatalf("lifting the limit: %v", liftErr)
+	}
+	if err != nil {
+		t.Fatalf("Open = %v (code %v) after %v, want it open once the limit is lifted", err, mq.CodeOf(err),
+			time.Since(start).Round(time.Millisecond))
+	}
+	_ = cl.Close()
+	if took := time.Since(start); took < 2*time.Second {
+		t.Errorf("Open returned after %v, before the limit was lifted: the limit did not apply, so this proves nothing", took)
+	}
+}
+
+// TestOpenRidesOutADroppedHandshakeOnABroker is a connection lost during login:
+// a proxy in front of the broker drops the first connection after the client's
+// `connection.start-ok`, before the broker answers, and lets every later one
+// through. amqp091 reports that as ErrCredentials, the failure it reports for
+// a wrong password too, because RabbitMQ answers one by closing the socket.
+// Round 1 of the re11-1 fix stopped there and reported a wrong password; v1.1.4
+// opened on the second connection, and so does this (review 12, B2).
+func TestOpenRidesOutADroppedHandshakeOnABroker(t *testing.T) {
+	cfg := brokerConfig(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upstream := cfg.Addrs[0]
+	var conns atomic.Int64
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			first := conns.Add(1) == 1
+			wg.Go(func() { relay(c, upstream, first) })
+		}
+	})
+	cfg.Addrs = []string{ln.Addr().String()}
+	cfg.ReconnectBase, cfg.ReconnectMax = 50*time.Millisecond, 200*time.Millisecond
+	ctx, cancel := contextWithTimeout(t, 15*time.Second)
+	defer cancel()
+	cl, err := rq.Open(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Open = %v (code %v) after %d connections, want it open on the second", err, mq.CodeOf(err), conns.Load())
+	}
+	_ = cl.Close()
+	if n := conns.Load(); n < 2 {
+		t.Errorf("Open used %d connections: the first was not dropped, so this proves nothing", n)
+	}
+}
+
+// relay carries c to and from upstream until either side closes. With drop,
+// it passes the protocol header and the broker's replies, and closes both
+// sockets as soon as the client's next frame, its `connection.start-ok`,
+// arrives.
+func relay(c net.Conn, upstream string, drop bool) {
+	defer func() { _ = c.Close() }()
+	up, err := net.Dial("tcp", upstream)
+	if err != nil {
+		return
+	}
+	defer func() { _ = up.Close() }()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	if drop {
+		hdr := make([]byte, 8)
+		if _, err := io.ReadFull(c, hdr); err != nil {
+			return
+		}
+		if _, err := up.Write(hdr); err != nil {
+			return
+		}
+		wg.Go(func() { _, _ = io.Copy(c, up) })
+		_, _ = c.Read(make([]byte, 1))
+		_ = up.Close()
+		_ = c.Close()
+		return
+	}
+	wg.Go(func() {
+		_, _ = io.Copy(up, c)
+		_ = up.Close()
+	})
+	_, _ = io.Copy(c, up)
+	_ = c.Close()
+}
+
+// TestOpenReportsAWrongPasswordAtItsDeadlineOnABroker is a wrong password on
+// RabbitMQ, which closes the socket about 3 s after the client's
+// `connection.start-ok` rather than say why: Open dials it again until its
+// context ends and reports the context's error with the last dial's failure,
+// which it used to drop.
+func TestOpenReportsAWrongPasswordAtItsDeadlineOnABroker(t *testing.T) {
+	cfg := brokerConfig(t)
+	cfg.Password = dsn.Secret("not-the-password")
+	ctx, cancel := contextWithTimeout(t, 5*time.Second)
+	defer cancel()
+	cl, err := rq.Open(ctx, cfg)
+	if cl != nil {
+		_ = cl.Close()
+	}
+	if mq.CodeOf(err) != mq.CodeDeadlineExceeded || !strings.Contains(err.Error(), "username or password not allowed") {
+		t.Fatalf("Open = %v (code %v), want DeadlineExceeded naming the refused login", err, mq.CodeOf(err))
 	}
 }
 

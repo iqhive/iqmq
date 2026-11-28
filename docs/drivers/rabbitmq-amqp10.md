@@ -210,7 +210,70 @@ than leaving it to a broker's reading of a requeue.
 | `Nack` (drop) | `rejected` | AMQP 1.0 has no destroy outcome, so on a queue with a dead-letter exchange a dropped message reaches `<queue>.dlq` rather than being destroyed. The safe direction, stated rather than hidden |
 | `Nack` (dead-letter) | `rejected` | needs `Config.DeadLetter`; without it the action is refused with `ErrUnsupported` and settles nothing, rather than rejecting the message into nowhere |
 | `Extend` | — | there is no frame for it; `FeatureExtendLease` is unsupported. The lease each delivery reports is the broker's consumer timeout (`Config.ConsumerTimeout`), which nothing moves |
-| a delivery this driver could not decode | `modified{undeliverable-here}` | so that it goes back to the queue without this link being handed it again |
+| a delivery this driver could not decode | a copy to the back of the queue, then `accepted`; with `Config.DeadLetter`, `rejected` | see below |
+
+**A delivery the consumer cannot decode is moved to the back of its queue.**
+That covers a body iqmq has no field for, such as an amqp-value holding a map
+or a number from a JMS client, and, under `MetadataPortableEnvelope`, a plain
+message. The driver publishes a copy to the queue's own address, waits for
+the broker to accept it and then accepts the original, so nothing is destroyed
+and the messages behind it keep arriving. The move runs beside the consumer's
+`Receive`, not under its context, so a short poll does not leave the message
+in the queue twice. With `Config.DeadLetter` the delivery is rejected instead,
+and the queue's dead-letter exchange takes it. `Source.Undecodable` counts
+both.
+
+The copy leaves out the `x-cc` annotation, the more routing keys the
+original's producer chose: an AMQP 1.0 producer's, or the `CC` header of an
+AMQP 0-9-1 one, which RabbitMQ hands this consumer as `x-cc`. RabbitMQ routes a
+copy that keeps it to those keys again, on the default exchange, so one
+undecodable message put about 1,600 copies a second in the queue a key names
+(measured on 4.3.5, with an early build of this move that kept it).
+
+The copy is a new queue entry, so a quorum queue's delivery limit never sees
+it come round: it circulates until a dead-letter route or an operator takes
+it, as it does through `drivers/rabbitmq`. On a queue with nothing else in it,
+it goes round at broker round-trip speed, which costs CPU on both sides and,
+on a quorum queue, a replicated write per round (about 570 rounds a second,
+measured on 4.3.5). A consumer that closes while a move is on its way waits
+for it, and a client closed under one can leave one extra copy behind.
+
+**Moving it takes publish access to the queue.** A consumer whose user may
+read the queue and not write to it is refused the move. That refusal is final
+for the consumer: the delivery, and every later one it cannot decode, is
+settled `modified{undeliverable-here}`, which RabbitMQ reads as a rejection,
+so the queue's dead-letter exchange takes it or, with none, the broker drops
+it. The consumer then carries on with the messages behind it, and the shared
+core's `Backend.Stats().MovesAbandoned` counts each one.
+
+A copy the broker rejects for another reason is not final, because the reason
+can pass: a queue at its `max-length` with `overflow: reject-publish` rejects
+the copy as `amqp:resource-limit-exceeded` until it has room. The original
+comes back with its attempt counted, `Undecodable` counts the round, and the
+move is tried again on the next round. A move that fails for any other
+reason, a link that went, gives the original back the same way.
+
+**A delivery whose move keeps failing is given back 20 times, then dropped or
+dead-lettered.** The bound is the delivery's own `delivery-count`, which
+RabbitMQ raises on classic and quorum queues alike, and 20 is a quorum
+queue's default delivery limit, so the two end such a delivery at the same
+count. The next failed move settles it `modified{undeliverable-here}`, so the
+queue's dead-letter exchange takes it or, with none, the broker drops it, as
+v1.1.4 did at once; the core's `Backend.Stats().MovesAbandoned` counts it, and
+the consumer goes on
+moving the others. Without the bound a classic queue at its `max-length` under
+`Prefetch: 1` stalled the consumer for good: taking the delivery freed the
+place a publisher filled, the copy was rejected, and the delivery came back to
+the head as the only one the consumer got (about 2,700 rejected moves a
+second, measured on 4.3.5). A copy the broker accepts starts at a count of 0.
+
+No disposition does better on RabbitMQ 4 (measured on 4.3.5, classic and
+quorum queues): `modified` with `undeliverable-here` is a rejection, which
+dead-letters the message or, with no dead-letter exchange, drops it, and
+`released` or a plain `modified` puts it back at the head of the queue, where
+this consumer gets it again at once and, under `Prefetch: 1`, nothing else.
+Up to v1.1.4 the driver sent `modified{undeliverable-here}`, and this page
+said the message went back to the queue.
 
 A settlement the driver cannot perform is refused **before** the delivery's
 slot moves, which is the specification's "returns `ErrUnsupported` and settles nothing": a
@@ -328,6 +391,20 @@ rather than an advertised limit. Up to v1.1.2 the profile advertised it as
 `MaxHeaderBytes` = 255, which the shared core enforces on the whole set, so a
 message with more than 255 bytes of headers, a trace context and a baggage
 header for example, was refused with `MessageTooLarge`.
+
+**`CC` and `BCC` are not carried natively either.** RabbitMQ reads them, spelt
+so, on an AMQP 0-9-1 publication as more routing keys, and only as an array of
+them. A header of yours under either name went out as an application property,
+and RabbitMQ handed a `drivers/rabbitmq` consumer of the same queue a string
+header `CC`. That consumer's delayed nack re-published it, which RabbitMQ
+refused with 406: the consumer lost its channel and the nack reported
+`SettlementUnknown`, on every delayed nack of the message. So this profile
+treats them as the other one does: refused before any I/O with
+`InvalidArgument` under `MetadataNativeStrict`, carried in the envelope under
+`MetadataAdaptive` and `MetadataPortableEnvelope`, and dropped and counted
+under `MetadataLenientDrop`. A delivery's own application property under either
+name is left out of the message. A `cc` header is an ordinary one. Up to v1.1.4
+both were carried.
 
 ## Reconnect
 

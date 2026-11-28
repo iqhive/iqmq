@@ -57,7 +57,30 @@ func (b *Backend) start(ctx context.Context, own driverkit.Ownership) error {
 	// is starting up when a process starts up is the common case, and a
 	// driver whose first dial did not retry would make every deployment's
 	// start order load-bearing.
-	if err := rc.Connect(ctx); err != nil {
+	//
+	// It stops early only at a refusal the broker sent that every attempt
+	// would meet again ([refusedForGood]): a dial that meets one cancels the
+	// loop's context with the refusal as its cause, and that cause is what
+	// Open reports, as the STOMP driver does
+	// (TestOpenStopsAtARefusalTheBrokerSent). Every other failure is dialled
+	// again, because it can pass or cannot be told from one that can
+	// (TestOpenDialsAgainWhatMayPass). When the caller's context ends first,
+	// Open reports the context's error with the last dial's failure in its
+	// text, which used to be dropped (TestOpenReportsItsLastDialFailure).
+	dctx, refuse := context.WithCancelCause(ctx)
+	b.openRefused, b.openFailed = refuse, nil
+	err = rc.Connect(dctx)
+	b.openRefused = nil
+	refused, last := context.Cause(dctx), b.openFailed
+	refuse(nil)
+	if err != nil {
+		switch {
+		case refused != nil && ctx.Err() == nil:
+			err = refused
+		case ctx.Err() != nil && last != nil:
+			//nolint:errorlint // the context decides the code; the dial failure is only its text
+			err = fmt.Errorf("%w (the last dial failed: %v)", err, last)
+		}
 		b.health.Degraded(err)
 		return b.errs.MapNet(mq.OpOpen, "", "", err, false)
 	}
@@ -175,6 +198,9 @@ func (b *Backend) start(ctx context.Context, own driverkit.Ownership) error {
 // tag this client has handed out, and the driver has to bump its own
 // generation at exactly that moment or a settlement for an old delivery lands
 // on whatever took its tag.
+//
+// While Open waits, a dial refused for good ends Open's loop, and any other
+// failure is recorded for Open to report ([Backend.openRefused]).
 func (b *Backend) redial(ctx context.Context) (err error) {
 	cn, err := b.dial.Dial(ctx, b.cfg.urls(), client.DialConfig{
 		Vhost:      b.cfg.Vhost,
@@ -186,6 +212,13 @@ func (b *Backend) redial(ctx context.Context) (err error) {
 		Properties: b.clientProperties(),
 	})
 	if err != nil {
+		if b.openRefused != nil {
+			if refusedForGood(err) {
+				b.openRefused(err)
+			} else if ctx.Err() == nil {
+				b.openFailed = err
+			}
+		}
 		return err
 	}
 
@@ -316,6 +349,29 @@ func (b *Backend) redial(ctx context.Context) (err error) {
 		}
 	}
 	return nil
+}
+
+// refusedForGood reports whether a dial failure is a refusal the broker sent
+// that every later attempt would meet again: none of the client's SASL
+// mechanisms in the broker's `connection.start` (amqp091's ErrSASL), or a
+// `connection.close` with 403 ACCESS_REFUSED during the handshake.
+//
+// Nothing else is, measured on RabbitMQ 4.3.5 with amqp091 v1.16. RabbitMQ
+// answers a wrong user name or password by closing the socket, about 3 s
+// later, unless the client asks for a close frame (authentication_failure_close),
+// and amqp091 does not ask, so that is the library's ErrCredentials fallback,
+// which a connection dropped during login is as well; ErrVhost is the same
+// fallback one step later. And RabbitMQ answers `connection.open` with 530
+// NOT_ALLOWED for a vhost the user may not use or that does not exist, and
+// also for a vhost or user at its connection limit and a vhost that is down,
+// which pass: v1.1.4 opened 3 s after a vhost's connection limit was lifted
+// (TestOpenRidesOutAVhostConnectionLimitOnABroker).
+func refusedForGood(err error) bool {
+	if errors.Is(err, amqp.ErrSASL) {
+		return true
+	}
+	var e *amqp.Error
+	return errors.As(err, &e) && e.Server && e.Code == amqp.AccessRefused
 }
 
 // restoreHandle runs attach, the re-attach of one handle on cn, the connection

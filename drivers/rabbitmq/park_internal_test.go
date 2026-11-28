@@ -217,6 +217,41 @@ func TestAParkedCopyCarriesItsTTLPastTheDelay(t *testing.T) {
 	}
 }
 
+// TestAParkedCopyLeavesTheOriginalRoutingHeadersOut holds [parkHeaders] to the
+// sender-selected distribution headers. A native producer's `CC` is a valid
+// array of routing keys, which RabbitMQ keeps on the delivery, and a copy that
+// carried it was routed to those keys again on the default exchange: each
+// delayed nack put one more copy in the queue the key names, and an
+// undecodable delivery's move to the back of its queue flooded it. An AMQP 1.0
+// publisher's `CC` arrives as a longstr, and a copy that carried it was
+// refused with 406, which cost the consumer its channel.
+func TestAParkedCopyLeavesTheOriginalRoutingHeadersOut(t *testing.T) {
+	src := amqp.Table{
+		"CC":                []any{"audit"},
+		"BCC":               "audit",
+		"cc":                []byte("kept"),
+		DeliveryCountHeader: int64(2),
+	}
+	for _, plan := range []*delay.Plan{
+		{Declare: &delay.QueueDecl{Name: "q.delay.3200", TTLMillis: 3200}, Granted: 3200 * time.Millisecond},
+		{Header: delay.DelayHeader, HeaderMillis: 3000, Exchange: "orders.delayed.direct"},
+		{RoutingKey: "q"},
+	} {
+		out := parkHeaders(src, plan, 3)
+		for _, k := range []string{"CC", "BCC", DeliveryCountHeader} {
+			if v, ok := out[k]; ok {
+				t.Errorf("plan %+v: the parked copy carries %s = %v, which belongs to the original publication", plan, k, v)
+			}
+		}
+		if v, ok := out["cc"]; !ok || string(v.([]byte)) != "kept" {
+			t.Errorf("plan %+v: the caller's header cc = %v (carried %v), want it kept", plan, v, ok)
+		}
+		if _, ok := src["CC"]; !ok {
+			t.Fatal("parkHeaders edited the delivery's own table")
+		}
+	}
+}
+
 // TestOnlyTheLatestDeadLetteringDecidesWhetherACopyIsBackFromADelay holds
 // [expiredFromDelay] to the `x-death` entry it reads: the first, which is the
 // latest, and only an expiry from one of the queue's own delay queues.

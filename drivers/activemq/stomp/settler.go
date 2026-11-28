@@ -3,6 +3,8 @@ package stomp
 import (
 	"context"
 	"errors"
+	"strconv"
+	"strings"
 	"time"
 
 	gostomp "github.com/go-stomp/stomp/v3"
@@ -63,6 +65,9 @@ var _ mq.Settler = (*settler)(nil)
 
 // Ack acknowledges the delivery.
 func (s *settler) Ack(ctx context.Context, d *mq.DriverDelivery) error {
+	if err := s.refuseUnsettleable(d, mq.OpAck); err != nil {
+		return err
+	}
 	h, err := s.begin(d)
 	if err != nil {
 		return err
@@ -81,6 +86,13 @@ func (s *settler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptio
 	}
 	if o.Action == mq.NackActionDeadLetter && !s.canDeadLetter() {
 		return s.src.b.errs.Map(mq.OpNack, s.src.topic, s.src.sub, errNoDeadLetterRoute)
+	}
+	if o.Action != mq.NackActionRequeue {
+		// A drop is a NACK and a dead-letter ends in an ACK or a NACK, after
+		// its copy: refused before the copy, so none is published.
+		if err := s.refuseUnsettleable(d, mq.OpNack); err != nil {
+			return err
+		}
 	}
 	h, err := s.begin(d)
 	if err != nil {
@@ -117,6 +129,98 @@ func (s *settler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptio
 		return s.deadLetter(ctx, d, h, o)
 	}
 	return s.src.b.errs.Map(mq.OpNack, s.src.topic, s.src.sub, mq.ErrUnsupported)
+}
+
+// refuseUnsettleable refuses, before the delivery's slot moves, a settlement
+// Classic would not apply ([classicRefuses]), so the delivery stays settleable
+// and a requeue, a subscription reset that names no message, still works.
+// Every other delivery passes.
+//
+// Classic applied no such frame, and the message came back for good while
+// every Ack answered nil. Measured on 6.2.0, for an AMQP 1.0 publication through
+// drivers/activemq: with Message.ID "order-17" Classic logged
+// NumberFormatException and closed the connection, 4,264 deliveries in 10 s;
+// with "a:1:2:3", "ID:a:1:2:3" or "ID:host-1-2-3:1:1:1:7" it answered ERROR
+// "Unexpected ACK received", which go-stomp answers by closing the connection,
+// about 3,600 deliveries in 6 s each. Acknowledgements of other deliveries
+// written after it on that connection were lost as well.
+func (s *settler) refuseUnsettleable(d *mq.DriverDelivery, op string) error {
+	if d == nil {
+		return nil
+	}
+	if m, ok := d.Ref.(*gostomp.Message); !ok || !classicRefuses(s.src.b.cfg.Broker, m) {
+		return nil
+	}
+	return s.src.b.errs.Map(op, s.src.topic, s.src.sub, errClassicCannotSettle)
+}
+
+// classicRefuses reports whether broker is Classic and m a delivery it will not
+// let a STOMP consumer acknowledge or reject: an AMQP 1.0 publication that
+// carries a message-id of its producer's ([nativeMessageID]), or a delivery
+// whose `message-id` Classic cannot parse back ([classicSettleable]).
+//
+// Classic names the message in an ACK or a NACK by the `message-id` text,
+// parses it back into an identifier and looks that up among the subscription's
+// deliveries (activemq-stomp 6.2.0, StompSubscription.onStompMessageAck). Its
+// own identifiers come back to the stored message. An AMQP 1.0 producer's does
+// not: Classic stores such a message under an identifier of its own and keeps
+// the producer's only as the text, so a parse that succeeds finds nothing and
+// Classic answers ERROR "Unexpected ACK received", and one that fails throws.
+// Measured with the pinned image's default `native` transformer; an AMQP 1.0
+// publication with no message-id has Classic's own and settles as any other.
+func classicRefuses(broker activemq.Broker, m *gostomp.Message) bool {
+	if broker != activemq.Classic || m == nil || m.Header == nil {
+		return false
+	}
+	if !classicSettleable(m.Header.Get("message-id")) {
+		return true
+	}
+	return m.Header.Get(amqpNativeHeader) == "true" && nativeMessageID(m.Body)
+}
+
+// classicSettleable reports whether ActiveMQ Classic can parse a STOMP
+// `message-id` back into one of its own identifiers, which it does before it
+// applies an ACK or a NACK. It is necessary and not sufficient
+// ([classicRefuses]).
+//
+// The parse reads what follows the last `:` as the sequence, and the producer
+// and session numbers before it, when there is a `:` before each, with Java's
+// Long.parseLong (activemq-client 6.2.0's MessageId and ProducerId). A part
+// that fails throws, and Classic closes the connection. Classic's own
+// identifiers parse.
+//
+// The grammar is narrower than Java's where that is simpler (no non-ASCII
+// digits), which costs a refusal and never a connection.
+func classicSettleable(id string) bool {
+	rest, seq, ok := cutLast(id)
+	if !ok || !isJavaLong(seq) {
+		return false
+	}
+	for range 2 {
+		var n string
+		if rest, n, ok = cutLast(rest); !ok {
+			return true
+		}
+		if !isJavaLong(n) {
+			return false
+		}
+	}
+	return true
+}
+
+// cutLast cuts s around its last `:`, reporting whether it has one.
+func cutLast(s string) (before, after string, found bool) {
+	i := strings.LastIndexByte(s, ':')
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+1:], true
+}
+
+// isJavaLong reports whether Java's Long.parseLong reads v.
+func isJavaLong(v string) bool {
+	_, err := strconv.ParseInt(v, 10, 64)
+	return err == nil
 }
 
 // canDeadLetter reports whether this configuration has a dead-letter route.

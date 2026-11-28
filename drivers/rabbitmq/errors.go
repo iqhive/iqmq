@@ -333,6 +333,8 @@ var (
 		"iqmq/rabbitmq: ConfirmDurable needs durable quorum queues; a classic non-durable queue returns a publisher confirm once the broker holds the message in memory, which is not a durable boundary")
 	errNoDeduplication = errcode.New(errcode.Unsupported,
 		"iqmq/rabbitmq: RabbitMQ de-duplicates nothing, so a DedupKey would be accepted and ignored; use the core's own de-duplication middleware")
+	errNoPartition = errcode.New(errcode.Unsupported,
+		"iqmq/rabbitmq: a RabbitMQ queue has no partitions, so a Partition would be accepted and ignored; with Config.KeyAsRoutingKey the message key routes the publication")
 	errQueueGone = errcode.New(errcode.NotFound,
 		"iqmq/rabbitmq: the queue this consumer was reading has gone: the broker cancelled the consumer, or answered 404 NOT_FOUND when a reconnection subscribed it again, which happens when the queue is deleted or, for a classic queue, when its node is down")
 	// errPublishNacked is a publication the broker answered with `basic.nack`.
@@ -363,6 +365,11 @@ var (
 	// reads as more routing keys ([leaveOutRoutingHeaders]).
 	errRoutingHeader = errcode.New(errcode.Unsupported,
 		"iqmq/rabbitmq: RabbitMQ reads a CC or BCC header as more routing keys and refuses one that is not an array of them by closing the channel; MetadataPortableEnvelope and MetadataAdaptive carry it in the envelope")
+	// errCountHeader is a caller's `x-delivery-count` or `x-acquired-count`
+	// header, the counts RabbitMQ writes on a redelivery, which this driver
+	// reads as the broker's and never hands back ([brokerHeaderRefusal]).
+	errCountHeader = errcode.New(errcode.Unsupported,
+		"iqmq/rabbitmq: x-delivery-count and x-acquired-count are the delivery counts RabbitMQ writes, which this driver reads as the attempt and does not hand back; MetadataPortableEnvelope and MetadataAdaptive carry the header in the envelope")
 	// errParkTooLarge is a delayed nack whose copy would come back from the
 	// delay too large to read ([parkFits]). It is Unsupported, as a delay
 	// past the ladder is ([errDelayOutlivesQueue]): this delivery cannot be

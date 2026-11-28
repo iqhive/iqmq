@@ -222,25 +222,26 @@ const (
 	bccHeader = "BCC"
 )
 
-// leaveOutRoutingHeaders refuses a caller's `CC` or `BCC` header before any
-// I/O, or drops it under MetadataLenientDrop, as the mapping drops a header
-// the table cannot carry.
+// leaveOutRoutingHeaders refuses a caller's header RabbitMQ reads or writes
+// itself ([brokerHeaderRefusal]) before any I/O, or drops it under
+// MetadataLenientDrop, as the mapping drops a header the table cannot carry.
 //
-// RabbitMQ answered one with 406 PRECONDITION_FAILED, a channel exception, so
-// the publication was reported ambiguous though the broker had refused it,
-// and every other publication in flight on the channel with it
-// (TestACallersCCOrBCCHeaderIsRefusedBeforeAnyIO). An enveloped publication
-// carries the headers in its body and has none here, and MetadataAdaptive
-// envelopes a message with one ([nativeMisfit]).
+// RabbitMQ answered a `CC` or `BCC` header with 406 PRECONDITION_FAILED, a
+// channel exception, so the publication was reported ambiguous though the
+// broker had refused it, and every other publication in flight on the channel
+// with it (TestACallersCCOrBCCHeaderIsRefusedBeforeAnyIO). An enveloped
+// publication carries the headers in its body and has none here, and
+// MetadataAdaptive envelopes a message with one ([nativeMisfit]).
 func leaveOutRoutingHeaders(f *protocol.Fields, mode mq.MetadataMode) error {
 	kept := f.Entries[:0]
 	for _, e := range f.Entries {
-		if e.Key != ccHeader && e.Key != bccHeader {
+		refusal := brokerHeaderRefusal(e.Key)
+		if refusal == nil {
 			kept = append(kept, e)
 			continue
 		}
 		if mode != mq.MetadataLenientDrop {
-			return errRoutingHeader
+			return refusal
 		}
 		f.Dropped++
 	}
@@ -248,10 +249,26 @@ func leaveOutRoutingHeaders(f *protocol.Fields, mode mq.MetadataMode) error {
 	return nil
 }
 
+// brokerHeaderRefusal is the refusal for a caller's header under a name
+// RabbitMQ acts on, and nil for any other: `CC` and `BCC`, which it reads as
+// more routing keys, and the delivery counts [DeliveryCountHeader] and
+// [AcquiredCountHeader], which it writes and the driver reads as the broker's
+// count rather than handing back, so a caller's was published and lost without
+// a word (TestACallersDeliveryCountHeaderIsRefusedBeforeAnyIO).
+func brokerHeaderRefusal(key string) error {
+	switch key {
+	case ccHeader, bccHeader:
+		return errRoutingHeader
+	case DeliveryCountHeader, AcquiredCountHeader:
+		return errCountHeader
+	}
+	return nil
+}
+
 // nativeMisfit reports whether m has metadata the native mapping refuses and
 // the envelope carries: a property AMQP 0-9-1 carries as a shortstr, over 255
-// bytes ([shortstrsFit]), or a `CC` or `BCC` header
-// ([leaveOutRoutingHeaders]). MetadataAdaptive envelopes such a message
+// bytes ([shortstrsFit]), or a header under a name RabbitMQ acts on
+// ([brokerHeaderRefusal]). MetadataAdaptive envelopes such a message
 // (TestAdaptiveEnvelopesOnlyWhatTheNativeMappingRefuses). The key under
 // Config.KeyAsRoutingKey is not one: an enveloped publication is routed by its
 // key too.
@@ -269,7 +286,7 @@ func nativeMisfit(m *mq.Message) bool {
 		return true
 	}
 	for k := range m.Headers.All() {
-		if k == ccHeader || k == bccHeader {
+		if brokerHeaderRefusal(k) != nil {
 			return true
 		}
 	}

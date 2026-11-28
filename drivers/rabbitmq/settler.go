@@ -617,6 +617,16 @@ func (s *settler) writePark(ctx context.Context, ch client.Channel, plan *delay.
 // the attempt this delivery WAS goes in under [AttemptHeader], which is what
 // replaces the count the new queue entry will not have.
 //
+// The sender-selected distribution headers, `CC` and `BCC`, come out too: like
+// the count, they belong to the original publication. RabbitMQ keeps a native
+// producer's `CC` on the delivery, and a copy that carried it was routed to
+// its keys again, on the default exchange, which reaches any queue named like
+// one: each delayed nack put one more copy there, and an undecodable
+// delivery's move to the back of its queue ([source.parkUnmappable]) flooded
+// it, about 500 copies a second. One from an AMQP 1.0 publisher arrives as a
+// longstr, which RabbitMQ refused on the copy with 406 and the channel
+// (TestAParkedCopyLeavesTheOriginalRoutingHeadersOut).
+//
 // The attempt floors at one. A classic queue reports attempt zero -- "the
 // broker is not counting" -- and a parked copy of such a delivery has still
 // been delivered once, so carrying zero would say it had not.
@@ -630,7 +640,8 @@ func parkHeaders(src amqp.Table, plan *delay.Plan, attempt uint32) amqp.Table {
 	}
 	out := make(amqp.Table, len(src)+2)
 	for k, v := range src {
-		if k == DeliveryCountHeader || k == AcquiredCountHeader {
+		switch k {
+		case DeliveryCountHeader, AcquiredCountHeader, ccHeader, bccHeader:
 			continue
 		}
 		out[k] = v

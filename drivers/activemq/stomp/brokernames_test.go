@@ -276,7 +276,10 @@ func TestADeliveryDoesNotHandBackANameTheBrokerReads(t *testing.T) {
 			for k, v := range kept {
 				headers = append(headers, [2]string{k, v})
 			}
-			deliver(t, srv, consume, stompsrv.Message{Body: []byte("b"), Headers: headers})
+			// The body is an AMQP 1.0 data section, as Classic sends one
+			// marked JMS_AMQP_NATIVE: the driver reads the payload out of it
+			// there (TestAClassicDeliveryOfAnAMQPPublicationCarriesItsPayload).
+			deliver(t, srv, consume, stompsrv.Message{Body: []byte("\x00Su\xa0\x01b"), Headers: headers})
 			got := fetchN(t, src, 1)[0].Message
 			for k, v := range got.Headers.All() {
 				if kept[k] != string(v) {
@@ -286,6 +289,48 @@ func TestADeliveryDoesNotHandBackANameTheBrokerReads(t *testing.T) {
 			if got.Headers.Len() != len(kept) {
 				t.Errorf("the delivery has %d headers, want the %d whose republication does no harm",
 					got.Headers.Len(), len(kept))
+			}
+		})
+	}
+}
+
+// TestADeliveryDoesNotHandBackItsOriginalDestination is the frame header
+// Classic writes on a delivery from a virtual topic's consumer queue,
+// `original-destination`, the topic the message was published to. It reached
+// the caller as a header nobody set, which a forwarder published again, and a
+// caller's header of that name was carried (hunt 10, ra10-10, measured on
+// Classic 6.2.0). It is reserved as the other frame headers are: refused before
+// any I/O and left out of a delivery.
+//
+// The reserved list is the root module's, so a GOWORK=off build against a
+// root release from before it skips this.
+func TestADeliveryDoesNotHandBackItsOriginalDestination(t *testing.T) {
+	t.Parallel()
+	if v, old := rootModuleBefore(t, "v1.1.5"); old {
+		t.Skipf("this build uses root module %s, whose shared mapping hands original-destination back", v)
+	}
+	for _, broker := range activemq.Brokers() {
+		t.Run(broker.String(), func(t *testing.T) {
+			t.Parallel()
+			srv := brokerServer(t, broker)
+			cfg := settings(broker)
+			cfg.Addrs = []string{srv.Addr()}
+			b := openBackend(t, cfg)
+			snk := openSink(t, b, "orders", mq.ConfirmAccepted)
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
+			defer cancel()
+			m := withHeader(&mq.Message{Body: []byte("b")}, "original-destination", "/topic/elsewhere")
+			if err := snk.Publish(ctx, m, nil); mq.CodeOf(err) != mq.CodeInvalidArgument || srv.Count("SEND") != 0 {
+				t.Errorf("a caller's original-destination header: Publish = %v, %d SEND frames; want InvalidArgument "+
+					"before any I/O", err, srv.Count("SEND"))
+			}
+			src, consume := openSource(t, b, cfg, srv, "orders", "workers", 4)
+			deliver(t, srv, consume, stompsrv.Message{Body: []byte("b"), Headers: [][2]string{
+				{"original-destination", "/topic/VirtualTopic.orders"}, {"tenant", "acme"},
+			}})
+			got := fetchN(t, src, 1)[0].Message
+			if _, ok := got.Headers.Get("original-destination"); ok || got.Headers.Len() != 1 {
+				t.Errorf("the delivery's headers are %v, want tenant alone", got.Headers)
 			}
 		})
 	}

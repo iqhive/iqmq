@@ -707,6 +707,10 @@ func deadLetterCopy(src *amqp.Message, reason string, dedup SlotRule, delay Dela
 // reasons: the de-duplication key and the delay key, which a broker acts on
 // again, the broker's own attempt annotation, and the attempt and the reason
 // of an earlier dead-lettering.
+//
+// It drops [annotationCC] as well, the more routing keys the original's
+// producer chose, which RabbitMQ keeps on the delivery and routes a copy to
+// again (TestAMoveToTheBackLeavesTheSenderSelectedRoutingOut).
 func backCopy(src *amqp.Message, dedup SlotRule, delay DelayRule, attempt AttemptRule) *amqp.Message {
 	drop := [...]SlotRule{
 		dedup,
@@ -714,6 +718,7 @@ func backCopy(src *amqp.Message, dedup SlotRule, delay DelayRule, attempt Attemp
 		attemptKey(attempt),
 		{Slot: SlotMessageAnnotation, Key: AnnotationDeadLetterAttempt},
 		{Slot: SlotMessageAnnotation, Key: AnnotationDeadLetterReason},
+		{Slot: SlotMessageAnnotation, Key: annotationCC},
 	}
 	out := &amqp.Message{
 		Header:                freshHeader(src.Header),
@@ -820,6 +825,16 @@ const (
 	// which this driver documents that it transports on this route only.
 	AnnotationDeadLetterReason = "x-iqmq-dead-letter-reason"
 )
+
+// annotationCC is RabbitMQ's sender-selected distribution annotation: a list
+// of more routing keys for the publication, which RabbitMQ keeps on the
+// delivery and also hands an AMQP 1.0 consumer for an AMQP 0-9-1 producer's
+// `CC` header. A copy that kept it was routed to those keys again, on the
+// default exchange behind a `/queues/` address, so moving one undecodable
+// message to the back of its queue put about 1,600 copies a second in the
+// queue a key names (measured on 4.3.5). No other broker in this tree reads
+// it.
+const annotationCC = "x-cc"
 
 // The settler's refusals.
 var (

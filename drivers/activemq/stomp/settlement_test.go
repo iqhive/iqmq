@@ -126,6 +126,101 @@ func TestSettlementNackDropSendsANackFrame(t *testing.T) {
 	}
 }
 
+// TestASettlementClassicWouldNotApplyIsRefused is a Classic delivery Classic
+// will not let a STOMP consumer settle (hunt 11, ra11-4). Classic names the
+// message in an ACK or a NACK by its `message-id` text and parses it back into
+// one of its own identifiers. An AMQP 1.0 publication with a message-id is
+// stored under an identifier of Classic's own, with the producer's id kept only
+// as that text, so no such delivery can be settled: an id that does not parse
+// makes Classic close the connection, and one that does is answered ERROR
+// "Unexpected ACK received", which closes it too. Either way the Ack was
+// answered nil and the message came back for good: measured on 6.2.0 through
+// drivers/activemq, "order-17" 4,264 times in 10 s, and "a:1:2:3", "ID:a:1:2:3"
+// and "ID:host-1-2-3:1:1:1:7" about 3,600 times in 6 s each. So an ACK or NACK
+// of one is refused before any frame and before the slot moves, with
+// Unsupported, and a requeue, which names no message, still works. An AMQP 1.0
+// publication with no message-id carries Classic's own and is settled, as is a
+// delivery Classic published with its own id, and Artemis parses nothing.
+func TestASettlementClassicWouldNotApplyIsRefused(t *testing.T) {
+	t.Parallel()
+	const classicOwn = "ID:host-35407-1795849719323-7:1:1:1:3"
+	for _, tc := range []struct {
+		name    string
+		broker  activemq.Broker
+		id      string
+		native  string // the AMQP 1.0 message-id of a native body; "-" for a native body with none
+		refused bool
+	}{
+		{"an id Classic cannot parse", activemq.Classic, "ID:order-17", "", true},
+		{"an id with a word before its number", activemq.Classic, "ID:x:5", "", true},
+		{"an id with a word among its numbers", activemq.Classic, "ID:a:b:1:2", "", true},
+		{"an id with no colon", activemq.Classic, "order-17", "", true},
+		{"Classic's own id", activemq.Classic, classicOwn, "", false},
+		{"an AMQP id a:1:2:3", activemq.Classic, "ID:a:1:2:3", "a:1:2:3", true},
+		{"an AMQP id ID:a:1:2:3", activemq.Classic, "ID:a:1:2:3", "ID:a:1:2:3", true},
+		{"an AMQP id in Classic's own form", activemq.Classic, "ID:host-1-2-3:1:1:1:7", "ID:host-1-2-3:1:1:1:7", true},
+		{"an AMQP publication with no id", activemq.Classic, classicOwn, "-", false},
+		{"Artemis, an id Classic cannot parse", activemq.Artemis, "ID:order-17", "", false},
+		{"Artemis, an AMQP id", activemq.Artemis, "ID:a:1:2:3", "a:1:2:3", false},
+	} {
+		t.Run(tc.broker.String()+"/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := settings(tc.broker)
+			cfg.DeadLetterTopic = "dead"
+			srv := brokerServer(t, cfg.Broker)
+			cfg.Addrs = []string{srv.Addr()}
+			src, consume := openSource(t, openBackend(t, cfg), cfg, srv, "orders", "workers", 8)
+			m := stompsrv.Message{Body: []byte("one"), MessageID: tc.id}
+			if tc.native != "" {
+				m.Body = []byte(amqpPublication(tc.native, "one"))
+				m.Headers = [][2]string{{"JMS_AMQP_NATIVE", "true"}}
+			}
+			deliver(t, srv, consume, m)
+			d := fetchN(t, src, 1)[0]
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
+			defer cancel()
+			for name, settle := range map[string]func() error{
+				"Ack":                    func() error { return src.Settler().Ack(ctx, &d) },
+				"Nack(NackDrop())":       func() error { return src.Settler().Nack(ctx, &d, nackOptions(t, mq.NackDrop())) },
+				"Nack(NackDeadLetter())": func() error { return src.Settler().Nack(ctx, &d, nackOptions(t, mq.NackDeadLetter())) },
+			} {
+				if !tc.refused {
+					break
+				}
+				if err := settle(); mq.CodeOf(err) != mq.CodeUnsupported || mq.IsAmbiguous(err) {
+					t.Errorf("%s = %v (code %v), want Unsupported before any frame", name, err, mq.CodeOf(err))
+				}
+			}
+			if tc.refused {
+				if n := countOf(srv, frame.ACK) + countOf(srv, frame.NACK) + countOf(srv, frame.SEND); n != 0 {
+					t.Fatalf("%d ACK, NACK or SEND frames reached the server.\nframes:%s", n, frameLog(srv))
+				}
+				if err := src.Settler().Nack(ctx, &d, nackOptions(t, mq.NackRequeue())); err != nil {
+					t.Fatalf("the requeue after the refusals: %v", err)
+				}
+				return
+			}
+			if err := src.Settler().Ack(ctx, &d); err != nil {
+				t.Fatalf("Ack: %v", err)
+			}
+			if err := srv.WaitFrames(frame.ACK, 1, budget); err != nil {
+				t.Fatalf("no ACK frame reached the server: %v\nframes:%s", err, frameLog(srv))
+			}
+		})
+	}
+}
+
+// amqpPublication is an encoded AMQP 1.0 message with body in one data
+// section, as Classic hands one to a STOMP subscriber: its properties section
+// carries message-id id as a string, or no fields for id "-".
+func amqpPublication(id, body string) string {
+	props := "\x00SsE"
+	if id != "-" {
+		props = "\x00Ss\xc0" + string([]byte{byte(3 + len(id))}) + "\x01\xa1" + string([]byte{byte(len(id))}) + id
+	}
+	return props + "\x00Su\xa0" + string([]byte{byte(len(body))}) + body
+}
+
 // TestSettlementDelayedRequeueIsRefusedBeforeTheTokenTable is the refusal that
 // has to happen in the right ORDER, not just at all.
 //

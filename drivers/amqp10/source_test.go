@@ -316,6 +316,51 @@ func TestSourceMovesWhatItCannotDecodeToTheBack(t *testing.T) {
 	}
 }
 
+// TestAMoveToTheBackLeavesTheSenderSelectedRoutingOut is an undecodable
+// delivery that carries RabbitMQ's `x-cc` annotation, the more routing keys a
+// producer chose, which RabbitMQ keeps on the delivery: an AMQP 1.0
+// producer's, or an AMQP 0-9-1 producer's `CC` header. The copy kept it, and
+// RabbitMQ routed every copy to those keys as well, so one publication put
+// about 1,600 copies a second in the queue a key names (hunt 11, ra11-2). The
+// copy leaves it out, as it leaves out the other keys the broker acts on again;
+// the dead-letter copy shares the rule.
+func TestAMoveToTheBackLeavesTheSenderSelectedRoutingOut(t *testing.T) {
+	p := testProfile()
+	p.Undecodable = aq.UndecodableToBack
+	f := openWith(t, p, aq.Config{}, newPeer())
+	src := f.source(mq.SourceConfig{Prefetch: 4})
+	go func() {
+		f.receiver(budget).Deliver(&amqp.Message{
+			DeliveryTag: []byte("bad-1"),
+			Annotations: amqp.Annotations{amqp.Symbol("x-cc"): []any{"audit"}, "x-opt-origin": "a JMS StreamMessage"},
+			Sequence:    [][]any{{int64(1)}},
+		}, message("good-1", "readable"))
+	}()
+	d := fetchOne(t, src, budget)
+	waitDispositions(t, f.receiver(budget), 1)
+	var sent []*amqp.Message
+	for _, snd := range f.peer.LastConn().Senders() {
+		if snd.Address() == "topic::sub" {
+			sent = append(sent, snd.Sent()...)
+		}
+	}
+	if len(sent) != 1 {
+		t.Fatalf("%d copies reached the back of the source's own address, want 1", len(sent))
+	}
+	for k := range sent[0].Annotations {
+		if k == "x-cc" || k == amqp.Symbol("x-cc") {
+			t.Errorf("the copy carries the original's x-cc annotation %v, so the broker routes it to those keys again",
+				sent[0].Annotations[k])
+		}
+	}
+	if sent[0].Annotations["x-opt-origin"] != "a JMS StreamMessage" {
+		t.Errorf("the copy lost the annotation x-opt-origin, which is the message's: %v", sent[0].Annotations)
+	}
+	if err := src.Settler().Ack(context.Background(), &d); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+}
+
 // TestAMoveToTheBackOutlivesTheFetchThatStartedIt: the move runs under the
 // backend's lifetime and the driver's bound, not under the fetch's ctx. A
 // fetch whose ctx ended while the copy waited for the broker's answer left

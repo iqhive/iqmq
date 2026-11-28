@@ -875,3 +875,26 @@ func trimPrefix(s string) string {
 	}
 	return s
 }
+
+// TestAPartitionIsRefusedBeforeAnyIO is mq.Partition on brokers with no
+// partitions. The sink read the delay, the TTL and the dedup key and never the
+// partition, so the SEND went out and the partition was dropped without a word
+// (hunt 10, ra10-9), where the specification asks for ErrUnsupported before
+// any I/O, as drivers/amqp10, and so drivers/activemq, answers.
+func TestAPartitionIsRefusedBeforeAnyIO(t *testing.T) {
+	t.Parallel()
+	for _, broker := range activemq.Brokers() {
+		srv := brokerServer(t, broker)
+		cfg := settings(broker)
+		cfg.Addrs = []string{srv.Addr()}
+		b := openBackend(t, cfg)
+		snk := openSink(t, b, "orders", mq.ConfirmAccepted)
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		err := snk.Publish(ctx, &mq.Message{Body: []byte("b")}, &mq.PublishOptions{Partition: 3, PartitionSet: true})
+		cancel()
+		if mq.CodeOf(err) != mq.CodeUnsupported || srv.Count("SEND") != 0 {
+			t.Errorf("%v: Publish with Partition(3) = %v (code %v), %d SEND frames reached the server; want "+
+				"ErrUnsupported before any I/O", broker, err, mq.CodeOf(err), srv.Count("SEND"))
+		}
+	}
+}

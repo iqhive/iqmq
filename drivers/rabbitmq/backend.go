@@ -101,6 +101,15 @@ type Backend struct {
 	// closure does and why the driver rather than the client library owns
 	// it.
 	rc *driverkit.Reconnector
+	// openRefused ends Open's dial loop on a refusal no retry changes
+	// ([refusedForGood]), and openFailed is the last other dial failure, for
+	// Open to report when its context ends first. Both are written only
+	// during the first Connect, which runs Dial on Open's own goroutine, and
+	// openRefused is cleared before the supervisor starts, so the
+	// supervisor's redials, which keep trying a broker an operator is fixing,
+	// never see it.
+	openRefused context.CancelCauseFunc
+	openFailed  error
 
 	// connMu guards the connection pointer and gone, and is a read-write lock
 	// because every publication and every settlement reads it and only a

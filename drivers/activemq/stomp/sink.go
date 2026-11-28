@@ -177,6 +177,11 @@ func (s *Sink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions)
 	if err := s.envelope.Check(m); err != nil {
 		return s.b.errs.Map(mq.OpPublish, s.topic, "", err)
 	}
+	if o != nil && o.PartitionSet {
+		// Neither broker has partitions. The partition used to be dropped
+		// without a word (TestAPartitionIsRefusedBeforeAnyIO).
+		return s.b.errs.Map(mq.OpPublish, s.topic, "", errNoPartition)
+	}
 	var out *mq.Message
 	// Two envelopes, because `driverkit.Envelope.Wrap` re-decides under
 	// MetadataAdaptive: it calls its own `Needed` and hands the message
