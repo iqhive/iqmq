@@ -149,7 +149,8 @@ func (s *chanStore[P]) pop() (*Envelope[P], bool) {
 func (s *chanStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	promoted := s.pump(now)
+	moved := s.pump(now)
+	announce := 0
 	n := s.swept.take(dst)
 	for n < len(dst) {
 		e, ok := s.pop()
@@ -162,14 +163,16 @@ func (s *chanStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 	if n == len(dst) {
 		// As persubStore.Claim: only a claim that may have left promoted
 		// records behind has any to announce.
-		s.early.Add(int32(promoted))
+		announce = moved
 	}
+	s.promoted(moved, announce)
 	return n
 }
 
 // pump moves the due delayed envelopes into the ready set, behind the ready
 // records already there. The caller holds the store mutex, which push never
-// takes for the channel path, so pump appends to the overflow itself.
+// takes for the channel path, so pump appends to the overflow itself, and the
+// caller takes the promoted records out of ndelay (promoted).
 //
 // A promoted record goes into the channel only while the overflow is empty,
 // as a pushed one does. The channel had a free slot beside a waiting
@@ -196,10 +199,20 @@ func (s *chanStore[P]) pump(now int64) int {
 		s.over = append(s.over, e)
 		s.overN.Store(int32(len(s.over)))
 	}
-	s.ndelay.Add(int32(-n))
 	clear(s.fired)
 	s.fired = s.fired[:0]
 	return n
+}
+
+// promoted takes the n records pump moved out of the delayed count, after
+// adding the ones the scheduler has yet to announce to early. The caller holds
+// the store mutex, and the order matters (persubStore.promoted).
+func (s *chanStore[P]) promoted(n, announce int) {
+	if n == 0 {
+		return
+	}
+	s.early.Add(int32(announce))
+	s.ndelay.Add(int32(-n))
 }
 
 // Depth reports the ready and delayed counts.
@@ -210,7 +223,7 @@ func (s *chanStore[P]) Depth(now int64) (int, int) {
 	}
 	s.mu.Lock()
 	n := s.pump(now)
-	s.early.Add(int32(n))
+	s.promoted(n, n)
 	delayed := int(s.ndelay.Load())
 	s.mu.Unlock()
 	return ready + n, delayed
@@ -268,14 +281,17 @@ func (s *chanStore[P]) Drain(dst []*Envelope[P]) []*Envelope[P] {
 // Next returns the earliest due time of a delayed record, or now while an
 // early promotion waits for its tick (persubStore.Next).
 func (s *chanStore[P]) Next() int64 {
-	if s.early.Load() > 0 {
-		return s.ln.sub.eng.now()
-	}
 	if s.ndelay.Load() == 0 {
+		if s.early.Load() > 0 {
+			return s.ln.sub.eng.now()
+		}
 		return 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.early.Load() > 0 {
+		return s.ln.sub.eng.now()
+	}
 	at, ok := s.delayed.Next()
 	if !ok {
 		return 0
@@ -328,11 +344,12 @@ func (s *chanStore[P]) ExpireTTL(now int64, dst []*Envelope[P]) ([]*Envelope[P],
 // Promote moves the records that have come due into the ready set, and
 // reports them with the ones moved early since the last Promote.
 func (s *chanStore[P]) Promote(now int64) int {
-	n := int(s.early.Swap(0))
 	if s.ndelay.Load() == 0 {
-		return n
+		return int(s.early.Swap(0))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return n + s.pump(now)
+	n := s.pump(now)
+	s.promoted(n, 0)
+	return n + int(s.early.Swap(0))
 }

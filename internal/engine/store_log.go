@@ -577,7 +577,8 @@ func (s *logStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	promoted := s.pump(now)
+	moved := s.pump(now)
+	announce := 0
 	n := 0
 	for n < len(dst) {
 		e, ok := s.popRetry()
@@ -590,8 +591,9 @@ func (s *logStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 	if s.retryLen() > 0 {
 		// Only a claim that left promoted redeliveries behind has any to
 		// announce (persubStore.Claim).
-		s.early.Add(int32(promoted))
+		announce = moved
 	}
+	s.promoted(moved, announce)
 	for n < len(dst) {
 		s.deferNotDue(now)
 		// The scratch is re-sliced to the window that is read back: its own
@@ -622,7 +624,8 @@ func (s *logStore[P]) refsFor(n int) []logRef[P] {
 }
 
 // pump moves the due delayed envelopes into the redelivery queue. The caller
-// holds the store mutex.
+// holds the store mutex, and takes the promoted records out of ndelay
+// (promoted).
 func (s *logStore[P]) pump(now int64) int {
 	if s.ndelay.Load() == 0 {
 		return 0
@@ -633,10 +636,20 @@ func (s *logStore[P]) pump(now int64) int {
 		s.retry = append(s.retry, ent.Value)
 	}
 	n := len(s.fired)
-	s.ndelay.Add(int32(-n))
 	clear(s.fired)
 	s.fired = s.fired[:0]
 	return n
+}
+
+// promoted takes the n records pump moved out of the delayed count, after
+// adding the ones the scheduler has yet to announce to early. The caller holds
+// the store mutex.
+func (s *logStore[P]) promoted(n, announce int) {
+	if n == 0 {
+		return
+	}
+	s.early.Add(int32(announce))
+	s.ndelay.Add(int32(-n))
 }
 
 // Depth reports what the subscription still holds in the log and in its own
@@ -647,7 +660,8 @@ func (s *logStore[P]) Depth(now int64) (int, int) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.early.Add(int32(s.pump(now)))
+	n := s.pump(now)
+	s.promoted(n, n)
 	s.deferNotDue(now)
 	ready, delayed, next := s.ring.count(s.cursor, s.gens, now)
 	s.cursor = next
@@ -785,16 +799,17 @@ func (s *logStore[P]) Drain(dst []*Envelope[P]) []*Envelope[P] {
 // Next returns the earliest time the subscription would get a record it
 // cannot get now: its own delayed structure, or a log slot that is not due.
 // While a redelivery a claim or a depth read promoted waits for the tick that
-// announces it, that is now (persubStore.Next).
+// announces it, that is now. The mutex is held for that look, as a depth read
+// that holds it may be about to count one (persubStore.Next).
 func (s *logStore[P]) Next() int64 {
 	if s.detached() {
 		return 0
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.early.Load() > 0 {
 		return s.ln.sub.eng.now()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	best := int64(0)
 	if s.ndelay.Load() > 0 {
 		if at, ok := s.delayed.Next(); ok {
@@ -897,13 +912,13 @@ func (s *logStore[P]) detached() bool {
 // itself needs no promotion: a cursor simply stops at a slot that is not due
 // yet.
 func (s *logStore[P]) Promote(now int64) int {
-	n := int(s.early.Swap(0))
 	if s.detached() {
-		return n
+		return int(s.early.Swap(0))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	n += s.pump(now)
+	n := s.pump(now)
+	s.promoted(n, 0)
 	s.deferNotDue(now)
-	return n
+	return n + int(s.early.Swap(0))
 }

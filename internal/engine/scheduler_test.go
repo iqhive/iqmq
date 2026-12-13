@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -429,6 +430,176 @@ func TestAnEarlyPromotionKeepsTheLaneArmed(t *testing.T) {
 			}
 			if n := st.Promote(e.now()); n != 0 {
 				t.Fatalf("after a claim took everything it promoted, Promote reported %d, want 0", n)
+			}
+		})
+	}
+}
+
+// firingScheduler is a store's delayed structure that calls during once from
+// inside its next Fire, with the records fired out and the store mutex still
+// held by the promotion that fired them.
+type firingScheduler struct {
+	timer.Scheduler[*Envelope[int64]]
+	during func()
+}
+
+func (s *firingScheduler) Fire(now int64, dst []*timer.Entry[*Envelope[int64]]) []*timer.Entry[*Envelope[int64]] {
+	dst = s.Scheduler.Fire(now, dst)
+	if during := s.during; during != nil {
+		s.during = nil
+		during()
+	}
+	return dst
+}
+
+// duringPromotion has st call during from inside its next promotion.
+func duringPromotion(t *testing.T, st partitionStore[int64], during func()) {
+	t.Helper()
+	switch st := st.(type) {
+	case *persubStore[int64]:
+		st.delayed = &firingScheduler{Scheduler: st.delayed, during: during}
+	case *chanStore[int64]:
+		st.delayed = &firingScheduler{Scheduler: st.delayed, during: during}
+	case *logStore[int64]:
+		st.delayed = &firingScheduler{Scheduler: st.delayed, during: during}
+	case *priorityStore[int64]:
+		duringPromotion(t, st.rings[0], during)
+	default:
+		t.Fatalf("no delayed structure known for %T", st)
+	}
+}
+
+// TestALaneLookedAtDuringAnEarlyPromotionStillAnnouncesIt: the scheduler
+// re-arms a lane, or ticks it, while a Subscription.Inspect is promoting a
+// record that has just come due. The store looked for an announcement first
+// and only then waited for the mutex the promotion held, so it found neither
+// the record delayed nor, any more, a reason to look again: the re-arm asked
+// for no tick, which left a fetch parked beside the record with nothing to
+// wake it, and the tick reported nothing. The store now looks for the
+// announcement once the promotion is over.
+func TestALaneLookedAtDuringAnEarlyPromotionStillAnnouncesIt(t *testing.T) {
+	const delay = 10 * time.Millisecond
+	looks := []struct {
+		name, fn string
+		look     func(ln *lane[int64], now int64) bool
+	}{
+		{"re-arm", "Store[...]).Next(", func(ln *lane[int64], _ int64) bool {
+			ln.armed.Store(0) // as scheduler.fire leaves it before the re-arm
+			ln.rearm()
+			return ln.armed.Load() != 0
+		}},
+		{"tick", "Store[...]).Promote(", func(ln *lane[int64], now int64) bool {
+			return ln.store.Promote(now) == 1
+		}},
+	}
+	for _, a := range Arches() {
+		for _, priority := range []bool{false, true} {
+			if priority && a == LogCursor {
+				continue // a shared log has no priority levels
+			}
+			for _, l := range looks {
+				name := a.String() + "/" + l.name
+				if priority {
+					name = a.String() + "/priority/" + l.name
+				}
+				t.Run(name, func(t *testing.T) {
+					clk := &manualClock{now: time.Unix(1_700_000_000, 0)}
+					e, err := New(Config[int64]{
+						Kinds: KindSet{Arch: a}, Clock: clk, Clone: func(v int64) int64 { return v },
+						DefaultTopology: TopologyConfig{Partitions: 1, AckDeadline: -1, Priority: priority},
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = e.Close() })
+					top, sub, c := queueSub(t, e)
+					ln := sub.lanes[0]
+					if _, ok := ln.store.(*priorityStore[int64]); ok != priority {
+						t.Fatalf("the lane's store is a %T", ln.store)
+					}
+					if err := top.Publish(context.Background(), Publish[int64]{Payload: 1, Size: 1, Delay: delay}); err != nil {
+						t.Fatal(err)
+					}
+					clk.waitArmed(t, delay)
+					// A look before the due time takes a shared log's slot
+					// into the subscription's own delayed structure.
+					if n, _ := c.Fetch(poll(t), make([]Claim[int64], 1)); n != 0 {
+						t.Fatalf("fetched %d records before the due time", n)
+					}
+					clk.set(delay)
+					announced := make(chan bool, 1)
+					duringPromotion(t, ln.store, func() {
+						go func() { announced <- l.look(ln, e.now()) }()
+						waitBlockedOnMutexIn(t, l.fn)
+					})
+					if s := sub.Inspect(); s.Ready != 1 {
+						t.Fatalf("Inspect: %+v", s)
+					}
+					if !<-announced {
+						t.Fatal("nothing announces the record the Inspect promoted")
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestAPromotionIsAnnouncedBeforeItLeavesTheDelayedCount: Next and Promote
+// look at a store with nothing delayed without its mutex, so whoever sees the
+// last delayed record leave the count has to find its announcement there
+// already. Counted the other way round, a look between the two saw neither.
+func TestAPromotionIsAnnouncedBeforeItLeavesTheDelayedCount(t *testing.T) {
+	var (
+		persub  persubStore[int64]
+		channel chanStore[int64]
+		log     logStore[int64]
+	)
+	for _, st := range []struct {
+		name          string
+		ndelay, early *atomic.Int32
+		promoted      func(n, announce int)
+	}{
+		{"persub", &persub.ndelay, &persub.early, persub.promoted},
+		{"chan", &channel.ndelay, &channel.early, channel.promoted},
+		{"log", &log.ndelay, &log.early, log.promoted},
+	} {
+		t.Run(st.name, func(t *testing.T) {
+			const rounds = 20000
+			// until spins, because the gap it looks for is one instruction
+			// wide, and yields now and then for a test run on one CPU.
+			until := func(ok func() bool) {
+				for spins := 1; !ok(); spins++ {
+					if spins%1000 == 0 {
+						runtime.Gosched()
+					}
+				}
+			}
+			var round, looking, looked atomic.Int32
+			missed := 0
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for r := int32(1); r <= rounds; r++ {
+					until(func() bool { return round.Load() == r })
+					looking.Store(r)
+					until(func() bool { return st.ndelay.Load() == 0 })
+					if st.early.Load() == 0 {
+						missed++
+					}
+					looked.Store(r)
+				}
+			}()
+			for r := int32(1); r <= rounds; r++ {
+				st.early.Store(0)
+				st.ndelay.Store(1)
+				round.Store(r)
+				until(func() bool { return looking.Load() == r })
+				st.promoted(1, 1)
+				until(func() bool { return looked.Load() == r })
+			}
+			<-done
+			if missed > 0 {
+				t.Fatalf("%d of %d looks found nothing delayed and nothing announced", missed, rounds)
 			}
 		})
 	}

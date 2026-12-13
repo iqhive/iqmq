@@ -107,7 +107,8 @@ func (s *persubStore[P]) arm(e *Envelope[P], at int64) {
 func (s *persubStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	promoted := s.pump(now)
+	moved := s.pump(now)
+	announce := 0
 	n := s.swept.take(dst)
 	for n < len(dst) {
 		e, ok := s.ready.TryPop()
@@ -124,13 +125,16 @@ func (s *persubStore[P]) Claim(now int64, dst []*Envelope[P]) int {
 		// pop with nothing while a publisher has reserved the next slot and
 		// not written it yet, with the records behind it, promoted ones
 		// among them, still queued; their Len counts the reserved slot.
-		s.early.Add(int32(promoted))
+		announce = moved
 	}
+	s.promoted(moved, announce)
 	return n
 }
 
 // pump moves every delayed envelope that is due at now into the ready queue
-// and returns the number promoted. The caller holds the store mutex.
+// and returns the number promoted. The caller holds the store mutex, and takes
+// the promoted records out of ndelay itself once early counts the ones that
+// have to be announced (promoted).
 func (s *persubStore[P]) pump(now int64) int {
 	if s.ndelay.Load() == 0 {
 		return 0
@@ -148,10 +152,26 @@ func (s *persubStore[P]) pump(now int64) int {
 		// delayed loses nothing.
 		s.delayed.Add(&e.tnode, now)
 	}
-	s.ndelay.Add(int32(-n))
 	clear(s.fired)
 	s.fired = s.fired[:0]
 	return n
+}
+
+// promoted takes the n records pump moved out of the delayed count, after
+// adding the ones the scheduler has yet to announce to early. The caller holds
+// the store mutex.
+//
+// The order is what Next and Promote rely on when they look without the
+// mutex: whoever finds nothing delayed finds the announcement already there.
+// Lowered first, the count said there was nothing delayed and early said there
+// was nothing to announce, so a lane re-armed at that moment asked for no tick
+// and a fetch parked beside the record stayed parked.
+func (s *persubStore[P]) promoted(n, announce int) {
+	if n == 0 {
+		return
+	}
+	s.early.Add(int32(announce))
+	s.ndelay.Add(int32(-n))
 }
 
 // Depth reports the ready and delayed counts. Records that are due but not
@@ -164,7 +184,7 @@ func (s *persubStore[P]) Depth(now int64) (int, int) {
 	}
 	s.mu.Lock()
 	n := s.pump(now)
-	s.early.Add(int32(n))
+	s.promoted(n, n)
 	delayed := int(s.ndelay.Load())
 	s.mu.Unlock()
 	return ready + n, delayed
@@ -227,16 +247,21 @@ func (s *persubStore[P]) Drain(dst []*Envelope[P]) []*Envelope[P] {
 
 // Next returns the earliest due time of a delayed record, or now while a
 // record a claim or a depth read promoted waits for the tick that announces
-// it.
+// it. It looks for such a record after it has found nothing delayed, or with
+// the mutex held, because the record leaves the delayed ones in between
+// (promoted).
 func (s *persubStore[P]) Next() int64 {
-	if s.early.Load() > 0 {
-		return s.ln.sub.eng.now()
-	}
 	if s.ndelay.Load() == 0 {
+		if s.early.Load() > 0 {
+			return s.ln.sub.eng.now()
+		}
 		return 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.early.Load() > 0 {
+		return s.ln.sub.eng.now()
+	}
 	at, ok := s.delayed.Next()
 	if !ok {
 		return 0
@@ -278,11 +303,12 @@ func (s *persubStore[P]) ExpireTTL(now int64, dst []*Envelope[P]) ([]*Envelope[P
 // reports them together with the ones a claim or a depth read moved since the
 // last Promote.
 func (s *persubStore[P]) Promote(now int64) int {
-	n := int(s.early.Swap(0))
 	if s.ndelay.Load() == 0 {
-		return n
+		return int(s.early.Swap(0))
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return n + s.pump(now)
+	n := s.pump(now)
+	s.promoted(n, 0)
+	return n + int(s.early.Swap(0))
 }
