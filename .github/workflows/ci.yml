@@ -56,8 +56,8 @@ jobs:
         # and manual dispatches include it. A branch-push verdict therefore
         # does not establish that the merged core passes the race tests on
         # amd64; test-arm64 runs them on every event. Lint always uses
-        # allgroups and covers every module group, and the core job runs the
-        # core's build-tag, allocation and coverage gates on every event.
+        # allgroups and covers every module group, and the tags, allocs and
+        # coverage jobs run the core's gates on every event.
         env:
           LIGHT: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
         run: |
@@ -189,30 +189,54 @@ jobs:
           go-version: ${{ matrix.go }}
           cache: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       - name: unit, model and fuzz-seed tests with the race detector
+        # This runs every committed fuzz input too: `go test` runs a target's
+        # seed corpus as an ordinary test. A push to main drops the core group
+        # here, and test-arm64 runs the core's inputs under -race there.
         run: ./hack/ci-group.sh ${{ matrix.group }} go test -race -count=1 -shuffle=on ./...
 
-  core:
-    name: build tags, allocations and coverage (core)
-    # Every event, a push to main included. These were steps of the test
-    # matrix's core leg, which a branch push drops, so main ran none of them
-    # and the first run after a merge was release validation, once the module
-    # tags were public. hack/ci-parity.sh now refuses a make ci target that
-    # only a conditional step runs.
+  # The next three jobs run on every event, a push to main included. They were
+  # steps of the test matrix's core leg, which a branch push drops, so main ran
+  # none of them and the first run after a merge was release validation, once the
+  # module tags were public. hack/ci-parity.sh now refuses a make ci target that
+  # only a conditional step runs. They are three jobs and not one because they
+  # share nothing but the checkout, and in a row they set the length of every
+  # pull request's run.
+  tags:
+    name: build-tag variants
     runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["self-hosted", "Linux", "X64", "public"]' || '["ubuntu-latest"]') }}
-    timeout-minutes: 130
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # ratchet:actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
           cache: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
-      - name: build-tag variants
-        run: make test-tags
-      - name: allocation tests
-        run: make allocs
-      # Enforce coverage thresholds with the same target used by make ci.
-      - name: coverage thresholds (all three areas)
-        run: make cover-threshold
+      - run: make test-tags
+
+  allocs:
+    name: allocation tests (every module)
+    runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["self-hosted", "Linux", "X64", "public"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # ratchet:actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      - run: make allocs
+
+  coverage:
+    name: coverage thresholds (all three areas)
+    runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["self-hosted", "Linux", "X64", "public"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # ratchet:actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
+      # The same target make ci runs.
+      - run: make cover-threshold
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
         with:
           name: coverage-core
@@ -275,6 +299,17 @@ jobs:
       - run: make tidy-check
       - run: make build
       - run: make vet
+
+  vet-32bit:
+    name: 32-bit vet and tests
+    runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' && '["self-hosted", "Linux", "X64", "public"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # ratchet:actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: ${{ github.event_name != 'push' || github.ref != 'refs/heads/main' }}
       # A 32-bit platform, where an int is 32 bits: every module vetted for
       # 386 and arm in the workspace, and the root module's tests run on 386.
       - run: make vet-32bit
@@ -336,8 +371,6 @@ jobs:
       - run: make adr-check
       # Check cited test names and Go identifiers when ADR records are present.
       - run: make adr-identifiers
-      # Run committed fuzz seeds as ordinary regression tests.
-      - run: make fuzz-seeds
       # Validate budget configuration and synthetic gate fixtures offline.
       - run: make budgets-lint
       - run: make linearize-selftest
@@ -391,7 +424,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [fmt, lint, stdlib-only, test, core, test-arm64, compile-cross, build-modules, cpucap, harness, checks, generated, workflows]
+    needs: [fmt, lint, stdlib-only, test, tags, allocs, coverage, test-arm64, compile-cross, build-modules, vet-32bit, cpucap, harness, checks, generated, workflows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

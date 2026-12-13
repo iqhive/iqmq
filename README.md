@@ -306,7 +306,7 @@ The repository has 130 fuzz targets. A ratchet prevents that count from
 falling and requires a target in every package that parses input or holds
 state.
 
-`make fuzz-seeds` runs every committed input under `-race` in every CI run,
+The race tests of every CI run include every committed input (`make fuzz-seeds`),
 so previously discovered failures remain part of regression coverage.
 
 Differential targets run a fuzzer-generated operation script against both

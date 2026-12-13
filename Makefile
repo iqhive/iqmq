@@ -290,7 +290,7 @@ allocs-inner:
 	@#).
 	@$(EACHGO) $(CURDIR)/hack/allocs.sh
 
-fuzz-seeds: ## Run every fuzz target's seed corpus as tests
+fuzz-seeds: ## Run only the fuzz targets' seed corpora as tests (test-race runs them too)
 	@./hack/fuzz.sh seeds
 
 fuzz-smoke: ## Fuzz every target of PKG for TIME each (PKG=./internal/queue TIME=20s)
@@ -761,7 +761,7 @@ sysinfo: ## Print host description JSON
 ci: ## Everything the CI workflow runs
 	@$(CPU_OTHER) $(SUBMAKE) ci-inner
 
-ci-inner: fmt-check tidy-check vet vet-32bit lint stdlib-check build test-race test-tags allocs fuzz-seeds ratchet adr-check adr-identifiers modelcheck tla tla-mutate generate-check suites-check work-sync examples apidiff license workflows-lint ci-parity cover-threshold scorecard-check bench-lint budgets-lint benchguard-test benchgate-test bakeoff-test docs-check security-check security-check-selftest cpu-cap-check pinsweep-test upcoming-compat-test linearize-selftest
+ci-inner: fmt-check tidy-check vet vet-32bit lint stdlib-check build test-race test-tags allocs ratchet adr-check adr-identifiers modelcheck tla tla-mutate generate-check suites-check work-sync examples apidiff license workflows-lint ci-parity cover-threshold scorecard-check bench-lint budgets-lint benchguard-test benchgate-test bakeoff-test docs-check security-check security-check-selftest cpu-cap-check pinsweep-test upcoming-compat-test linearize-selftest
 
 work-sync: ## Regenerate go.work from the module list and fail on drift
 	@# GOWORK is cleared for this one command because CI exports GOWORK=off for

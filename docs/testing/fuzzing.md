@@ -38,7 +38,7 @@ package, so the lowest-layer targets can use it.
 ## Running it
 
 ```sh
-make fuzz-seeds                    # every committed input, under -race. In every make ci.
+make fuzz-seeds                    # every committed input, under -race. make test-race runs them too.
 make fuzz-smoke                    # a few seconds per target
 make fuzz FUZZTIME=30s             # a real campaign, locally
 make fuzz-nightly                  # the 10 minutes per target, sharded eight ways
@@ -78,7 +78,7 @@ fuzzing for the same money: `go test -fuzz` builds its corpus over the length of
 a single run, so one ten-minute run a week finds more than seven ninety-second
 runs would, and the corpus cache carries between them either way.
 
-What still runs on every pull request is `seeds-and-changed`, which fuzzes the
+What still runs on every pull request is the `changed packages` job, which fuzzes the
 targets your change actually touches — that is where a new crasher comes from.
 The race-instrumented campaign stays weekly on Sunday, and
 `workflow_dispatch` runs the full campaign on demand, which is what to use while
@@ -137,9 +137,11 @@ Not `halt_on_error=1`: it also saves a crasher, but it kills the worker
 mid-report and the report text is lost again, which is the one thing this is
 for.
 
-## `make fuzz-seeds` is the one that matters most
+## The committed inputs matter most
 
-It runs every committed corpus input under `-race`, in every CI run. So a
+`go test` runs a fuzz target's committed inputs as an ordinary test, so the race
+tests of every CI run, and `make test-race`, run all of them under `-race`.
+`make fuzz-seeds` runs only those. So a
 crash that was found once is a crash that is checked for ever after, at the
 cost of a few seconds.
 
