@@ -127,6 +127,7 @@ func publishOverTLS(cfg rd.Config) error {
 // used: the driver spoke RESP in the clear, AUTH and every message included,
 // to a server the operator had asked to reach over TLS.
 func TestTheClientTheDriverDialsSpeaksTLS(t *testing.T) {
+	t.Parallel()
 	addr, roots := serveTLS(t)
 	if err := publishOverTLS(rd.Config{
 		Addrs: []string{addr},

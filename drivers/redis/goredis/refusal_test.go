@@ -90,6 +90,7 @@ func releaseNumbers(version string) ([]int, bool) {
 //   - redis.ErrClosed, a borrowed client closed under the backend, which the
 //     rueidis arm reports as CodeClosed.
 func TestGoRedisOwnRefusalsAreClassified(t *testing.T) {
+	t.Parallel()
 	if v, old := driversRedisBefore(t, refusalRulesRelease); old {
 		t.Skipf("drivers/redis %s classifies go-redis's refusals from %s on", v, refusalRulesRelease)
 	}

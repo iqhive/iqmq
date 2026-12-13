@@ -29,6 +29,7 @@ import (
 // success. The deadline now bounds the read, and a publication whose reply
 // did not arrive in time is reported as ambiguous.
 func TestPublishReturnsAtItsDeadline(t *testing.T) {
+	// Serial: the command has to be written within 100ms.
 	slow, addr := serveSlowFirstXAdd(t, 1500*time.Millisecond)
 	cfg := baseConfig(slow.Server)
 	cfg.Block = 0 // the default, so the read timeout is the driver's own
@@ -95,6 +96,7 @@ func TestFetchReturnsAtItsDeadline(t *testing.T) {
 // dialled again. The read now asks the server to give up before the
 // deadline.
 func TestShortFetchesKeepTheirConnection(t *testing.T) {
+	// Serial: each read has to end just inside a 200ms deadline.
 	if v, old := driversRedisBefore(t, "v1.1.2"); old {
 		t.Skipf("this build links drivers/redis %s, whose reads use the whole block", v)
 	}
@@ -165,6 +167,7 @@ func (c *slowWaitAOF) Do(ctx context.Context, cmd streams.Cmd) (streams.Value, e
 // 1ms, DialTimeout 300ms and DurableTimeout 3s, and the server answers the
 // WAITAOF, reached, after a second.
 func TestADurableTimeoutLongerThanTheBlockIsHonoured(t *testing.T) {
+	t.Parallel()
 	fake := &slowWaitAOF{Server: fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"}), delay: time.Second}
 	srv, err := respsrv.Serve(fake, respsrv.Options{Version: "7.4.2"})
 	if err != nil {

@@ -23,6 +23,8 @@ import (
 // against v1.1.2 and runs from the release whose go.mod requires the
 // drivers/redis release that has it.
 func TestARefusedDialIsADefiniteFailure(t *testing.T) {
+	// Serial: it needs its closed port to stay closed, and a parallel test's
+	// server could be given that port.
 	if v, old := driversRedisBefore(t, "v1.1.3"); old {
 		t.Skipf("this build links drivers/redis %s, which reads a refused dial as possibly applied", v)
 	}

@@ -454,6 +454,7 @@ func renderHeaders(h *mq.Headers) string {
 // whether or not the option is set, and a check that cannot fail is exactly
 // what let this reach a container run.
 func TestABlockingReadWaitsOutTheBlockRatherThanTimingOut(t *testing.T) {
+	t.Parallel()
 	const block = 6 * time.Second // > go-redis's 5s default ReadTimeout
 	r := newRig(t, func(c *rd.Config) { c.Block = block })
 	cmder := goredisCommander(t, r.srv.Addr())

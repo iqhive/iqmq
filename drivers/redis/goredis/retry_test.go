@@ -112,6 +112,7 @@ func retryClient(addr string, kind clientKind) redis.UniversalClient {
 // reply is then reported as what it is, a write that may or may not have
 // landed.
 func TestGoRedisDoesNotRetryAWrittenXAdd(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		confirm mq.ConfirmationMode

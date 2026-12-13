@@ -31,6 +31,7 @@ import (
 // and runs from the release whose go.mod requires the drivers/redis release
 // that has it.
 func TestAConsumerClosedWithItsReceiveParkedRemovesItsRow(t *testing.T) {
+	t.Parallel()
 	if v, old := driversRedisBefore(t, "v1.1.3"); old {
 		t.Skipf("this build links drivers/redis %s, whose close leaves the row of a consumer with a read in flight", v)
 	}
@@ -159,6 +160,7 @@ func closeParkedConsumers(t *testing.T, addr string) {
 //
 // The bound is drivers/redis's after v1.1.2, so the test skips against v1.1.2.
 func TestClosingAClientOfManyParkedConsumersTakesOneBound(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out a 5s block")
 	}
