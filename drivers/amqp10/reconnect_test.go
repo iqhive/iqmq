@@ -449,3 +449,55 @@ func TestReconnectBackoffHonoursItsBounds(t *testing.T) {
 		}
 	}
 }
+
+// TestABorrowedClientClosesTheConnectionItDialledItself: the caller lends the
+// first connection, it dies, and the dial loop replaces it with one of the
+// driver's own. Close closed nothing at all under driverkit.ClientBorrowed, so
+// that replacement, its goroutines and the broker's side of it stayed open
+// after the client had gone.
+func TestABorrowedClientClosesTheConnectionItDialledItself(t *testing.T) {
+	peer := newPeer()
+	lent, err := peer.Dial(t.Context(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := aq.BorrowForTest(t.Context(), testProfile(), aq.Config{ReconnectBase: time.Millisecond}, peer, lent)
+	if err != nil {
+		t.Fatalf("opening over the lent connection: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	peer.LastConn().Kill(&amqp.ConnError{})
+	if !aq.AwaitReconnectForTest(b, 1, budget) {
+		t.Fatal("the client did not replace the lent connection, so this test proves nothing")
+	}
+	own := peer.LastConn()
+	if own == lent {
+		t.Fatal("the connection in use is still the lent one, so this test proves nothing")
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if own.Err() == nil {
+		t.Fatal("Close left open the connection the driver dialled itself after the lent one died")
+	}
+}
+
+// TestABorrowedConnectionOutlivesTheClient is the other direction: the
+// connection the caller lent is the caller's, and Close leaves it open.
+func TestABorrowedConnectionOutlivesTheClient(t *testing.T) {
+	peer := newPeer()
+	lent, err := peer.Dial(t.Context(), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := aq.BorrowForTest(t.Context(), testProfile(), aq.Config{}, peer, lent)
+	if err != nil {
+		t.Fatalf("opening over the lent connection: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := lent.Err(); err != nil {
+		t.Fatalf("Close closed the connection the caller lent: %v", err)
+	}
+}

@@ -3,6 +3,7 @@ package amqp10
 import (
 	"context"
 
+	"github.com/iqhive/iqmq/driverkit"
 	"github.com/iqhive/iqmq/drivers/amqp10/internal/client"
 )
 
@@ -67,3 +68,10 @@ type issueOverride struct {
 
 // IssueCredit is the test's stand-in.
 func (r issueOverride) IssueCredit(n uint32) error { return r.issue(n) }
+
+// BorrowForTest opens a backend over a connection the caller lends it, with
+// dialer for the connections that replace it, for this package's tests only.
+// [BackendWithClient] takes a *amqp.Conn, which the scripted peer is not.
+func BorrowForTest(ctx context.Context, p Profile, cfg Config, dialer client.Dialer, conn client.Conn) (*Backend, error) {
+	return openBackend(ctx, p, cfg, dialer, conn, driverkit.ClientBorrowed)
+}

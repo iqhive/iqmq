@@ -73,6 +73,13 @@ type Backend struct {
 	connErr  error
 	addrNext int
 
+	// lent is the connection the caller lent this client under
+	// [driverkit.ClientBorrowed], which Close leaves open, or nil. Ownership
+	// is per connection: once the lent one dies, the dial loop's replacements
+	// are the driver's own and the driver closes them. It is written once, by
+	// [Backend.init], before any goroutine reads it.
+	lent client.Conn
+
 	// supervisor
 	superCtx    context.Context
 	superCancel context.CancelFunc
@@ -172,6 +179,9 @@ func (b *Backend) Facts() Facts { return b.facts }
 // capability table, the error mapping, the base and the supervisor.
 func (b *Backend) init(ctx context.Context, conn client.Conn, own driverkit.Ownership) error {
 	b.conn = conn
+	if !own.Owned() {
+		b.lent = conn
+	}
 	b.clock = b.cfg.Clock
 	if b.clock == nil {
 		b.clock = wallClock{}
@@ -213,12 +223,13 @@ func (b *Backend) init(ctx context.Context, conn client.Conn, own driverkit.Owne
 	}
 	b.reconn = reconn
 
+	// No CloseNative: the ownership is per connection here, so the teardown
+	// closes the connection itself (see [Backend.lent]).
 	base, err := driverkit.NewBase(driverkit.BaseConfig{
 		Info:         b.info(),
 		Capabilities: caps,
 		Native:       client.Native(conn),
 		Ownership:    own,
-		CloseNative:  b.closeNative,
 		Health:       b.health,
 	}, b.teardown)
 	if err != nil {
@@ -374,12 +385,13 @@ func (b *Backend) Conn() client.Conn {
 	return conn
 }
 
-// closeNative closes the connection iqmq owns.
+// closeNative closes the connection in use, unless it is the one the caller
+// lent (see [Backend.lent]).
 func (b *Backend) closeNative() error {
 	b.cmu.Lock()
 	conn := b.conn
 	b.cmu.Unlock()
-	if conn == nil {
+	if conn == nil || conn == b.lent {
 		return nil
 	}
 	return conn.Close()
@@ -427,6 +439,10 @@ func (b *Backend) teardown() error {
 		if err := s.Close(); err != nil && first == nil {
 			first = err
 		}
+	}
+	// Last, because the closes above are written on it.
+	if err := b.closeNative(); err != nil && first == nil {
+		first = err
 	}
 	return first
 }

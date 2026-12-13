@@ -396,7 +396,10 @@ around it.
 
 `Config.NoReconnect` leaves supervision to a caller who brought their own
 connection. A borrowed connection is never closed by the driver
-(`driverkit.Ownership`).
+(`driverkit.Ownership`). Ownership is per connection: once the one you lent
+dies, the connection the driver dials in its place is the driver's own, and
+`Close` closes it. Up to v1.1.4 `Close` left that one open under
+`driverkit.ClientBorrowed`, with its goroutines and the broker's side of it.
 
 ## At-least-once window
 
