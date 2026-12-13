@@ -447,6 +447,15 @@ already holding.
   fetch is filling the driver's tables. `AllowRebalance` is deferred, because a
   member that forgot it would hold the group's rebalance until the
   coordinator's timeout and then be removed from the group.
+- **A `Receive` ends with its context during a rebalance too.** franz-go holds
+  every poll while a rebalance callback runs, whatever the poll's context does,
+  and a revocation waits up to `Config.RevokeWait` for deliveries to settle. So
+  each poll runs on a goroutine of its own, and a `Receive` whose context ends
+  leaves its poll behind. The next `Receive` waits for that poll before it
+  starts another, so a source never has more than one, and what the poll brings
+  is kept for that next `Receive`. A `Receive` used to return up to
+  `RevokeWait` late, and an application that settles on the goroutine it
+  receives on could not settle the deliveries the revocation was waiting for.
 - **`PollFetches`, not `PollRecords`.** franz-go buffers each fetch *response*
   separately and `PollRecords` serves one at a time; a Kafka fetch returns as
   soon as one byte is available, so the first response of a burst routinely

@@ -161,6 +161,9 @@ type source struct {
 	startAt map[int32]int64
 	start   kgo.Offset
 
+	// polling is the poll under way, and nil when none is: see [poll].
+	polling *poll
+
 	closeOnce sync.Once
 	closed    bool
 	wg        sync.WaitGroup
@@ -450,13 +453,119 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 	}
 }
 
-// poll asks the broker once and absorbs what it returns.
+// poll is one PollFetches call, which runs on a goroutine of its own so that a
+// Fetch can stop waiting for it.
+//
+// franz-go starts and ends a poll only between rebalance callbacks, and its
+// wait for one to finish does not watch the poll's context. A revocation's
+// callback waits up to [Config.RevokeWait] for deliveries to settle, so a
+// Fetch that made the call itself outlived its context by as much, and a
+// caller that settles on the goroutine it receives on could not settle the
+// deliveries the callback was waiting for.
+//
+// A source has one poll at a time. A Fetch that stops waiting abandons the
+// poll it waited for, and the next Fetch waits for that one before it starts
+// another, so however many Fetches end during a revocation, one goroutine is
+// left. The source owns it: Close ends the poll and waits for it.
+//
+// What a poll returns is absorbed while franz-go still holds rebalances back
+// for it, by the Fetch that waited or, for an abandoned poll, by the poll's
+// own goroutine, which puts the records in the source's backlog for the next
+// Fetch. So no revocation comes between the records and the state it has to
+// clear, and no record an abandoned poll brought is lost.
+type poll struct {
+	// done is closed once the poll has returned and, when it was abandoned,
+	// once its records are absorbed.
+	done    chan struct{}
+	fetches kgo.Fetches
+	waited  time.Duration
+	// returned and abandoned are under the source's mu. Whichever is set
+	// first decides who absorbs the poll.
+	returned, abandoned bool
+	// err is what absorbing an abandoned poll answered, read after done.
+	err error
+}
+
+// startPoll starts a poll under pctx, or returns the abandoned one that is
+// still under way or whose answer no Fetch has taken yet.
+func (s *source) startPoll(pctx context.Context) (*poll, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, mq.ErrClosed
+	}
+	if s.polling != nil {
+		return s.polling, nil
+	}
+	p := &poll{done: make(chan struct{})}
+	s.polling = p
+	s.wg.Add(1)
+	go s.runPoll(pctx, p)
+	return p, nil
+}
+
+// runPoll is a poll's goroutine.
+func (s *source) runPoll(pctx context.Context, p *poll) {
+	defer s.wg.Done()
+	defer close(p.done)
+	started := time.Now()
+	fetches := s.cl.PollFetches(pctx)
+	waited := time.Since(started)
+	s.mu.Lock()
+	p.fetches, p.waited, p.returned = fetches, waited, true
+	abandoned := p.abandoned
+	s.mu.Unlock()
+	if abandoned {
+		_, p.err = s.absorbPoll(p, nil)
+		s.flushPauses()
+	}
+}
+
+// endPoll is what a Fetch does with the poll it waited for, whether the poll
+// ended or the Fetch's own wait did: it takes the records, or abandons the
+// poll, or leaves one an earlier Fetch abandoned as it is.
+func (s *source) endPoll(p *poll, dst []mq.DriverDelivery) (int, error) {
+	s.mu.Lock()
+	if p.abandoned {
+		defer s.mu.Unlock()
+		select {
+		case <-p.done:
+			s.polling = nil
+			return 0, p.err
+		default:
+			return 0, nil
+		}
+	}
+	if !p.returned {
+		p.abandoned = true
+		s.mu.Unlock()
+		return 0, nil
+	}
+	s.polling = nil
+	s.mu.Unlock()
+	return s.absorbPoll(p, dst)
+}
+
+// absorbPoll hands a poll's records to dst, and to the backlog what does not
+// fit, and lets the group rebalance again.
 //
 // AllowRebalance is the obligation BlockRebalanceOnPoll creates, and it is
 // deferred rather than called at the end of the happy path: a member that
 // forgot it under an error would hold the group's rebalance until the
 // coordinator's rebalance timeout and then be kicked out of the group, which
 // looks to the application like its consumer stopped for no reason.
+func (s *source) absorbPoll(p *poll, dst []mq.DriverDelivery) (int, error) {
+	defer s.cl.AllowRebalance()
+	failed, err := s.fetchErr(p.fetches)
+	if err != nil {
+		return 0, err
+	}
+	return s.absorb(p.fetches, dst, failed, p.waited)
+}
+
+// poll asks the broker once and absorbs what it returns, or returns nothing
+// as soon as ctx ends, the source closes, a held record is due or a settlement
+// frees local work, whatever franz-go is doing ([poll]).
 func (s *source) poll(ctx context.Context, dst []mq.DriverDelivery) (int, error) {
 	pctx, cancel := context.WithCancel(ctx)
 	// Go has no way to derive a context from two parents, and the specification
@@ -495,14 +604,15 @@ func (s *source) poll(ctx context.Context, dst []mq.DriverDelivery) (int, error)
 	// BatchReceive scenario caught. PollFetches takes everything buffered,
 	// and what will not fit in the caller's slice goes into the
 	// per-partition backlog the tracking window already needed.
-	started := time.Now()
-	fetches := s.cl.PollFetches(pctx)
-	defer s.cl.AllowRebalance()
-	failed, err := s.fetchErr(fetches)
+	p, err := s.startPoll(pctx)
 	if err != nil {
 		return 0, err
 	}
-	return s.absorb(fetches, dst, failed, time.Since(started))
+	select {
+	case <-p.done:
+	case <-pctx.Done():
+	}
+	return s.endPoll(p, dst)
 }
 
 // cancelAtDue ends a poll with cancel when the driver's clock reaches due,
