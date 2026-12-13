@@ -1,0 +1,12 @@
+# The docs site's direct dependencies. docs/requirements.txt is compiled from
+# this file with every package pinned and hashed, and the workflows install it
+# with --require-hashes: docs.yml's deploy job holds a token that can push, and
+# an open range would let a new release of any package in the tree run with it.
+# After a change here, from the repository root, with Python 3.12 (the
+# workflows'):
+#
+#   pip-compile --generate-hashes --output-file=docs/requirements.txt docs/requirements.in
+#
+# Dependabot's pip block keeps both files current.
+mkdocs-material>=9.8.0,<10
+mike>=2.2.0,<3
