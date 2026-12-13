@@ -181,7 +181,7 @@ func (s *source) apply(ctx context.Context, p *partState, d *mq.DriverDelivery, 
 		// while the record is held, those records wait in the backlog, and
 		// the partition's fetch loop stops in waitBacklogRoom once that
 		// backlog is full, which is the pause a full tracking window gets.
-		p.held = append(p.held, heldRecord{
+		p.holdLocked(heldRecord{
 			msg: msg, attempt: plan.Attempt,
 			due:   s.b.now().Add(plan.Delay),
 			pause: plan.Pause,
@@ -259,13 +259,14 @@ func (s *source) complete(p *partState, d *mq.DriverDelivery) error {
 		p.dirty = true
 	}
 	delete(p.firstAt, d.Info.Offset)
-	p.dropHeldLocked(d.Info.Offset)
+	dropped := p.dropHeldLocked(d.Info.Offset)
 	s.releaseLocked(p)
-	ready := !p.stale && len(p.backlog) > 0 && !p.tr.Paused() && !p.blockedLocked()
+	ready := dropped || !p.stale && len(p.backlog) > 0 && !p.tr.Paused() && !p.blockedLocked()
 	s.mu.Unlock()
 	if ready {
 		// Only Fetch hands a backlog out, and a Fetch already waiting
-		// would otherwise wait for its whole deadline.
+		// would otherwise wait for its whole deadline. A held record
+		// dropped here may have been what kept a later one back.
 		signal(s.wake)
 	}
 	return nil
@@ -295,15 +296,17 @@ func (s *source) signalReleased() {
 // dropHeldLocked removes a redelivery this offset was waiting for, which is
 // what a completion after a nack means: the caller nacked the delivery, then
 // something completed the offset, and the held record must not be handed out
-// for an offset the tracker has resolved.
-func (p *partState) dropHeldLocked(off int64) {
+// for an offset the tracker has resolved. It reports whether there was one.
+func (p *partState) dropHeldLocked(off int64) bool {
 	out := p.held[:0]
 	for _, h := range p.held {
 		if h.msg.Offset != off {
 			out = append(out, h)
 		}
 	}
+	dropped := len(out) < len(p.held)
 	p.held = out
+	return dropped
 }
 
 // republish publishes the record to the plan's destination and waits for the

@@ -491,7 +491,11 @@ anything is written. A *redelivery* delay is the consumer's business and
 reaches it through the nack strategy: block-partition holds the record in this
 process and redelivers it after the delay, so the delay is volatile — it is
 lost if the process dies, and the record is redelivered immediately by whoever
-takes the partition. `FeatureDelayedRedelivery` is advertised only when
+takes the partition. Records of one partition held at the same time are
+redelivered as their delays end, but never ahead of an earlier record that is
+still held with the block. They used to come back in the order they were
+nacked, so a record nacked with no delay could wait out a longer delay given to
+a later one. `FeatureDelayedRedelivery` is advertised only when
 `Config.Nack` resolves to block-partition or custom.
 
 ## Dead-letter queue

@@ -552,7 +552,11 @@ redelivery. A record already handed out is not called back: one that was out
 before the nack, such as the rest of the same batch, can be handled before the
 redelivery, and one that arrived with the redelivery can be handled before the
 next attempt if the redelivery fails again. A custom plan that sets `Pause`
-gets the same block.
+gets the same block. Records of one partition held at the same time are
+redelivered as their delays end, but never ahead of an earlier record that is
+still held with the block. They used to come back in the order they were
+nacked, so a record nacked with no delay could wait out a longer delay given to
+a later one.
 
 A stop ends a `Receive` that is already waiting on the broker, at once, with
 `CodePoisonMessage`, and nothing more is handed out after it: not a record a

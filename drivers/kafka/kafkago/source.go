@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -37,8 +38,9 @@ type partState struct {
 	// inflight is how many deliveries of this partition have been handed out
 	// and not settled. It is what the end of a generation waits on.
 	inflight int
-	// held are the records a block-partition nack put back, in the order they
-	// were held, each with the time it becomes deliverable again.
+	// held are the records a block-partition nack put back, each with the
+	// time it becomes deliverable again, in offset order
+	// ([partState.nextHeldLocked]).
 	held []heldRecord
 	// backlog are records this source polled and could not track, because the
 	// partition's window was full. They are handed out on a later fetch
@@ -484,6 +486,36 @@ func (p *partState) blockedLocked() bool {
 	return false
 }
 
+// holdLocked puts a nacked record in held, in offset order.
+func (p *partState) holdLocked(h heldRecord) {
+	at := len(p.held)
+	for at > 0 && h.msg.Offset < p.held[at-1].msg.Offset {
+		at--
+	}
+	p.held = slices.Insert(p.held, at, h)
+}
+
+// nextHeldLocked is the index in held of the record to hand out next, or -1
+// when none is held: the one due first, the earlier offset when two are due
+// together, of the records that no earlier one blocks. A record held under a
+// plan that pauses the partition blocks every later one, whatever their
+// delays, because a later record is not handed out until it has been
+// ([heldRecord]'s pause). A record behind it never counts as next, so a wait
+// for the next due time neither ends for a record it may not hand out nor
+// outlasts one it may.
+func (p *partState) nextHeldLocked() int {
+	next := -1
+	for i, h := range p.held {
+		if next < 0 || h.due.Before(p.held[next].due) {
+			next = i
+		}
+		if h.pause {
+			break
+		}
+	}
+	return next
+}
+
 // takeLocal hands out what the source is already holding: the redeliveries a
 // nack is holding whose delay has passed, and then the backlog.
 //
@@ -522,12 +554,13 @@ func (s *source) takeLocal(dst []mq.DriverDelivery) int {
 		if p.stale {
 			continue
 		}
-		for len(p.held) > 0 && n < len(dst) {
-			h := p.held[0]
-			if h.due.After(now) {
+		for n < len(dst) {
+			next := p.nextHeldLocked()
+			if next < 0 || p.held[next].due.After(now) {
 				break
 			}
-			p.held = p.held[1:]
+			h := p.held[next]
+			p.held = slices.Delete(p.held, next, next+1)
 			// The offset is already in the tracker: a redelivery of a record
 			// whose offset never completed must NOT be tracked again, because
 			// Track requires strictly increasing offsets and would refuse it
@@ -553,17 +586,19 @@ func (s *source) takeLocal(dst []mq.DriverDelivery) int {
 	return n
 }
 
-// nextDue is when the earliest held redelivery becomes deliverable.
+// nextDue is when the next held redelivery becomes deliverable
+// ([partState.nextHeldLocked]).
 func (s *source) nextDue() (time.Time, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var due time.Time
 	for _, p := range s.order {
-		if p.stale || len(p.held) == 0 {
+		next := p.nextHeldLocked()
+		if p.stale || next < 0 {
 			continue
 		}
-		if due.IsZero() || p.held[0].due.Before(due) {
-			due = p.held[0].due
+		if at := p.held[next].due; due.IsZero() || at.Before(due) {
+			due = at
 		}
 	}
 	return due, !due.IsZero()
