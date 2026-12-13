@@ -103,6 +103,23 @@ func TestAllocsPublish(t *testing.T) {
 		}
 	})
 
+	t.Run("looped batch", func(t *testing.T) {
+		// A sink without a batch method gets one call per message. The hold
+		// a failure puts on a key costs a batch that succeeds nothing.
+		_, p := allocsAdvPublisher(t, openAllocsPlain, mq.PublisherConfig{})
+		ms := make([]*mq.Message, 8)
+		for i := range ms {
+			ms[i] = &mq.Message{Key: []byte("customer-key-0001"), Body: []byte("body")}
+		}
+		if n := testing.AllocsPerRun(1000, func() {
+			if err := p.PublishBatch(ctx, ms); err != nil {
+				t.Fatal(err)
+			}
+		}); n != 0 {
+			t.Fatalf("PublishBatch of %d messages to a sink without a batch method allocated %v times, want exactly 0", len(ms), n)
+		}
+	})
+
 	t.Run("owned batch", func(t *testing.T) {
 		// PublishBatchOwned's one allocation is its index-aligned record of
 		// which messages the driver took. On a client that keeps order per

@@ -347,6 +347,109 @@ func TestASplitBatchHoldsBackAKeyThatFailedInAnEarlierPiece(t *testing.T) {
 	}
 }
 
+// TestABatchSentOneMessageAtATimeHoldsBackAKeyThatFailed is the same hold for
+// a driver without a batch method, whose batch the core sends one call at a
+// time. The loop went on to the next message of a refused key, so the broker
+// had a1 ahead of the caller's retry of a0. Every message of a run shares one
+// option set here, so the hold across runs has nothing to add.
+func TestABatchSentOneMessageAtATimeHoldsBackAKeyThatFailed(t *testing.T) {
+	t.Parallel()
+	keys := []string{"a", "", "b", "a", "", "b"}
+	bodies := []string{"a0", "k0", "b0", "a1", "k1", "b1"}
+	throttled := &mq.OpError{Driver: "adv", Operation: mq.OpPublish, Topic: "orders", Code: mq.CodeThrottled, Retryable: true}
+	perItem := func(t *testing.T, err error) []error {
+		t.Helper()
+		var be *mq.BatchError
+		if !errors.As(err, &be) || len(be.Errs) != len(bodies) {
+			t.Fatalf("the batch = %v, want a *BatchError with %d results", err, len(bodies))
+		}
+		return be.Errs
+	}
+	surfaces := []struct {
+		name    string
+		cfg     mq.PublisherConfig
+		publish func(t *testing.T, p *mq.PublisherHandle, ms []*mq.Message) []error
+	}{
+		{"PublishBatch", mq.PublisherConfig{}, func(t *testing.T, p *mq.PublisherHandle, ms []*mq.Message) []error {
+			t.Helper()
+			return perItem(t, p.PublishBatch(context.Background(), ms))
+		}},
+		{"PublishItems", mq.PublisherConfig{}, func(t *testing.T, p *mq.PublisherHandle, ms []*mq.Message) []error {
+			t.Helper()
+			items := make([]mq.PublishItem, len(ms))
+			for i, m := range ms {
+				items[i].Message = m
+			}
+			return perItem(t, p.PublishItems(context.Background(), items))
+		}},
+		{"PublishAsync with Batching", mq.PublisherConfig{Batching: mq.BatchingConfig{MaxMessages: 100}}, func(t *testing.T, p *mq.PublisherHandle, ms []*mq.Message) []error {
+			t.Helper()
+			var mu sync.Mutex
+			errs := make([]error, len(ms))
+			for i, m := range ms {
+				if err := p.PublishAsync(context.Background(), m, func(r mq.PublishResult) {
+					mu.Lock()
+					errs[i] = r.Err
+					mu.Unlock()
+				}); err != nil {
+					t.Fatalf("PublishAsync(%d): %v", i, err)
+				}
+			}
+			_ = p.Flush(context.Background())
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(errs)
+		}},
+	}
+	orders := []struct {
+		name    string
+		without []mq.Feature
+		failed  []int
+		sent    []string // what the broker holds once the failures are retried in order
+	}{
+		{"ordered by key", nil, []int{0, 1, 3, 4}, []string{"b0", "b1", "a0", "k0", "a1", "k1"}},
+		{"not ordered by key", []mq.Feature{mq.FeatureOrderedByKey}, []int{0, 1}, []string{"b0", "a1", "k1", "b1", "a0", "k0"}},
+	}
+	for _, s := range surfaces {
+		for _, order := range orders {
+			t.Run(s.name+"/"+order.name, func(t *testing.T) {
+				t.Parallel()
+				b := newAdvBroker(openPlain, order.without...)
+				b.setFail(func(_ int, m *mq.Message) error {
+					if body := string(m.Body); body == "a0" || body == "k0" {
+						return throttled
+					}
+					return nil
+				})
+				p := advPublisher(t, b, s.cfg)
+				ms := make([]*mq.Message, len(bodies))
+				for i := range ms {
+					ms[i] = &mq.Message{Key: []byte(keys[i]), Body: []byte(bodies[i])}
+				}
+				errs := s.publish(t, p, ms)
+				b.setFail(nil)
+				for i, err := range errs {
+					if want := slices.Contains(order.failed, i); (err != nil) != want {
+						t.Errorf("%s = %v, want a failure: %v", bodies[i], err, want)
+					}
+					if err == nil {
+						continue
+					}
+					if mq.IsAmbiguous(err) || !mq.IsRetryable(err) {
+						t.Errorf("%s = %v, want a definite, retryable answer", bodies[i], err)
+					}
+					if err := p.Publish(context.Background(), ms[i]); err != nil {
+						t.Fatalf("the retry of %s: %v", bodies[i], err)
+					}
+				}
+				if got := b.bodies(); !slices.Equal(got, order.sent) {
+					t.Errorf("after the failures were retried in order the broker took %q, want %q", got, order.sent)
+				}
+			})
+		}
+	}
+}
+
 // TestAKeyThatFailedIsHeldBackAcrossOptionRuns is the same hold across the
 // runs PublishItems and the Batching flusher cut a batch into by option set.
 // A FIFO caller who gives every message its own DedupKey, the use PublishItem

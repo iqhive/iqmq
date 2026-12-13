@@ -48,8 +48,9 @@ type PublishItem struct {
 // at a time, because the specification gives a native batch one option set for every message
 // in it. Ordering items by their option set is therefore worth doing when a
 // batch is large. A run larger than the broker's maximum is split as
-// PublishBatch splits a batch, and a key that failed in one piece is held
-// back from the later ones in the same way. On a client that keeps order per
+// PublishBatch splits a batch, and a driver without native batching gets one
+// call per message. Either way a key that failed is held back from the rest of
+// the run, as PublishBatch holds it. On a client that keeps order per
 // key the hold also crosses runs: a key with a message that failed in one run
 // has nothing more sent in the later runs, so a caller who gives every
 // message its own dedup key still retries the failures in order.

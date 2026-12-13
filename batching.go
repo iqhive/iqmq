@@ -493,21 +493,16 @@ func (f *publishFlusher) stop() {
 // give them: a publication's callback reports that publication's outcome.
 // Splitting a batch larger than the broker's maximum, re-aligning each
 // piece's results at the piece's offset, holding back a key whose message
-// failed in an earlier piece, and stopping early on an error that means the
-// sink cannot continue are all the same rules PublishBatch follows
+// failed in an earlier piece, or in an earlier call to a sink without a batch
+// method, and stopping early on an error that means the sink cannot continue
+// are all the same rules PublishBatch follows
 func (p *PublisherHandle) sendAligned(ctx context.Context, ms []*Message, o *PublishOptions, errs []error) {
-	if p.batch == nil || len(ms) == 1 {
-		for i, m := range ms {
-			errs[i] = p.sink.Publish(ctx, m, o)
-			if errs[i] != nil && isFatalBatch(errs[i]) {
-				fillNotAttempted(errs[i+1:], p.notAttempted(errs[i]))
-				return
-			}
-		}
-		return
-	}
 	// errs is not nil, so every outcome lands in it, the driver's first
 	// error among them.
+	if p.batch == nil || len(ms) == 1 {
+		_, _ = p.sendEach(ctx, ms, o, errs)
+		return
+	}
 	_, _ = p.splitBatch(ctx, ms, o, errs)
 }
 

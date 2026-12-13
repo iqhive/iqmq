@@ -342,13 +342,14 @@ func (p *PublisherHandle) publishOne(ctx context.Context, m *Message, o *Publish
 // without it gets one call per message. Both report the same thing, which is
 // what FuzzBatchResults checks.
 //
-// The one difference is a split on a client that keeps order per key
-// (FeatureOrderedByKey): a key with a message that failed in one piece has
-// nothing more sent in the later pieces, and a keyless message counts as one
-// key. Each message held back gets a definite, retryable error that says it
-// was never attempted, so retrying the failures in order keeps every key in
-// order, as one native call to a broker that stops a group at its first
-// failure would.
+// On a client that keeps order per key (FeatureOrderedByKey), a key with a
+// message that failed has nothing more sent in the later pieces, or in the
+// later calls for a driver without native batching, and every keyless message
+// counts as one key. Each message held back gets a definite, retryable error
+// that says it was never attempted, so retrying the failures in order keeps
+// every key in order, as one native call to a broker that stops a group at its
+// first failure would. What happens to a key inside one native call is the
+// broker's to decide.
 func (p *PublisherHandle) PublishBatch(ctx context.Context, ms []*Message, opts ...PublishOption) error {
 	if len(ms) == 0 {
 		return nil
@@ -680,9 +681,30 @@ func fillNotAttempted(dst []error, na error) {
 // loopBatch is the adapter the specification promises a driver that cannot batch: one native
 // call per message, reporting exactly what a native batch would have.
 func (p *PublisherHandle) loopBatch(ctx context.Context, ms []*Message, o *PublishOptions) error {
-	var errs []error
+	errs, first := p.sendEach(ctx, ms, o, nil)
+	return p.batchOutcome(ms, errs, first)
+}
+
+// sendEach publishes ms one native call at a time and writes each message's
+// outcome into errs at its index. It is splitBatch for a sink without a batch
+// method, with the same results: a nil errs is allocated at the first failure,
+// and it returns errs and the driver's first error.
+//
+// On a client that may keep order per key it holds a key back as sendHeld
+// does, every message being a piece of its own. The loop went on to the next
+// message of a refused key, which reached the broker ahead of the caller's
+// retry of the refused one. held is nil until a message fails, so a batch that
+// succeeds looks nothing up and allocates nothing.
+func (p *PublisherHandle) sendEach(ctx context.Context, ms []*Message, o *PublishOptions, errs []error) ([]error, error) {
 	var first error
+	var held map[string]error
 	for i, m := range ms {
+		if held != nil {
+			if na, ok := held[string(m.Key)]; ok {
+				errs[i] = na
+				continue
+			}
+		}
 		err := p.sink.Publish(ctx, m, o)
 		if err == nil {
 			continue
@@ -698,8 +720,15 @@ func (p *PublisherHandle) loopBatch(ctx context.Context, ms []*Message, o *Publi
 			fillNotAttempted(errs[i+1:], p.notAttempted(err))
 			break
 		}
+		if p.keyOrder && i+1 < len(ms) {
+			// The key is not held yet: a held key's messages are not sent.
+			if held == nil {
+				held = make(map[string]error)
+			}
+			held[string(m.Key)] = p.notAttempted(err)
+		}
 	}
-	return p.batchOutcome(ms, errs, first)
+	return errs, first
 }
 
 // batchOutcome turns the per-message results into the batch's one error and

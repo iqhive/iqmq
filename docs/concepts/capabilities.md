@@ -88,7 +88,8 @@ is refused locally with `mq.ErrMessageTooLarge` rather than round-tripped to be
 rejected. `MaxBatchMessages` is honoured by splitting: a batch larger than the
 broker takes goes out in pieces of that size. On a client with
 `FeatureOrderedByKey`, a key whose message failed in one piece is held back
-from the later pieces (see [Confirmation](confirmation.md)). The core does not check
+from the later pieces, and a driver without native batching holds it back from
+the later messages (see [Confirmation](confirmation.md)). The core does not check
 `MaxHeaderBytes` or `MaxBatchBytes`. They are advertised for you to read, and a
 driver that enforces them does so on its own publish path; `Headers.Validate`
 is the check for the two header limits, for a driver or a caller that wants it.
