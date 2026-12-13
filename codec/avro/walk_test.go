@@ -386,6 +386,71 @@ func TestRecordNestingIsBounded(t *testing.T) {
 	}
 }
 
+// TestAnysHoldingPointersDoNotUseUpTheDepthBound: the library counts a level
+// for each any in the target that holds a pointer, so a body at the bound,
+// which decodes into plain structs, was refused as corrupt for a target with
+// two of them. The bound on the body is the same for every target.
+func TestAnysHoldingPointersDoNotUseUpTheDepthBound(t *testing.T) {
+	type node struct {
+		Kids any `avro:"kids"`
+	}
+	// Each level of the target is an any holding a pointer, for the array and
+	// for the record in it, and the target leads back to itself, so it has one
+	// for every level of any body.
+	loop := &node{}
+	kids := []any{loop}
+	loop.Kids = &kids
+	c := newCodec(t, iqavro.Config{Schema: `{"type":"record","name":"Node","fields":[{"name":"kids","type":{"type":"array","items":"Node"}}]}`})
+	// n records, each in the array of the one above, then an empty array: 2n
+	// levels.
+	body := func(n int) []byte {
+		b := bytes.Repeat([]byte{0x02}, n-1)
+		return append(b, make([]byte, n)...)
+	}
+	half := iqavro.MaxDepthForTest / 2
+	for _, tc := range []struct {
+		name   string
+		target any
+	}{
+		{"an any holding a pointer at every level", loop},
+		{"an any at the top", func() any { var v any = loop; return &v }()},
+		{"an empty any", new(any)},
+	} {
+		if err := c.Unmarshal(body(half), tc.target); err != nil {
+			t.Errorf("%s: %d levels = %v, want nil", tc.name, 2*half, err)
+		}
+		refused(t, tc.name+": one record past the bound", c.Unmarshal(body(half+1), tc.target), iqavro.ErrDepthForTest)
+		refused(t, tc.name+": 1 MiB of records", c.Unmarshal(body(1<<19), tc.target), iqavro.ErrDepthForTest)
+	}
+
+	// Two anys over a list at the bound: one level more than one spare level.
+	type list struct {
+		Next *list `avro:"next"`
+	}
+	type mid struct {
+		B any `avro:"b"`
+	}
+	type outer struct {
+		A any `avro:"a"`
+	}
+	c = newCodec(t, iqavro.Config{Schema: `{"type":"record","name":"Outer","fields":[{"name":"a","type":
+ {"type":"record","name":"Mid","fields":[{"name":"b","type":
+  {"type":"record","name":"List","fields":[{"name":"next","type":["null","List"]}]}}]}}]}`})
+	const nodes = iqavro.MaxDepthForTest - 2
+	b := append(bytes.Repeat([]byte{0x02}, nodes-1), 0x00)
+	got := &list{}
+	if err := c.Unmarshal(b, &outer{A: &mid{B: got}}); err != nil {
+		t.Fatalf("%d levels into two anys holding pointers = %v, want nil", iqavro.MaxDepthForTest, err)
+	}
+	n := 0
+	for p := got; p != nil; p = p.Next {
+		n++
+	}
+	if n != nodes {
+		t.Fatalf("the list came back with %d nodes, want %d", n, nodes)
+	}
+}
+
 // Schemas whose every level of nesting is a record and an array (nestSchema)
 // or a record and a map (nestMapSchema), and a chain of records each ending in
 // two zero-width records (zeroDeepSchema), for

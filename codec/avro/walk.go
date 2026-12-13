@@ -25,11 +25,8 @@ import (
 // matching Go type, read without a step of recursion and do not count. The
 // walk counted it, so a value Marshal wrote at the bound with one in its
 // deepest record was refused by the same codec (hunt 11 cx11-8). The library's
-// generic decoder (into an any, or a slice of another Go type) does count it,
-// and as nothing nests in such an array it adds at most one level: New gives
-// the decoder a bound of maxDepth+1 and the encoder maxDepth, so the library
-// never refuses a body the walk passed, and the walk never refuses a body
-// Marshal wrote.
+// generic decoder (into an any, or a slice of another Go type) does count it:
+// see decoderDepth.
 //
 // Without a bound a recursive schema nested as deep as MaxBytes allowed (one
 // byte per level, so 8 Mi levels at the default), which is more stack than a
@@ -41,6 +38,26 @@ import (
 // few megabytes of stack, so a hostile body costs a few megabytes rather than
 // the process.
 const maxDepth = 10_000
+
+// decoderDepth is the Config.MaxDepth the library decodes with. It is past
+// maxDepth because the library's decoders count two things the walk does not,
+// so that the library never refuses a body the walk passed, and the walk never
+// refuses a body Marshal wrote:
+//
+//   - an array of scalars, in the generic decoder. Nothing nests in one, so it
+//     adds at most one level;
+//   - an any in the target that holds a pointer, when they decode into what it
+//     points at. An any sits in the Go value of a record or an array, or at the
+//     top, so a target with one at each has one for each level of the body.
+//
+// It does not let a body nest deeper. The walk refuses a body past maxDepth
+// before the library sees it, and only the target can add a level of the second
+// kind: the library puts no pointer it would follow in an any, and a target
+// whose anys lead back to themselves without a level of the body in between is
+// refused (loopsThroughAnInterface). A target that chains several anys, each
+// holding a pointer to the next, at every one of 10,000 levels would pass this
+// bound too; it is refused with the library's own depth error.
+const decoderDepth = 2*maxDepth + 1
 
 // The library's own bound on array elements that take no bytes (from the
 // release after iqhive/avro v2.36.0), which the walk applies as the library

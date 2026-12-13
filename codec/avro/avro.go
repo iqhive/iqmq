@@ -273,9 +273,10 @@
 // encoder counts them: an array of booleans, ints, longs, floats, doubles or
 // strings is not a level, as the encoder and the decoder into a slice of that
 // Go type do not count it. New sets the encoder's MaxDepth to the same bound, so the
-// codec decodes whatever it encodes, and its decoders' to one more, as the
-// generic decoder counts that array and nothing nests in it, so the library
-// never refuses a body for its depth that the walk passed. An element that
+// codec decodes whatever it encodes, and its decoders' to more, as they count
+// levels that are the target's and not the body's (that array in the generic
+// decoder, and each pointer an any in the target holds), so the library never
+// refuses a body for its depth that the walk passed. An element that
 // costs a byte is already bounded by MaxBytes, so only zero-byte elements
 // (null, a fixed of size 0, a record of
 // nothing else) need a budget of their own, and the walk counts those rather
@@ -477,14 +478,14 @@ func New(c Config) (codec.Codec, error) {
 	// library's is never used here.
 	cfg := avro.Config{
 		TagKey: c.TagKey,
-		// The walk's bound, counted as the library's encoder counts it, and
-		// one more for its decoders (walk.go, maxDepth).
+		// The walk's bound, counted as the library's encoder counts it. Its
+		// decoders get decoderDepth (walk.go).
 		MaxDepth:          maxDepth,
 		MaxSliceAllocSize: elems,
 		MaxByteSliceSize:  strMax,
 	}
 	api := cfg.Freeze()
-	cfg.MaxDepth = maxDepth + 1
+	cfg.MaxDepth = decoderDepth
 	readAPI := cfg.Freeze()
 	ac := &avroCodec{
 		api:          api,
