@@ -42,8 +42,9 @@ const jsonv2Available = true
 // rejected rather than silently repaired, struct field names match
 // case-sensitively, HTML-sensitive runes are not escaped, and omitempty omits
 // a field only when its JSON value is empty, so a zero number or false is
-// written. None of them changes the Go value a body decodes to; the bytes
-// differ where those defaults differ, which the model test pins.
+// written. None of them changes the Go value a body decodes to in a fresh
+// target; the bytes differ where those defaults differ, which the model test
+// pins. In a target used before, v2 adds an object to a map v1 would replace.
 type jsonV2 struct {
 	// writers keeps the writer off the heap on the append path; the writer
 	// itself would otherwise escape into the io.Writer interface on every

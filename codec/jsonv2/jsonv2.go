@@ -16,6 +16,11 @@
 // implementation could be wired in for older toolchains without adding a
 // dependency to the stdlib-only core.
 //
+// Decoding an object into a target used before adds it to the map an any in the
+// target holds, as encoding/json/v2 does and encoding/json does not, so keys of
+// the earlier message stay; codec.Typed decodes into a fresh value and is not
+// affected.
+//
 // All values returned here are stateless and safe for concurrent use.
 package jsonv2
 
