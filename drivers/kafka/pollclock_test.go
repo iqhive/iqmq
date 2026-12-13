@@ -65,6 +65,7 @@ func TestAHeldRedeliveryWakesFetchOnTheConfiguredClock(t *testing.T) {
 // held. The source looked only at the record it had held first, so a record
 // nacked with no delay waited out a minute given to a later one.
 func TestABlockingNackKeepsThePartitionsOrder(t *testing.T) {
+	t.Parallel()
 	const min = time.Minute
 	type nack struct {
 		record int

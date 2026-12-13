@@ -32,6 +32,8 @@ import (
 // batch that lingers. Config.UnboundedDelivery, which turns the option off,
 // does not help with the second.
 func TestOneCallersCancellationFailsNoOtherPublication(t *testing.T) {
+	// Serial: franz-go counts A as buffered before it places it, and beside other
+	// tests A's call could end in between. Its deadline cases also give A 50ms.
 	type setup struct {
 		name      string
 		linger    bool
@@ -171,6 +173,7 @@ func TestOneCallersCancellationFailsNoOtherPublication(t *testing.T) {
 // record would join it. A's end comes as the partitioner reads A's context,
 // before it places the record, or once franz-go has placed it in the batch.
 func TestAPublishEndedInsideProduceStopsWaiting(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		placed bool // A's call ends after franz-go placed its record
@@ -310,6 +313,7 @@ func TestAPublishEndedInsideProduceStopsWaiting(t *testing.T) {
 // the partitioner reads A's context, before it places the record, or once
 // franz-go has placed it.
 func TestAnUnconfirmedPublishEndedInsideProduceFailsNoOtherPublication(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"ConfirmNone Publish", "PublishAsync", "PublishOwned"} {
 		for _, placed := range []bool{false, true} {
 			name := kind + "/cancelled before it was placed"
@@ -449,6 +453,7 @@ func TestAnUnconfirmedPublishEndedInsideProduceFailsNoOtherPublication(t *testin
 // dead-letter topic, whose wait is bounded by Config.RequestTimeout and was
 // held for all of it.
 func TestANackMoveEndedInsideProduceStopsWaiting(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		placed bool

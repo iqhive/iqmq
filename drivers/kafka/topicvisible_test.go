@@ -48,6 +48,7 @@ func notReportedFor(t *testing.T, cl *kfake.Cluster, topic string, d time.Durati
 // EnsureTopic now returns once the broker reports the topic, whether it
 // created it or found it created by another process a moment before.
 func TestARecordPublishedAfterEnsureTopicAndTheOpenArrives(t *testing.T) {
+	t.Parallel()
 	for _, elsewhere := range []bool{false, true} {
 		name := "created by EnsureTopic"
 		if elsewhere {
@@ -123,6 +124,7 @@ func TestATopicEnsuredIsListedAtOnce(t *testing.T) {
 // existed, and is not usable yet, so EnsureTopic fails with a reason a retry
 // can cure rather than reporting success.
 func TestEnsureTopicThatTheBrokerNeverReportsIsRetryable(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("never-reported")
 	cl := cluster(t, 1, nil)
 	c := openOn(t, cl)
@@ -148,6 +150,7 @@ func TestEnsureTopicThatTheBrokerNeverReportsIsRetryable(t *testing.T) {
 // between was skipped. EnsureSubscription now waits for the topic as
 // EnsureTopic does.
 func TestARecordPublishedAfterEnsureSubscriptionArrives(t *testing.T) {
+	t.Parallel()
 	const sub = "g-ensured-sub"
 	topic := newTopic("ensured-sub")
 	cl := cluster(t, 1, []string{topic})
@@ -180,6 +183,7 @@ func TestARecordPublishedAfterEnsureSubscriptionArrives(t *testing.T) {
 // report within the bound has none to commit. EnsureSubscription returned nil
 // for it, reporting a subscription that did not exist.
 func TestEnsureSubscriptionOfATopicThatDoesNotExistIsNotFound(t *testing.T) {
+	t.Parallel()
 	c := openOn(t, cluster(t, 1, nil))
 	adm, err := c.Admin()
 	if err != nil {
@@ -202,6 +206,7 @@ func TestEnsureSubscriptionOfATopicThatDoesNotExistIsNotFound(t *testing.T) {
 // It used to get the broker's last answer: Unavailable from EnsureTopic and a
 // NotFound no retry cures from EnsureSubscription, for a topic that exists.
 func TestATopicWaitTheCallerEndsReturnsTheContextError(t *testing.T) {
+	t.Parallel()
 	for _, call := range []string{"EnsureTopic", "EnsureSubscription"} {
 		for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
 			t.Run(call+" "+want.Error(), func(t *testing.T) {
@@ -255,6 +260,7 @@ func TestATopicWaitTheCallerEndsReturnsTheContextError(t *testing.T) {
 // driver's own 30 s answer arrives first, waited the whole 60 s for a
 // subscription on a topic that does not exist.
 func TestATopicWaitEndsAtTheDriversBoundUnderALongerDeadline(t *testing.T) {
+	t.Parallel()
 	for _, call := range []string{"EnsureTopic", "EnsureSubscription"} {
 		t.Run(call, func(t *testing.T) {
 			topic := newTopic("longer-deadline")
@@ -305,6 +311,7 @@ func TestATopicWaitEndsAtTheDriversBoundUnderALongerDeadline(t *testing.T) {
 // ListTopics on an ended context answers the context's error, as `iqmq
 // topology apply`'s re-read needs to tell a cut read from a listing.
 func TestListTopicsAfterAWaitForATopicThatDoesNotExist(t *testing.T) {
+	t.Parallel()
 	topic, missing := newTopic("listed-after"), newTopic("listed-missing")
 	cl := cluster(t, 1, []string{topic})
 	c := openOn(t, cl)

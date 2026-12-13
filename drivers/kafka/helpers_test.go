@@ -2,6 +2,7 @@ package kafka_test
 
 import (
 	"context"
+	"net"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -41,6 +42,34 @@ func cluster(tb testing.TB, partitions int32, topics []string, opts ...kfake.Opt
 	}
 	tb.Cleanup(c.Close)
 	return c
+}
+
+// closeForGood stops c and holds its port until the test ends, hanging up on
+// whoever dials it. A port let go can be given to a cluster of another test, in
+// this process or another, and that cluster would then answer for c.
+func closeForGood(tb testing.TB, c *kfake.Cluster) {
+	tb.Helper()
+	addr := c.ListenAddrs()[0]
+	c.Close()
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		tb.Fatalf("holding the closed cluster's port: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	tb.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
 }
 
 // config is the driver configuration the tests use against a kfake cluster.

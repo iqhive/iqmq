@@ -195,7 +195,7 @@ func TestEveryAdminCallFailsOnceTheClusterIsGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Admin(): %v", err)
 	}
-	c.Close()
+	closeForGood(t, c)
 
 	for _, tc := range adminCalls(a, "orders", "workers") {
 		if tc.name == "EnsureSubscription" {
@@ -371,6 +371,7 @@ func offsetsUnlisted(req kmsg.Request) kmsg.Response {
 // a partition whose end offset could not be listed was left out of a total
 // still reported as known.
 func TestStatsReportsAFailedRoundTrip(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		key  kmsg.Key
@@ -416,6 +417,7 @@ func TestStatsReportsAFailedRoundTrip(t *testing.T) {
 // coordinator never finished loading, never returned. Every Admin call
 // applies Config.RequestTimeout to such a context.
 func TestConsumerOpenIsBoundedWhileTheCoordinatorIsNotReady(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("open-bounded")
 	cl := cluster(t, 1, []string{topic})
 	c := openOn(t, cl)

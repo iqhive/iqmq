@@ -34,6 +34,7 @@ import (
 // lease was lost. A caller reads that as "somebody else has it, forget it",
 // and the record's only trace is a copy nobody knows about.
 func TestNackBatchKeepsAMixedSettlementOutcome(t *testing.T) {
+	t.Parallel()
 	topic, dlq := newTopic("mixed-settle"), newTopic("mixed-settle-dead")
 	cl := cluster(t, 1, []string{topic, dlq})
 	b := backendOn(t, cl, func(cfg *kq.Config) { cfg.NackConfig.DeadLetterTopic = dlq })

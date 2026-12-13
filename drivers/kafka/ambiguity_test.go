@@ -47,6 +47,7 @@ import (
 // answers before — retried, all three end in the same place, and reporting any
 // of them as a definite failure is what makes a caller publish twice.
 func TestAmbiguousPublishAfterRetries(t *testing.T) {
+	t.Parallel()
 	for _, ke := range []*kerr.Error{
 		kerr.RequestTimedOut,
 		kerr.NotEnoughReplicasAfterAppend,
@@ -173,6 +174,7 @@ func openRetryingIntoUnknownTopics(t *testing.T, cl *kfake.Cluster, topic string
 // is not ambiguous at all. The driver's rule for it only matters for a
 // caller who reaches the error through a path franz-go does not resolve.
 func TestAmbiguousPublishOnBrokenIdempotence(t *testing.T) {
+	t.Parallel()
 	for _, ke := range []*kerr.Error{
 		kerr.OutOfOrderSequenceNumber,
 		kerr.UnknownProducerID,
@@ -295,6 +297,7 @@ func TestAmbiguousPublishOnCancellationAfterBuffering(t *testing.T) {
 // reconciles a publication that certainly did not happen. The log is read at
 // the end to show that it did not.
 func TestDefinitePublishCancelledWhileWaitingForBufferRoom(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		publish func(context.Context, *mq.PublisherHandle) error
@@ -384,6 +387,7 @@ func TestDefinitePublishCancelledWhileWaitingForBufferRoom(t *testing.T) {
 // so its answer is an unknown outcome, or the refusal itself when the promise
 // happened to run before the call finished. Either carries the cancellation.
 func TestUnconfirmedPublishCancelledWhileWaitingForBufferRoomIsNotAdmitted(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		confirm mq.ConfirmationMode
@@ -559,6 +563,7 @@ func (h *cancelOnProduce) on(body string, c context.CancelFunc) {
 // The backends are closed only when the publication returned, because a
 // Close behind a stuck promise goroutine does not return.
 func TestAnUnconfirmedPublishInsideAPromiseReturns(t *testing.T) {
+	t.Parallel()
 	// A full buffer: the callback's own record still counts against
 	// MaxBufferedRecords while its promise runs, so the publication waits
 	// for room until its context ends.
@@ -693,6 +698,7 @@ func awaitInner(t *testing.T, inner <-chan error, cause error, closeAll func()) 
 // of a move as one that may have been sent. The dead-letter topic is read at
 // the end to show that nothing reached it.
 func TestDefiniteMoveCancelledWhileWaitingForBufferRoom(t *testing.T) {
+	t.Parallel()
 	topic, dlq := newTopic("move-room"), newTopic("move-room-dead")
 	cl := cluster(t, 1, []string{topic, dlq})
 	c, b := openPair(t, cl, func(cfg *kq.Config) {
@@ -764,6 +770,7 @@ func TestDefiniteMoveCancelledWhileWaitingForBufferRoom(t *testing.T) {
 // was for, as every other failure of a move does: the definite answer was
 // built afresh and dropped it.
 func TestDefiniteMoveWhoseTopicNeverResolved(t *testing.T) {
+	t.Parallel()
 	topic, dlq := newTopic("move-unresolved"), newTopic("move-unresolved-dead")
 	cl := cluster(t, 1, []string{topic, dlq})
 	c, b := openPair(t, cl, func(cfg *kq.Config) { cfg.NackConfig.DeadLetterTopic = dlq })
@@ -816,6 +823,7 @@ func TestDefiniteMoveWhoseTopicNeverResolved(t *testing.T) {
 // timeout's last error. A fenced producer is a conflict with the producer that
 // fenced it, and only a new client can publish again.
 func TestDefinitePublishOfARecordFranzGoNeverPlaced(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name      string
 		code      mq.ErrorCode
@@ -842,7 +850,7 @@ func TestDefinitePublishOfARecordFranzGoNeverPlaced(t *testing.T) {
 				t.Fatalf("opening a publisher: %v", err)
 			}
 			defer func() { _ = p.Close() }()
-			cl.Close()
+			closeForGood(t, cl)
 			return b, p.Publish(t.Context(), &mq.Message{Body: []byte("never sent")})
 		}},
 		{"an abort of the buffered records", mq.CodeCanceled, false, kgo.ErrAborting, 0, func(t *testing.T) (*kq.Backend, error) {
@@ -926,6 +934,7 @@ func TestDefinitePublishOfARecordFranzGoNeverPlaced(t *testing.T) {
 // TestAmbiguousPublishCountsUp: a deployment that cannot resolve an ambiguous
 // publication on its own at least has to be able to see that one happened.
 func TestAmbiguousPublishCountsUp(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("ambig-count")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)
@@ -946,6 +955,7 @@ func TestAmbiguousPublishCountsUp(t *testing.T) {
 // message, because a caller reconciling a batch has to know WHICH messages it
 // cannot account for.
 func TestAmbiguousBatchIsIndexAligned(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("ambig-batch")
 	cl := cluster(t, 1, []string{topic})
 	c := openOn(t, cl)
@@ -988,6 +998,7 @@ func TestAmbiguousBatchIsIndexAligned(t *testing.T) {
 // must not acknowledge the original either, because the record may be in two
 // places or in none and only one of those is safe to forget.
 func TestAmbiguousRepublicationNeverAcks(t *testing.T) {
+	t.Parallel()
 	topic, dlq := newTopic("ambig-dl"), newTopic("ambig-dl-dead")
 	cl := cluster(t, 1, []string{topic, dlq})
 	c := openOn(t, cl, func(cfg *kq.Config) { cfg.NackConfig.DeadLetterTopic = dlq })

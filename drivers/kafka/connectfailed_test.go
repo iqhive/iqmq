@@ -101,8 +101,10 @@ func awaitUnreachable(t *testing.T, errc <-chan error, lookup bool) error {
 // record that may be in the log, and a caller who repeated it put it there
 // twice. A refused dial is the same case, so it is held here as well.
 func TestAmbiguousPublishWhenNoBrokerCanBeReached(t *testing.T) {
+	t.Parallel()
 	for _, tc := range unreachable {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			topic := newTopic("ambig-unreachable")
 			cl := cluster(t, 1, []string{topic})
 			c, _, cut := openUnreachable(t, cl, tc.lookup)
@@ -124,8 +126,10 @@ func TestAmbiguousPublishWhenNoBrokerCanBeReached(t *testing.T) {
 // the nack must not report a definite refusal a caller would retry into a
 // second copy.
 func TestAmbiguousMoveWhenNoBrokerCanBeReached(t *testing.T) {
+	t.Parallel()
 	for _, tc := range unreachable {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			topic, dlq := newTopic("ambig-unreachable-move"), newTopic("ambig-unreachable-move-dead")
 			cl := cluster(t, 1, []string{topic, dlq})
 			// The move's wait is bounded by RequestTimeout, which has to

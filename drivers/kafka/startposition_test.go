@@ -138,6 +138,7 @@ func TestARecordPublishedAfterTheOpenArrivesWhenTheStartTookAnotherRead(t *testi
 // record was lost there too. The start is now read once before the group's
 // positions.
 func TestARecordPublishedAfterTheOpenArrivesWhileTheCoordinatorLoads(t *testing.T) {
+	t.Parallel()
 	const sub = "g-start-coordinator"
 	for _, tc := range []struct {
 		name string
@@ -224,6 +225,7 @@ func TestARecordPublishedAfterTheOpenArrivesWhenARequestToOneLeaderWasLost(t *te
 // server error among them, is asked again only until the open's bound ends,
 // and one that cannot is not asked again at all.
 func TestAStartPositionTheOpenCouldNotReadIsReported(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		partitions int32
@@ -297,6 +299,7 @@ func TestAStartPositionTheOpenCouldNotReadIsReported(t *testing.T) {
 // may be delivered, and the record published once the partition is consuming
 // must be the first delivery.
 func TestAStartSequenceBeyondTheOffsetRangeStartsAtTheEnd(t *testing.T) {
+	t.Parallel()
 	for _, unread := range []bool{false, true} {
 		for _, seq := range []uint64{1 << 40, 1 << 63, math.MaxUint64} {
 			name := strconv.FormatUint(seq, 10)
@@ -304,6 +307,7 @@ func TestAStartSequenceBeyondTheOffsetRangeStartsAtTheEnd(t *testing.T) {
 				name += " whose log the open could not read"
 			}
 			t.Run(name, func(t *testing.T) {
+				t.Parallel()
 				topic := newTopic("start-seq")
 				cl := cluster(t, 1, []string{topic})
 				c := openOn(t, cl)

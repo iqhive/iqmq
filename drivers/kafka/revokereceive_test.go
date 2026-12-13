@@ -19,6 +19,7 @@ import (
 // deliveries are settled here after such Receives, which is accepted only
 // while the revocation still waits.
 func TestAReceiveDuringARevocationEndsWithItsContext(t *testing.T) {
+	// Serial: it counts the goroutines of the process.
 	topic := newTopic("revoke-receive")
 	cl := cluster(t, 2, []string{topic})
 	const sub = "g-revoke-receive"

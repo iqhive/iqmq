@@ -62,6 +62,7 @@ func moveIt(d *mq.Delivery, route moveRoute, retry, dlq string) (string, error) 
 // unknown outcome, and the delivery stayed in flight for good: the move after
 // a long hold that the review found. The helper's DeliveryTimeout is a second.
 func TestAMovedCopyIsStampedWithTheMoveTime(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		route   moveRoute
 		created bool

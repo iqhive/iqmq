@@ -55,6 +55,7 @@ func silentBroker(t *testing.T) string {
 // whatever the caller's deadline, and Open closed its client when the context
 // ended to cut it short (TestFranzGoPingOnASilentBrokerEndsAtTheContextsEnd).
 func TestOpenOnASilentBrokerEndsAtTheCallersDeadline(t *testing.T) {
+	// Serial: the leak check counts every goroutine of the process.
 	for _, tc := range []struct {
 		name string
 		want error
@@ -103,6 +104,7 @@ func TestOpenOnASilentBrokerEndsAtTheCallersDeadline(t *testing.T) {
 // case is a set-up that waits on the handshake rather than on ApiVersions; it
 // ended at the deadline before v1.22.3 too.
 func TestFranzGoPingOnASilentBrokerEndsAtTheContextsEnd(t *testing.T) {
+	// Serial: the leak check counts every goroutine of the process.
 	for _, tc := range []struct {
 		name string
 		opts []kgo.Opt
@@ -142,6 +144,7 @@ func TestFranzGoPingOnASilentBrokerEndsAtTheContextsEnd(t *testing.T) {
 // leave behind. Before franz-go v1.22.3 both waited for those timeouts, and
 // kafka.md said they still did.
 func TestOpenWithClientAndALaterRequestOnASilentBrokerEndAtTheCallersDeadline(t *testing.T) {
+	// Serial: the leak check counts every goroutine of the process.
 	addr := silentBroker(t)
 	// Registered after the listener, so it runs while the listener still
 	// holds every connection open: only the client's Close can end the

@@ -512,6 +512,7 @@ func TestDurableSubscription(t *testing.T) {
 // acknowledgement survive a reopen, and the commit interval is what bounds the
 // window in which it has not happened yet.
 func TestAckStopsRedeliveryAcrossSessions(t *testing.T) {
+	t.Parallel()
 	// The commit ticker is OFF, so the only thing that can have committed
 	// the acknowledgement is Close itself. With the ticker on, a mutation
 	// that removed Close's synchronous commit left this test green — the
@@ -562,6 +563,7 @@ func TestNackRedeliversInPlace(t *testing.T) {
 // TestNackDelayHoldsTheRecord: the hold is in this process, which is why the
 // claim is EmulatedVolatile, and it really holds.
 func TestNackDelayHoldsTheRecord(t *testing.T) {
+	t.Parallel()
 	c, topic := openClient(t)
 	cons := consumerOn(t, c, topic, "g-delay")
 	publish(t, c, topic, &mq.Message{Body: []byte("later")})
@@ -585,6 +587,7 @@ func TestNackDelayHoldsTheRecord(t *testing.T) {
 // record is published to the dead-letter topic with its provenance, and the
 // original offset is committed only after that publication is confirmed.
 func TestRejectRoutesToTheDeadLetterTopic(t *testing.T) {
+	t.Parallel()
 	topic, dlq := newTopic("dl"), newTopic("dl-dead")
 	cl := cluster(t, 1, []string{topic, dlq})
 	c := openOn(t, cl, func(cfg *kq.Config) { cfg.NackConfig.DeadLetterTopic = dlq })
@@ -638,6 +641,7 @@ func TestRejectWithNoDeadLetterTopicIsRefused(t *testing.T) {
 // republished to `<topic>.retry.1`, its attempt count travels in a header, and
 // the original offset is committed so the partition keeps moving.
 func TestRetryTopicStrategy(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("rt")
 	retry1 := topic + ".retry.1"
 	cl := cluster(t, 1, []string{topic, retry1})
@@ -770,6 +774,7 @@ func TestSecondSettlementIsRefused(t *testing.T) {
 // TestConsumerGroupsCompete: two consumers of one subscription share the
 // partitions, so exactly one of them sees a record.
 func TestConsumerGroupsCompete(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("group")
 	cl := cluster(t, 2, []string{topic})
 	c := openOn(t, cl)
@@ -1017,6 +1022,7 @@ func TestSettlementWakesAWaitingReceive(t *testing.T) {
 // millisecond of the nack: the source held a partition's later records back
 // for the tracker's pause and not for a nack's.
 func TestNackHoldsBackTheRestOfThePartition(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("hold")
 	cl := cluster(t, 2, []string{topic})
 	c := openOn(t, cl)

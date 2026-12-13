@@ -64,6 +64,7 @@ func TestClosingAConsumerLeavesTheClientReady(t *testing.T) {
 // Degraded ("client closed") until the backend next dialled, minutes later on
 // a busy client.
 func TestClosingAConsumerWhileItConnectsLeavesTheClientReady(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("close-connecting")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)
@@ -275,6 +276,7 @@ func TestHealthIsReadyOnceTheFailingPublisherCloses(t *testing.T) {
 // cleared it, with the consumer still failing. A readiness probe read a
 // third of its samples Ready. Every failing path is kept until it recovers.
 func TestHealthStaysDegradedWhileAPathKeepsFailing(t *testing.T) {
+	t.Parallel()
 	topic, other := newTopic("health-mask"), newTopic("health-mask-pub")
 	cl := cluster(t, 1, []string{topic, other})
 	c, b := openPair(t, cl)
@@ -457,6 +459,7 @@ func TestHealthIsReadyAfterAClosedPublishersLateRefusal(t *testing.T) {
 // shorter deadline, as a polling loop with a 200ms timeout does, never
 // cleared it.
 func TestHealthIsReadyAfterAFetchFailureOnAQuietTopic(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		maxWait  time.Duration // Config.FetchMaxWait; zero is the default, 500ms
@@ -587,10 +590,16 @@ func TestHealthIsReadyOnceASoftFailedSubscriptionIsDeleted(t *testing.T) {
 // so the health reads Degraded throughout. A fetch round cleared the failure
 // before the records it had fetched were delivered, so the health read Ready
 // for a moment between a round and the next undecodable delivery.
+//
+// A fetch wait with no record in it is a quiet topic, which clears the failure
+// as documented. So the records come every 50ms and the fetch wait is a
+// second, as in the kafkago test of this name: with the package's 50ms, a
+// record that came late on a loaded host failed the test.
 func TestHealthStaysDegradedWhileEveryRecordIsUndecodable(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("health-undecodable")
 	cl := cluster(t, 1, []string{topic})
-	c, b := openPair(t, cl)
+	c, b := openPair(t, cl, func(cfg *kq.Config) { cfg.FetchMaxWait = time.Second })
 	cons, err := c.Consumer(t.Context(), mq.ConsumerConfig{
 		Topic: topic, Subscription: "g-health-undecodable", Metadata: mq.MetadataAdaptive, Start: mq.StartEarliest(),
 	})
@@ -653,6 +662,7 @@ func TestHealthStaysDegradedWhileEveryRecordIsUndecodable(t *testing.T) {
 // consumer's next error-free fetch round once nothing fetched is waiting to
 // be delivered; it waited for a decodable record that never came.
 func TestHealthIsReadyAfterAnUndecodableRecordOnAQuietTopic(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("health-quietdecode")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)

@@ -40,6 +40,7 @@ import (
 //     driver that invalidated everything on any rebalance would turn every
 //     scale-up into a burst of redeliveries.
 func TestCriticalRebalanceWithDeliveriesInFlight(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-rebalance")
 	cl := cluster(t, 2, []string{topic})
 	c, b := openPair(t, cl)
@@ -177,6 +178,7 @@ func TestCriticalRevokedDeliveryReportsLeaseLost(t *testing.T) {
 // every record still in flight below it, and those records would be lost with
 // nothing anywhere reporting a failure.
 func TestCriticalOutOfOrderCompletion(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-order")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)
@@ -309,6 +311,7 @@ func TestCriticalLeaderChange(t *testing.T) {
 // loss. The specification says it outright — "a failed or ambiguous DLQ publish never acks
 // the original" — and this is the test that says the driver means it.
 func TestCriticalRetryTopicPublicationFails(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-retryfail")
 	retry1 := topic + ".retry.1"
 	cl := cluster(t, 1, []string{topic, retry1})
@@ -356,6 +359,7 @@ func TestCriticalRetryTopicPublicationFails(t *testing.T) {
 // TestCriticalDeadLetterPublicationFails is the same rule on the dead-letter
 // route, which is the one the specification names by name.
 func TestCriticalDeadLetterPublicationFails(t *testing.T) {
+	t.Parallel()
 	topic, dlq := newTopic("crit-dlfail"), newTopic("crit-dlfail-dead")
 	cl := cluster(t, 1, []string{topic, dlq})
 	c := openOn(t, cl, func(cfg *kq.Config) { cfg.NackConfig.DeadLetterTopic = dlq })
