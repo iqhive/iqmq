@@ -4793,7 +4793,13 @@ addresses never learns about an nsqd that joins the cluster later, so on a
 cluster a direct connection silently consumes a <em>subset</em> of the topic.
 With one nsqd the two are equivalent and the direct form is
 one fewer moving part. Publication always goes to <code>Config.Addrs</code>: nsqlookupd is
-a discovery service for consumers and cannot be published through.</p>
+a discovery service for consumers and cannot be published through. A
+configuration with only <code>LookupdAddrs</code> opens and consumes, and a publisher
+fails to open with a definite <code>CodeInvalidConfig</code>. Such a configuration used to
+fail at <code>Open</code>. It has no nsqd to probe, so its <code>Ping</code> asks the next lookupd for
+<code>GET /ping</code>, over the admin transport (so <code>Config.TLS</code> reaches an <code>https://</code>
+entry) and without <code>AuthSecret</code>, which goes to nsqd alone; a lookupd that does
+not answer it fails <code>Ping</code> with <code>CodeUnavailable</code> and makes health <code>Degraded</code>.</p>
 <h2 id="ack-nack-extend-mapping">Ack / nack / extend mapping<a class="headerlink" href="#ack-nack-extend-mapping" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -5156,7 +5162,16 @@ close time was never affected.</p>
 <p>The consequence is stated rather than hidden: <strong>go-nsq offers no reconnection
 callback</strong>, so the specification's <code>OnReconnect</code> has only one source on this driver — a
 <code>Ping</code> that succeeds after a failure. It is coarse, and a caller that never
-calls <code>Ping</code> never sees one. <code>Backend.Health()</code> is what
+calls <code>Ping</code> never sees one.</p>
+<p><strong><code>Ping</code> cannot see an nsqd that has stopped answering.</strong> It writes a <code>NOP</code> to
+the next nsqd, connecting first if it has to, and nsqd never answers a <code>NOP</code>,
+so a <code>Ping</code> proves the connection can be made and written to. Against an nsqd
+that hangs, or a proxy that stalls, on a connection that stays up, <code>Ping</code>
+passes and health stays <code>Ready</code> until <code>Config.ReadTimeout</code> (60s by default)
+closes the connection, while each publication waits out its context and fails
+as ambiguous. A producer connection has no command nsqd answers without a side
+effect, and nsqd's HTTP <code>/ping</code> is on a port a deployment need not expose, so
+the driver does not probe it. <code>Backend.Health()</code> is what
 carries the state, and <code>Backend.Reconnects()</code> and
 <code>Backend.DegradedTransitions()</code> are the numbers.</p>
 <p>A lost connection does <strong>not</strong> make nsqd requeue what that connection was
@@ -5268,6 +5283,13 @@ whose <code>AdminAddrs</code> name a subset of its nsqd instances gets a partial
 <p><code>QueueStats.Lag</code> is never known: a channel holds what has not been finished and
 keeps nothing else, so there is no position in a log to be behind. The specification makes
 that an unknown rather than a zero.</p>
+<p><code>ListTopics</code> and <code>Stats</code> read <code>/stats</code>, and the driver reads at most 16 MiB of
+any answer. They ask nsqd to leave out each channel's client connections and
+its memory figures, which nsqd 1.2.1 and later do. Each connection costs about
+470 bytes, so on an nsqd with some 36,000 consumer connections the whole
+document passed the bound and <code>ListTopics</code> failed with <code>CodeUnknown</code>, "could
+not be parsed". An older nsqd ignores the request, and an answer past the
+bound now fails with <code>CodeResourceExhausted</code>, saying it is too large.</p>
 <p>The HTTP requests go over a transport of the backend's own, cloned from
 <code>http.DefaultTransport</code> when the backend opens: a proxy or dialer an application
 set there still applies, nothing else in the process can close its connections

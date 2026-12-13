@@ -4550,6 +4550,24 @@ the default, and pulsar-client-go's — an acknowledgement is handed to the
 client's grouping tracker and sent within <code>AckGroupingMaxTime</code>, and <code>Ack</code>
 returns once the client has taken it. With it on, every acknowledgement is a
 round trip the broker answers and <code>Ack</code> returns when the answer arrives.</p>
+<p>The round trip takes no context in pulsar-client-go and waits for the answer
+under <code>Config.OperationTimeout</code>, so the driver waits for it on a goroutine of
+the source's, no longer than the settlement's context and the source's
+<code>Close</code>. An <code>Ack</code>, a dropping <code>Nack</code>, or an <code>AckBatch</code> (one round trip per
+delivery) on a broker that answers nothing returns at its deadline with
+<code>ErrSettlementUnknown</code> and leaves the delivery unknown, because the
+acknowledgement may yet arrive. The source's <code>Close</code> waits for the round trip
+to end, no longer than <code>Config.OperationTimeout</code> once the consumer has
+closed: the client never answers an acknowledgement it takes after its
+consumer has closed, and the goroutine waiting for that one is left behind.
+An answer that never came is unknown too: the client reports it as a
+plain <code>request timed out</code>, or <code>connection closed</code>, and the broker may have
+applied the acknowledgement (against Pulsar 4.2.4, paused while the answer was
+awaited, it had). Only a refusal the client makes before writing, such as a
+closed consumer, and the broker's own refusal are definite, and leave the
+delivery settleable. Up to v1.1.4 such an <code>Ack</code> waited the whole
+<code>OperationTimeout</code> and an answer that never came was a definite
+<code>CodeUnknown</code>.</p>
 <p><strong>A delayed requeue through the retry topic and a dead-letter <code>Reject</code> wait
 under their context and <code>Close</code>.</strong> Both hand the message to one of
 pulsar-client-go's routers over an unbuffered channel. A router that cannot
@@ -4909,7 +4927,11 @@ topic. Without one it is a partitioned-topic <strong>metadata lookup</strong> fo
 this backend already has a handle on, or <code>Config.PingTopic</code>; with neither it
 reports <code>ErrUnsupported</code>, because on a namespace with automatic creation a
 lookup for a topic nobody created is exactly the hidden topology creation 
-forbids.</p>
+forbids. The lookup takes no context in pulsar-client-go, so it runs on a
+goroutine of the backend's and <code>Ping</code> waits for it no longer than its context:
+on a broker that answers nothing it returns <code>DeadlineExceeded</code> at its deadline,
+where it used to wait <code>Config.OperationTimeout</code>, and the backend's <code>Close</code> waits
+for the lookup to end.</p>
 <p>Since the client offers no reconnection callback, a successful <code>Ping</code> is the
 only reconnection the driver can see, and it counts one (<code>Reconnects</code>,
 <code>Config.Hooks.OnReconnect</code>) only after the broker failed a <code>Ping</code> or a

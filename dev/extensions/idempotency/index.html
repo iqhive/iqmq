@@ -4091,7 +4091,9 @@ makes no progress, and a consumer that makes no progress on a broker with a
 max-attempts policy dead-letters everything it is sent.</p>
 <p>An unkeyed message is <strong>processed, unguarded</strong>, and counted: a topic that
 mixes keyed and unkeyed messages is ordinary, and refusing them would make
-adding this middleware a breaking change to a running service.</p>
+adding this middleware a breaking change to a running service. A <code>KeyFunc</code>
+that reports a key of <code>""</code> has found none, as <code>x/inbox</code> reads it: the store
+refuses an empty key, and that refusal used to be read as an outage.</p>
 <p>Both defaults are the opposite of <a href="../inbox/"><code>x/inbox</code></a>'s, and that page
 explains why.</p>
 <h2 id="the-in-process-store-is-lossy-by-design-and-counts-it">The in-process store is lossy by design, and counts it<a class="headerlink" href="#the-in-process-store-is-lossy-by-design-and-counts-it" title="Permanent link">&para;</a></h2>
@@ -4099,7 +4101,9 @@ explains why.</p>
 evicted to stay inside the bound is a claim that will read as <code>StatusFirst</code>
 before its window lapsed. <code>Stats.Evicted</code> is how many. A non-zero <code>Evicted</code>
 with a duplicate rate that matters means <code>MaxEntries</code> is too small, and
-nothing raises it for you.</p>
+nothing raises it for you. A key longer than 64 bytes is held as its SHA-256
+digest, so the bound holds the bytes too: the key comes from a header the
+publisher writes, and 1 MiB keys made the default table 98 GiB.</p>
 <p>A full table first drops an entry whose window has lapsed, wherever it sits,
 and counts it in <code>Stats.Expired</code>. That matters because the middleware claims
 with <code>InFlightLease</code> and commits with <code>Window</code>: a claim whose handler outran

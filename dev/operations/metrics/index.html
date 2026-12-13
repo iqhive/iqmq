@@ -4246,7 +4246,12 @@ concrete topic the broker delivered, which your program did not choose.</p>
 <span class="p">}</span>
 </code></pre></div>
 <p>The fold is a relabelling and not a discard: the observation is still counted,
-on the overflow series. A message identifier is never a label.</p>
+on the overflow series. A message identifier is never a label. Under
+<code>OmitTopic</code> or <code>OmitSubscription</code> the overflow series keeps that label empty
+too, and an <code>Overflow</code> value that is not valid UTF-8 has U+FFFD in place of
+each invalid byte, as a topic does (Prometheus panics on such a label value).
+Once a family is full, an event for a new topic finds the overflow series
+without taking the family's lock.</p>
 <p><code>OmitTopic</code> and <code>OmitSubscription</code> put several handles or queues on one
 series, and the families <code>AddConsumer</code>, <code>AddPublisher</code>, <code>AddMemory</code> and
 <code>ObserveQueueStats</code> feed report their <strong>sum</strong>: two consumers' in-flight

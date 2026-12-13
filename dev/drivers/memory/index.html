@@ -4527,8 +4527,10 @@ default), which serves it before the records still waiting — the
 redelivery-first order real brokers use. <code>OrderingStrict</code> stops it: the
 redelivery blocks its lane, and nothing published behind it is delivered until
 it has been settled or routed to a dead-letter topic.</p>
-<p>Three things carry a caveat of their own, and all three are control operations
-rather than delivery:</p>
+<p>A time-to-live sweep keeps that order: the records it does not expire stay
+ahead of anything published while it runs.</p>
+<p>One thing carries a caveat of its own, and it is a control operation rather
+than delivery:</p>
 <p><code>Reorder</code> (the fault) never fires on a lane whose topic asked for strict
 ordering, nor on an engine whose kinds order what they hold.</p>
 <h2 id="delays">Delays<a class="headerlink" href="#delays" title="Permanent link">&para;</a></h2>
@@ -4557,7 +4559,14 @@ wall clock as it stood when the broker started.</p>
 <p>There is no implicit dead-letter topic: <code>TopologyConfig.DeadLetterTopic</code> names
 one and it must already exist, because the engine never creates a topic behind
 the operator's back. A record whose attempts run out with no usable
-destination is discarded and counted in <code>Snapshot.Dropped</code>.</p>
+destination is discarded and counted in <code>Snapshot.Dropped</code>. A topic that names
+itself has no usable destination: the dead-letter topic does, when every topic
+takes a <code>DefaultTopology</code> naming it, and a record that uses its attempts there
+is discarded rather than published back into it with its attempts reset. An
+explicit <code>Reject</code> there is refused with <code>ErrUnsupported</code> and settles nothing,
+as on a topic with no dead-letter topic, so a run with <code>WithNativeDeadLetter</code>
+on it requeues after its backoff instead of copying each message into the
+topic it came from.</p>
 <p>Two routes reach it, and they are accounted differently:</p>
 <ul>
 <li><strong>The attempt budget.</strong> A failed delivery past <code>MaxAttempts</code> is published to

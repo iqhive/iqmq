@@ -4493,9 +4493,20 @@ older, and the refusal is not a policy preference: the mandatory
 pending-entries reclaim loop is <code>XAUTOCLAIM</code>, and without that loop <strong>nothing
 on this broker redelivers</strong> — so opening against 5.x would advertise
 at-least-once delivery on a server that has at-most-once. When the server will
-not report a version (a managed Redis with <code>INFO</code> behind an ACL) the driver
-asks it directly whether <code>XAUTOCLAIM</code> exists, rather than refusing a server it
-can actually use.</p>
+not report a version (a managed Redis with <code>INFO</code> behind an ACL, or renamed
+away) the driver asks it directly whether <code>XAUTOCLAIM</code> exists, rather than
+refusing a server it can actually use. Only "unknown command" is a server
+without it. A refusal of the probe's key is a server that has the command and
+a user that may run it (Redis checks the command before the keys). A refusal
+of <code>XAUTOCLAIM</code> itself fails the open as <code>Forbidden</code>: that user cannot run the
+reclaim loop, so nothing would redeliver. Any other failure (<code>LOADING</code>, a
+timeout) fails the open with its own code. An ACL that refused <code>INFO</code> used to
+fail the open as <code>Forbidden</code>, and every probe failure but <code>NOGROUP</code> was
+refused as a server older than 6.2, for good. The probe runs only when the
+server withholds its version: a user whose <code>INFO</code> answers and whose ACL
+refuses <code>XAUTOCLAIM</code> opens (a publisher needs no <code>XAUTOCLAIM</code>), and the reclaim
+sweep of each consumer it opens then fails as <code>Forbidden</code> and <code>Health</code> goes
+<code>Degraded</code>.</p>
 <p>Valkey is supported as the same profile. It reports <code>valkey_version</code> beside
 <code>redis_version</code> and the driver prefers its own key: a Valkey reporting
 <code>redis_version: 7.2.4</code> for compatibility is not a Redis 7.2.4, and the version
@@ -4749,7 +4760,11 @@ entries, and cannot expire one message out of the middle.</p>
   fetch, <code>Receive(context.Background(), ...)</code>) is prompt at once. Under a
   context with a deadline rueidis runs the read on its connection without
   watching the context, and go-redis never watches it, so then the close
-  waits for the read to return, up to one block.</li>
+  waits for the read to return, up to one block. A deadline further off than
+  the read's block and a second is hidden from the read, so on rueidis a
+  <code>Fetch</code> under it is ended at once by a cancellation or a close as well, and
+  the read still ends when the deadline passes. The first Ctrl-C of a bounded
+  <code>iqmq sub redis://...</code> (<code>--timeout</code>, <code>--idle</code>) used to wait out the block.</li>
 <li><strong>A read blocks no longer than the sweep interval.</strong> What a sweep round
   claims waits in the source's buffer until the read a <code>Fetch</code> is parked in
   returns, and nothing can wake that read short of closing its connection.
@@ -5399,7 +5414,9 @@ beside a healthy one keeps the backend <code>Degraded</code>, naming the latest 
 of a loop that is still failing. Each return to <code>Ready</code> calls
 <code>Hooks.OnReconnect</code>. Health used to stay <code>Degraded</code> for the rest of the
 backend's life after a single failed round, and <code>OnReconnect</code> never fired
-again.</p>
+again. The <code>Ready</code> an open ends in is not a return and calls nothing, nor is
+the one after the <code>Degraded</code> a refused <code>SCRIPT LOAD</code> reports during the open;
+both called <code>OnReconnect</code>, once for every backend opened.</p>
 <p><code>OnReconnect</code> runs on the goroutine that brought the health back: the sweep or
 mover of the source that recovered, or the <code>Source.Close</code> that removed the
 last failing source (then nothing reconnected). Like every hook it must not
@@ -5437,8 +5454,9 @@ with the consumer, so it runs only when the pending list is empty.</p>
 normal state of a consumer of a quiet topic: its <code>Receive</code>, or its runner's
 fetch, is parked in <code>XREADGROUP</code>. The tidy-up waits for that read first,
 because a read in flight may yet make the consumer the owner of entries.
-rueidis ends a read whose context has no deadline at once. A read under a
-deadline on rueidis, and every read on <code>goredis</code>, is waited for until the
+rueidis ends a read whose context has no deadline, or one more than a block
+and a second away, at once. A read under a nearer deadline on rueidis, and
+every read on <code>goredis</code>, is waited for until the
 server answers it at the end of its block: such a close takes up to one
 <code>Config.Block</code> (five seconds by default), and never more than its own bound.
 Closing consumers one at a time with <code>ConsumerHandle.Close</code> adds those waits
@@ -5556,6 +5574,27 @@ claim is read once, when the backend opens, as <code>FeatureDurableConfirm</code
 database beside several addresses is <strong>refused</strong>: a cluster has only database
 0, and ignoring the setting would talk to a database the operator did not
 choose.</p>
+<p><strong>One address of a Redis Cluster is a cluster</strong> when the user may read the
+cluster's slots: rueidis asks the node <code>CLUSTER SLOTS</code> (<code>CLUSTER SHARDS</code> on
+Redis 8) and builds a cluster client. When that read fails with an error
+naming the cluster, as an ACL's refusal of <code>CLUSTER</code> does, rueidis builds a
+single-node client instead, without a word, and that client cannot follow a
+<code>MOVED</code>. So <code>Open</code> asks a single-node client's address <code>INFO cluster</code>, and on
+a node that answers <code>cluster_enabled:1</code> it asks <code>CLUSTER SLOTS</code> itself. The
+ACL refusing it refuses the open with that refusal, <code>Forbidden</code>, as <code>goredis</code>
+refuses the same user; an answer refuses it as <code>InvalidConfig</code> (rueidis could
+not read the slots all the same, as when the ACL refuses <code>CLUSTER SHARDS</code> on
+Redis 8). Either way, let the user run those commands. Any other answer, such
+as an unknown command, is a node that shows its slots to no client, like a
+proxy that says it is a cluster node and routes every command itself, and the
+single-node client stays, as it does for a user the ACL does not let run
+<code>INFO</code>. A redirect a single-node client meets, a kept one or one built with
+<code>ForceSingleClient</code> and passed to <code>OpenWithClient</code>, fails as a definite
+<code>InvalidConfig</code>. Both used to open, and every topic on another master's
+slots failed with a <code>MOVED</code> reported as <code>Unavailable</code> and retryable, for
+good. <code>Backend.Profile</code> and <code>Info().Profile</code> (<code>redis-cluster</code>) say cluster
+for a client that is a cluster's, however many addresses found it; they used
+to count the addresses.</p>
 <p>An IPv6 link-local server takes its zone the way RFC 6874 writes it,
 <code>redis://[fe80::1%25eth0]:6379</code>, and the driver dials <code>[fe80::1%eth0]:6379</code>. A
 zone written with a bare <code>%</code>, as in <code>[fe80::1%eth0]</code>, is kept as written. An
@@ -5721,6 +5760,19 @@ which is a latency spike on the publish path.</p>
   at all (the field arrived in 7.0). The specification's <code>Limit[T]</code> is how
   that is reported rather than as a zero, so on 6.2 <code>Depth</code> and <code>Lag</code> are
   always unknown and <code>InFlight</code> is still a number.</li>
+<li><strong><code>Admin.Stats</code> does not know the depth while messages are parked.</strong> A
+  message parked for a delayed redelivery (<code>zsetmover</code>) is waiting, and the
+  park acknowledged it in the stream, so it is in neither the lag nor the
+  pending count. The topic's sorted sets hold every subscription's parked
+  messages, and telling one subscription's apart would mean reading them all,
+  bodies included. So while the sets hold anything, which <code>Stats</code> asks with one
+  <code>ZCARD</code> per shard, <code>Depth</code> and <code>Lag</code> are unknown; so they are for a user the
+  ACL refuses <code>ZCARD</code>. That holds whatever the backend's nack arm, since
+  another process may park on the topic, so every user <code>Stats</code> runs as needs
+  <code>ZCARD</code> for a <code>Depth</code>, and each refused <code>ZCARD</code> counts in the server's
+  <code>ACL LOG</code>.
+  <code>Stats</code> used to report a subscription whose messages were all parked as a
+  known zero.</li>
 <li><strong>An entry trimmed while it was pending.</strong> Redis 7.0's <code>XAUTOCLAIM</code> drops
   its pending row and reports the identifier, and the driver forgets it. An
   <code>XCLAIM</code> from a round's second round trip drops such a row too, on 7.x and

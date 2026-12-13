@@ -1821,6 +1821,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#a-classic-delivery-of-an-amqp-10-publication" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A Classic delivery of an AMQP 1.0 publication
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#what-a-requeue-costs" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4314,6 +4325,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#a-classic-delivery-of-an-amqp-10-publication" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A Classic delivery of an AMQP 1.0 publication
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#what-a-requeue-costs" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -4609,7 +4631,7 @@ two unrelated drivers.</p>
 </tbody>
 </table>
 <p>There is no native baseline for this client: <code>benchmarks/native-baselines/</code>
-measures <code>github.com/Azure/go-amqp</code> against the harness's <code>artemis</code> image, and a
+measures <code>github.com/iqhive/go-amqp</code> against the harness's <code>artemis</code> image, and a
 number taken from it is not comparable with this arm's, because the
 confirmation boundary is reached by a different mechanism. The specification's own
 benchmark measures what <em>is</em> honestly comparable without a broker — the cost of
@@ -5325,6 +5347,48 @@ page; this is what the driver does instead:</p>
 <p>Both refusals happen <strong>before</strong> the token table is touched, so a delivery this
 driver will not settle <strong>stays settleable</strong>: a caller told "unsupported" has to
 be able to do something else with it.</p>
+<h3 id="a-classic-delivery-of-an-amqp-10-publication">A Classic delivery of an AMQP 1.0 publication<a class="headerlink" href="#a-classic-delivery-of-an-amqp-10-publication" title="Permanent link">&para;</a></h3>
+<p>Publishing through <a href="../activemq/">the AMQP 1.0 driver</a> and consuming here, for a
+selector, is a deployment this page points at, and Classic treats such a
+message differently from one published over STOMP in two ways.</p>
+<p><strong>Classic hands over the encoded AMQP message, and the driver reads the payload
+out of it.</strong> Classic stores an AMQP 1.0 publication as it arrived and sends a
+STOMP subscriber the whole encoded message as the frame's body, marked
+<code>JMS_AMQP_NATIVE: true</code>; it copies the application properties into frame
+headers. The driver reads the body out of the data sections, or an amqp-value
+that holds a binary, a string or a null, as the AMQP 1.0 driver would, and keeps
+the headers. A marked body it cannot carry, an amqp-sequence or an amqp-value of
+another type, is undecodable and goes where any undecodable delivery goes (see
+the consume path above). Up to v1.1.4 the encoded message was the body,
+measured on 6.2.0 as 33 bytes for a publication of the 9 bytes <code>from-amqp</code>, and
+the marker was filtered, so nothing said so. Artemis converts such a message
+itself. <code>Message.ID</code> stays empty on such a delivery, as on any delivery here
+that does not carry this driver's own <code>x-iqmq-id</code>, and Classic's markers
+<code>JMS_AMQP_HEADER</code> and <code>JMS_AMQP_PROPERTIES</code> reach you as headers.</p>
+<p><strong>Classic cannot settle one that has a message-id at all; it can only be
+requeued.</strong> Classic stores an AMQP 1.0 publication under an identifier of its
+own and keeps the producer's message-id only as text, which it hands a STOMP
+subscriber as <code>message-id: ID:</code> and the id. Its <code>ACK</code> and <code>NACK</code> name the
+message by that text: Classic parses it back into one of its own identifiers and
+looks that up among the subscription's deliveries. An id that does not parse
+makes it throw NumberFormatException and close the connection; one that does
+parses to an identifier it never stored, and Classic answers ERROR "Unexpected
+ACK received", on which go-stomp closes the connection. Neither applies the
+frame. Measured on 6.2.0, through <code>drivers/activemq</code>, with every <code>Ack</code> answered
+nil: <code>Message.ID</code> "order-17" came back 4,264 times in 10 s, and "a:1:2:3",
+"ID:a:1:2:3" and "ID:host-1-2-3:1:1:1:7", the last in Classic's own form, about
+3,600 times in 6 s each, with the acknowledgements of other deliveries written
+after it on that connection lost too. So on Classic an <code>Ack</code>, a
+<code>Nack(NackDrop())</code> and a <code>Nack(NackDeadLetter())</code> of an AMQP 1.0 publication
+that carries a message-id, or of any delivery whose <code>message-id</code> Classic cannot
+parse, are refused with <code>ErrUnsupported</code> before any frame, and settle nothing;
+the delivery holds its prefetch slot until a requeue, which writes no <code>ACK</code> or
+<code>NACK</code>, or the end of the connection gives it back. An undecodable one is left
+unacknowledged rather than copied to <code>Config.DeadLetterTopic</code>, which would
+repeat on every redelivery. Such a message can be consumed with the AMQP 1.0
+driver. Published with no <code>Message.ID</code>, it carries Classic's own identifier and
+a STOMP consumer settles it as any other. Measured with the image's default
+<code>native</code> AMQP transformer. Artemis does not parse the id.</p>
 <h3 id="what-a-requeue-costs">What a requeue costs<a class="headerlink" href="#what-a-requeue-costs" title="Permanent link">&para;</a></h3>
 <p><code>FeatureNack</code> is <strong><code>EmulatedDurable</code> at subscription scope</strong>, and every word of
 that is load-bearing. It is <em>emulated</em> because the protocol's own negative
@@ -5676,8 +5740,8 @@ carried as one of yours:</p>
 </thead>
 <tbody>
 <tr>
-<td>STOMP's frame headers: <code>destination</code>, <code>destination-type</code>, <code>content-type</code>, <code>content-length</code>, <code>receipt</code>, <code>receipt-id</code>, <code>message-id</code>, <code>subscription</code>, <code>ack</code>, <code>redelivered</code>, <code>priority</code>, <code>expires</code>, <code>persistent</code>, <code>timestamp</code>, <code>reply-to</code>, <code>correlation-id</code>, <code>selector</code>, <code>transaction</code></td>
-<td>the frame's own. Measured: Artemis routed a message with <code>destination-type: ANYCAST</code> past every subscription of a fan-out topic, and <code>transaction: tx1</code> was receipted and never delivered on Artemis and closed the connection on Classic</td>
+<td>STOMP's frame headers: <code>destination</code>, <code>destination-type</code>, <code>content-type</code>, <code>content-length</code>, <code>receipt</code>, <code>receipt-id</code>, <code>message-id</code>, <code>subscription</code>, <code>ack</code>, <code>redelivered</code>, <code>priority</code>, <code>expires</code>, <code>persistent</code>, <code>timestamp</code>, <code>reply-to</code>, <code>correlation-id</code>, <code>selector</code>, <code>transaction</code>, and <code>original-destination</code></td>
+<td>the frame's own. Measured: Artemis routed a message with <code>destination-type: ANYCAST</code> past every subscription of a fan-out topic, and <code>transaction: tx1</code> was receipted and never delivered on Artemis and closed the connection on Classic. Classic writes <code>original-destination</code>, the topic a message was published to, on a delivery from a virtual topic's consumer queue, and up to v1.1.4 it reached you as a header nobody set</td>
 <td>the message's own fields: <code>Properties.ContentType</code>, <code>CorrelationID</code> and <code>ReplyTo</code>, <code>PublishOptions.Priority</code>, <code>TTL</code> and <code>Delay</code>, and <code>stomp.AddressQueue</code> for the routing type</td>
 </tr>
 <tr>
@@ -5707,7 +5771,7 @@ carried as one of yours:</p>
 </tr>
 <tr>
 <td><code>JMS_AMQP_NATIVE</code></td>
-<td>tells Classic the body is an encoded AMQP 1.0 message: a plain body with it failed every AMQP 1.0 consumer of the subscription</td>
+<td>tells Classic the body is an encoded AMQP 1.0 message: a plain body with it failed every AMQP 1.0 consumer of the subscription. On a delivery it marks an AMQP 1.0 publication, whose payload the driver reads out (see <a href="#a-classic-delivery-of-an-amqp-10-publication">A Classic delivery of an AMQP 1.0 publication</a>)</td>
 <td>nothing: it is Classic's</td>
 </tr>
 </tbody>
@@ -6292,6 +6356,10 @@ itself, which was observed once against Artemis and not characterised further.</
   <code>_AMQ_DUPL_ID</code> header. <code>FeatureIdempotentPublish</code> is withdrawn on <strong>both</strong>:
   neither broker has a producer epoch or a sequence number, so a retried
   publication is a <strong>second message</strong>.</li>
+<li><strong>A partition is refused on both</strong>, with <code>ErrUnsupported</code> before any I/O, as
+  <code>drivers/activemq</code> refuses it: neither broker has partitions, and the message
+  key travels as the <code>JMSXGroupID</code> message group. Up to v1.1.4 the SEND went out
+  and the partition was dropped without a word.</li>
 <li><strong><code>Backend.Native()</code> is the <code>*gostomp.Conn</code></strong>, which is the escape hatch. A
   caller that reaches for it owns what it does with it.</li>
 <li><strong>Two scenarios must not share a topic on Artemis</strong>, because the derived queue

@@ -4306,12 +4306,32 @@ wire.</p>
 </thead>
 <tbody>
 <tr>
-<td>github.com/Azure/go-amqp</td>
+<td>github.com/iqhive/go-amqp</td>
 <td>see <code>drivers/amqp10/go.mod</code></td>
 <td>connection, session, sender and receiver links, dispositions, manual credit</td>
 </tr>
 </tbody>
 </table>
+<p>The client is iqhive's fork of github.com/Azure/go-amqp, under its own module
+path. Its v1.8.0 is upstream's main at 50f41d0 plus one fix: upstream's
+v1.7.0, the latest release, stores a decoded map key in a Go map without
+checking that Go can hash it, so a message whose annotations, footer or body
+map has a list, a binary, or a described type holding one as a key panicked in
+the client's receiver goroutine, which no caller can recover, and one such
+message from any producer the broker relays ended the consumer's process. The
+fork refuses such a key as a decoding error, which closes the link. The fix is
+offered upstream (Azure/go-amqp#390), and the driver moves back to upstream once
+a release carries it.</p>
+<p>Upstream's main also brings three changes v1.7.0 did not have. A received frame
+larger than the connection's <code>Config.MaxFrameSize</code> (64 KiB by default) is a
+connection error; a conforming peer never sends one, and a large message still
+arrives split across frames of that size. A value nested more than 64 levels
+deep (lists, maps, arrays, described types) is a decoding error, which closes
+the link, where it used to be decoded however deep it went. And a receiver's
+own message size limit is kept when the peer advertises none, which changes
+nothing here, since the driver sets none. A delivery go-amqp cannot decode,
+for either reason or for an unhashable key, is given back by the link's close
+and offered again; this driver never sees it to settle it.</p>
 <p>The native baseline for AMQP 1.0 lives with the profile that has a broker to
 measure against; this module measures the protocol mapping, which is variant
 the subject.</p>
@@ -4493,9 +4513,25 @@ as a rejection, so a profile can choose instead:</p>
 <li><code>UndecodableRejected</code> rejects it, for a broker whose dead-letter policy
   routes a rejection.</li>
 </ul>
+<p>Whatever the rule, the disposition is the driver's own. It goes out on a
+goroutine the source owns, under the backend's lifetime and
+<code>Config.OperationTimeout</code>, and so does the <code>released</code> a source sends for a
+delivery its credit window or its token table has no room for. The fetch does
+not wait for it and returns at its own deadline; the delivery's slot in the
+credit window is freed once the disposition has gone, and the source's <code>Close</code>
+waits for it before it detaches the link. Up to v1.1.4 the default and
+<code>UndecodableRejected</code> settled under the fetch's context: go-amqp drops a frame
+whose context has ended, so a fetch whose deadline passed at that moment sent
+nothing, and the broker kept the delivery acquired by the live link until the
+link detached.</p>
 <p><code>NackOptions.Reason</code> is transported on a rejection only, in the condition's
-description, because a dead-lettered message with no reason in it is a message
-somebody has to guess about.</p>
+description (and, on the core's own dead-letter route, in the copy's
+<code>AnnotationDeadLetterReason</code>), because a dead-lettered message with no reason
+in it is a message somebody has to guess about. Both are AMQP strings, so a
+reason that is not valid UTF-8 has each invalid byte sequence replaced with
+U+FFFD first. Up to v1.1.4 it went to go-amqp as it was, which fails to encode
+the disposition inside the connection's writer: the connection closed, with
+every delivery and link on it.</p>
 <h2 id="ordering">Ordering<a class="headerlink" href="#ordering" title="Permanent link">&para;</a></h2>
 <p>A link delivers in order. Beyond that the protocol promises nothing, and this
 core claims nothing: <code>FeatureOrderedByPartition</code> is the link's own order and
@@ -4547,7 +4583,13 @@ instant as given. Naming both on one publication is refused with
   (<code>Profile.Dedup</code>, <code>Profile.Delay</code>). The broker acts on those two again when
   the copy is published: a kept de-duplication key made a second
   subscription's copy of the same publication a duplicate at the dead-letter
-  address, and a kept delay held the copy back a second time. Its header is a
+  address, and a kept delay held the copy back a second time. It drops the
+  names <code>Profile.BrokerHeader</code> reserves as well, which the decode already
+  leaves out of what a caller sees: a broker hands a foreign producer's
+  control back as it was published, and a copy that kept a
+  <code>JMSXDeliveryCount</code> or an <code>AMQ_SCHEDULED_REPEAT</code> was delivered at the
+  dead-letter address as a later attempt, or delivered there again and again.
+  Its header is a
   fresh one that keeps the original's <code>durable</code>, <code>priority</code> and <code>ttl</code>, so its
   <code>delivery-count</code> starts at zero and its first delivery from the dead-letter
   address is attempt 1. A broker hands a header on as it was published until a
@@ -4576,15 +4618,31 @@ an AMQP property name is a string and so is an envelope's header key. Every
 mode refuses it before any I/O with <code>CodeInvalidArgument</code>. Under
 <code>MetadataAdaptive</code> and <code>MetadataPortableEnvelope</code> it used to be refused with
 <code>CodeCorruptMessage</code>, the code for data received that cannot be read.</p>
+<p>The same goes for the text fields. The message ID, the correlation ID, the
+content type and encoding, the reply-to, the causation ID and a
+de-duplication key are AMQP strings (the content type and encoding are
+symbols, which are narrower), and they are strings in the envelope too. One
+that is not valid UTF-8 is refused in every mode before any I/O with
+<code>CodeInvalidArgument</code>, and <code>Representable</code> refuses it as well. It used to
+reach go-amqp, which refuses to marshal it, and Publish failed with
+<code>CodeUnknown</code> (<code>CodeCorruptMessage</code> under <code>MetadataPortableEnvelope</code>). A
+delivery whose message-id or correlation-id is an AMQP binary is handed over
+as those bytes, so publishing it again is refused when they are not UTF-8.
+The reserved headers that stand for a string property (<code>iqmq-amqp-to</code>,
+<code>iqmq-amqp-subject</code>, <code>iqmq-amqp-reply-to-group-id</code> and <code>iqmq-causation-id</code>)
+follow the rule natively: <code>MetadataNativeStrict</code> and <code>MetadataLenientDrop</code>
+refuse such a value with <code>CodeInvalidArgument</code>, and <code>MetadataAdaptive</code> and
+<code>MetadataPortableEnvelope</code> carry it in the envelope, which holds a header's
+value as bytes.</p>
 <p>Under <code>MetadataAdaptive</code> a message is also enveloped when its <strong>body begins with
 the envelope's own magic</strong> (<code>IQMQ</code> and a version byte), even if the native
 fields could carry everything else: the adaptive read side decides from the
 body, so a native body that looks like an envelope would be claimed as one and
 refused. A non-iqmq consumer therefore reads such a body wrapped.</p>
 <p>The AMQP properties iqmq has no field for are reachable under the reserved
-<code>x-iqmq-</code> prefix: <code>x-iqmq-amqp-to</code>, <code>-amqp-subject</code>, <code>-amqp-user-id</code>,
+<code>iqmq-</code> prefix: <code>iqmq-amqp-to</code>, <code>-amqp-subject</code>, <code>-amqp-user-id</code>,
 <code>-amqp-absolute-expiry-time</code>, <code>-amqp-group-sequence</code>, <code>-amqp-reply-to-group-id</code>
-and <code>-amqp-first-acquirer</code>, plus <code>x-iqmq-causation-id</code> and <code>x-iqmq-key</code>, which
+and <code>-amqp-first-acquirer</code>, plus <code>iqmq-causation-id</code> and <code>iqmq-key</code>, which
 the protocol has no home for. Every other name under the prefix is refused in
 every metadata mode: a header the mapping does not consume would be published as
 an application property whose name claims to be iqmq's.</p>
@@ -4606,7 +4664,8 @@ any I/O with <code>InvalidArgument</code> under <code>MetadataNativeStrict</code
 <code>MetadataAdaptive</code> carry the message in the envelope, and is dropped and
 counted under <code>MetadataLenientDrop</code>. A delivery's own entry under one is left
 out of the headers it decodes to, in every mode, so a consumer that forwards
-what it received does not publish the broker's controls again. The profile's
+what it received does not publish the broker's controls again, and the core's
+own dead-letter copy leaves it out too (see <strong>Dead-letter queue</strong>). The profile's
 own delay and de-duplication rules still write their keys, and a name under
 the reserved <code>iqmq-</code> prefix is the driver's and is never asked about.</p>
 <p>Limits: <code>Limits.MaxMessageBytes</code> would be the peer's <code>max-message-size</code>, but

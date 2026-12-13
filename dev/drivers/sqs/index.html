@@ -4510,6 +4510,14 @@ WaitTimeSeconds=20, VisibilityTimeout=AckDeadline)</code>, feeding one bounded r
 <code>WaitTime</code> under a second used to truncate to zero, which the service reads as
 a short poll: an empty queue answered at once and each poller asked again as
 fast as the round trip allowed.</p>
+<p>Each <code>ReceiveMessage</code> is given that long poll plus <code>Config.APITimeout</code>. An
+endpoint that takes the request and never answers (a stalled proxy or load
+balancer, a frozen emulator) then fails the round: Health turns <code>Degraded</code>
+with <code>CodeDeadlineExceeded</code>, and the poller asks again after its pause.
+Earlier versions bounded the request by nothing but <code>Close</code>, and the SDK's
+HTTP client sets no timeout of its own, so the poller waited for ever while
+Health stayed <code>Ready</code> and the consumer received nothing. <code>drivers/snssqs</code>
+consumes through this poller and has the same bound.</p>
 <p>The bound is the backpressure. A poller blocked pushing into a full ring stops
 asking the service for messages, which is the only flow control a long poll
 has; a push adapter that buffered without bound would turn a slow consumer
@@ -4860,11 +4868,15 @@ versions refused the copy before any I/O, so a message spending six or more of
 the 10 attributes (a key, an identifier and three headers is six, with the one
 this driver keeps for the body's encoding) could not be dead-lettered by the
 route: it stayed on its queue and failed again on every delivery. The core
-still refuses, before the driver sees it, a copy whose headers number more than
-the nine this driver advertises as <code>MaxHeaderCount</code>, which is a message with
-five or more headers of its own; for those, use the native route
-(<code>mq.WithNativeDeadLetter</code> with <code>Config.DeadLetterQueue</code>), whose provenance is
-the two attributes above.</p>
+also keeps its copy within the nine headers this driver advertises as
+<code>MaxHeaderCount</code>: it leaves its provenance off in the same order until the
+copy fits, so a message with five or more headers of its own is
+dead-lettered with fewer provenance headers, or none. Only a copy whose own
+headers number more than nine is refused, as the message itself would be on
+this driver. Earlier versions of this page said the core refused a message
+with five or more headers and sent you to the native route
+(<code>mq.WithNativeDeadLetter</code> with <code>Config.DeadLetterQueue</code>) for it; that route
+still works, and its provenance is the two attributes above.</p>
 <p>A <code>Reject</code> on a client with <strong>no</strong> <code>DeadLetterQueue</code> configured is refused with
 <code>ErrUnsupported</code> and destroys nothing; the delivery stays settleable, so the
 caller may requeue it instead. Only an explicit destination authorises a route
@@ -4890,7 +4902,11 @@ cannot read. <code>Health</code> is no signal for them: the poll that receives o
 <p><code>TypedAdmin.Redrive</code> starts a <code>StartMessageMoveTask</code>, which drains a
 dead-letter queue back to its source. It is asynchronous at the service: the
 call returns a task handle and the messages move afterwards, so a caller that
-wants to know the move finished watches the destination.</p>
+wants to know the move finished watches the destination. It creates nothing,
+whatever <code>Config.AutoCreate</code> says: a source or destination that names no queue
+is refused with <code>CodeNotFound</code>. Earlier versions created the missing queue
+under <code>AutoCreate</code>, empty and under the name as given, so a typo in the
+destination moved the messages into a new queue nobody read.</p>
 <h2 id="headers-limits">Headers &amp; limits<a class="headerlink" href="#headers-limits" title="Permanent link">&para;</a></h2>
 <p>A message carries <strong>at most ten message attributes</strong>, and this driver spends
 some of them. Each reserved name is present only when the field it carries is
@@ -5216,7 +5232,9 @@ real endpoint refuses at once. A driver that picked up a stray
 <li><strong>The FIFO dead-letter queue must also be a <code>.fifo</code> queue</strong>, which
   <code>Config.Validate</code> enforces before any request.</li>
 <li><strong>A sub-second visibility timeout is rounded up to one second.</strong> The service
-  takes whole seconds and zero means "no lease at all".</li>
+  takes whole seconds and zero means "no lease at all". Every fraction is
+  rounded up, <code>TypedAdmin.SetVisibilityTimeout</code>'s included; that method used
+  to cut it off, so 500 ms was written as zero.</li>
 <li><strong><code>Purge</code> is once per minute.</strong> The service answers
   <code>PurgeQueueInProgress</code> for a second one inside sixty seconds, which maps to
   <code>CodeConflict</code> rather than to a retryable failure: a caller that retried

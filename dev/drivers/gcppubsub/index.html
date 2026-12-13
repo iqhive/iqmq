@@ -4529,6 +4529,21 @@ pair's subscription. A detached subscription is not refused by <code>Purge</code
 <code>DeleteSubscription</code>, because the topic that would tell two such pairs apart
 is gone: once (<code>orders/eu</code>, <code>billing</code>)'s topic is deleted, a <code>Purge</code> or a
 <code>DeleteSubscription</code> of (<code>orders</code>, <code>eu/billing</code>) acts on its subscription.</p>
+<p>The check compares topic IDs. A portable topic names no project, and a
+subscription in the client's project that follows another project's topic of
+the same ID is the usual cross-project layout: (<code>orders</code>, <code>billing</code>) on a
+client of <code>consumer-proj</code> opens <code>consumer-proj</code>'s subscription
+<code>orders~billing</code>, or the one <code>Config.SubscriptionIDs</code> names, when it is
+attached to <code>projects/producer-proj/topics/orders</code>. Two pairs that share an
+identifier have different topic IDs, so the check still tells them apart. A
+topic given as a resource name (<code>projects/p/topics/t</code>) is compared whole,
+project included. v1.1.4 compared the portable topic qualified in the
+client's own project, so it refused every cross-project subscription with
+<code>CodeConflict</code>, which v1.1.3 had opened. Under <code>Config.AutoCreate</code>,
+<code>EnsureSubscription</code> and a consumer's open still ensure the portable topic in
+the client's own project first, so <code>consumer-proj</code> gets an empty <code>orders</code>
+topic beside the subscription, as earlier versions did. Leave <code>AutoCreate</code>
+off on such a consumer if you do not want it.</p>
 <p>A <code>~</code> in a subscription name stands as it is, so <code>eu~billing</code> and <code>eu/billing</code>
 of one topic name one subscription, <code>orders~eu~billing</code>, and consumers of the
 two share its messages. That has been so since the first release, and the
@@ -4560,8 +4575,12 @@ topic check needs nothing more.</p>
 <td>topic <code>&lt;TopicPrefix&gt;orders~eu</code></td>
 </tr>
 <tr>
-<td>topic that is already a resource name (<code>projects/p/topics/t</code>)</td>
-<td>used verbatim</td>
+<td>topic that is a topic's full resource name (<code>projects/p/topics/t</code>)</td>
+<td>used verbatim, without <code>TopicPrefix</code></td>
+</tr>
+<tr>
+<td>any other topic starting <code>projects/</code> (<code>projects/orders</code>)</td>
+<td>topic <code>&lt;TopicPrefix&gt;projects~orders</code></td>
 </tr>
 <tr>
 <td>(topic <code>orders</code>, subscription <code>workers</code>)</td>
@@ -4581,7 +4600,11 @@ silently read the first topic's messages. <code>Config.SubscriptionIDs</code>, k
 <code>"&lt;topic&gt;/&lt;subscription&gt;"</code>, is the escape hatch for a deployment whose
 subscriptions are named by Terraform or by a naming policy. The key has the
 same ambiguity (<code>orders/eu/billing</code> names both pairs above), and the same
-topic check applies to an identifier it names.</p>
+topic check applies to an identifier it names: the subscription must follow a
+topic with the ID the key's topic maps to, in this project or another. To
+consume a subscription of a topic under another name, give that topic as its
+resource name (<code>projects/p/topics/t</code>), with the key
+<code>"projects/p/topics/t/&lt;subscription&gt;"</code> if the subscription needs naming too.</p>
 <p><code>Admin().ListTopics</code> reports each topic under <code>Config.TopicPrefix</code> as the
 portable topic that addresses it, with the prefix taken off and each <code>~</code>
 written <code>/</code> again, and leaves out a topic this configuration did not name and
@@ -4589,13 +4612,24 @@ one whose ID reads back to no portable topic (<code>a~~b</code>, <code>a+b</code
 Earlier versions reported the topic ID as it stands, so under a prefix
 <code>DeleteTopic</code> of a listed name prefixed it again, found nothing and answered
 nil, and <code>iqmq topology apply</code> reported every topic it had ensured as not
-visible.</p>
+visible. <code>Config.APITimeout</code> bounds each page of the listing, counted from
+when your loop asks for the next topic, not the whole iteration; a deadline
+on your own context still bounds the whole of it. Earlier versions gave the
+whole iteration one <code>APITimeout</code>, your loop's own work included, so a loop
+that made a call per listed topic failed part-way through a large project.</p>
 <p>An identifier the service's grammar would refuse, or one over its 255
 characters, is a <strong>construction</strong> failure and not a surprise at the first
-message. A topic that is already a fully qualified resource name is passed
-through, which is reachable only through the SPI: <code>mq.ValidateTopic</code> refuses a
-name with a <code>/</code> and a scheme in it, so a portable caller uses <code>Config.TopicPrefix</code>.
-Both arms address such a name in the project it names. The v1 library can only
+message. A topic that is a topic's full resource name,
+<code>projects/&lt;project&gt;/topics/&lt;topic&gt;</code>, is passed through, and so is a
+subscription that is <code>projects/&lt;project&gt;/subscriptions/&lt;subscription&gt;</code>.
+<code>mq.ValidateTopic</code> accepts both, so a portable caller can name another
+project's topic this way. <code>Config.TopicPrefix</code> does not apply to such a name:
+the prefix is a naming convention, and IAM is what keeps one deployment out of
+another's topics. Any other name starting <code>projects/</code> is an ordinary portable
+name and is mapped like one. Earlier versions passed every name starting
+<code>projects/</code> through, so <code>projects/orders</code> went to the service as a resource
+name, which it refused (<code>InvalidArgument</code>), and no prefix applied to it.
+Both arms address a resource name in the project it names. The v1 library can only
 create a topic or subscription in the client's own project, so <code>v1compat</code>
 refuses to create one qualified with another project.</p>
 <p>Nothing is created unless <code>Config.AutoCreate</code> is set. The specification makes provisioning
@@ -4699,6 +4733,13 @@ nothing. Nor does <code>Flush</code> call the library's before the publisher's f
 publication has been handed over, which is the other race of the same kind.
 A context that had ended before the call gets the context's error every time,
 and the library's flush is still started, so an ended <code>Flush</code> still sends.</p>
+<p>A publication made beside <code>Close</code> is published or refused with <code>ErrClosed</code>.
+<code>Close</code> waits for a publication being handed to the library, one held by
+publish flow control included, before it stops the publisher, whose <code>Stop</code>
+then publishes it; one that starts after is refused before the library sees
+it. Earlier versions could hand a publication that passed the closed check to
+the stopped publisher, whose "Stop has been called" answer was reported as
+<code>CodeUnknown</code>, not retryable, though nothing was sent. Both arms had it.</p>
 <p><strong>A refusal after a retried attempt is ambiguous.</strong> The client library repeats
 a publish RPC on <code>DEADLINE_EXCEEDED</code>, <code>UNAVAILABLE</code>, <code>INTERNAL</code>,
 <code>RESOURCE_EXHAUSTED</code>, <code>ABORTED</code>, <code>CANCELLED</code> and <code>UNKNOWN</code>, and the result
@@ -5142,7 +5183,14 @@ any other as it was published, whatever it looks like; a
 <code>MetadataPortableEnvelope</code> consumer unwraps every body; <code>MetadataNativeStrict</code>
 and <code>MetadataLenientDrop</code> unwrap nothing, so a marked body arrives with its
 envelope as its body. A <code>Reject</code> of such a delivery marks the dead-letter copy
-again. Earlier versions of the <code>Adaptive</code> consumer decided from the body, so a
+again. An unwrapped body takes all its metadata from the envelope, marked or
+not, and the attributes beside it are not read. The core's route
+(<code>mq.WithDeadLetter</code>) copies such a delivery without the marker, the envelope
+as the body and the provenance as attributes, so a <code>MetadataPortableEnvelope</code>
+reader of that topic gets the message the envelope holds, as <code>drivers/sqs</code>
+gives it. Earlier versions read the attributes over the unwrapped message,
+which emptied its identifier and properties and added the provenance to its
+headers. Earlier versions of the <code>Adaptive</code> consumer decided from the body, so a
 native publication whose payload was a whole envelope (a relay forwarding what
 a <code>NativeStrict</code> consumer received, a replayed record, an upload published as
 it came) was delivered as the message inside it, body, key and headers, or for
@@ -5589,11 +5637,13 @@ nobody can measure.</p>
 <p><strong><code>Admin.Purge</code> is a seek forward.</strong> It needs no retained messages — seeking
 forward is always available — which is why it is native while seeking <em>backwards</em>
 is conditional on <code>Config.RetainAcked</code> or on topic message retention.</p>
-<p><strong>A topic that is already a resource name reaches the driver only through the
-SPI.</strong> <code>mq.ValidateTopic</code> refuses a name with a <code>/</code> and a scheme in it, so
-<code>Client.Publisher(… Topic: "projects/p/topics/t")</code> fails in the core.
-<code>Config.TopicPrefix</code> and <code>Config.SubscriptionIDs</code> are the reachable forms. This
-is the recorded finding shared with <code>drivers/sqs</code> and <code>drivers/snssqs</code>.</p>
+<p><strong>A topic's resource name is a portable topic too.</strong> <code>mq.ValidateTopic</code>
+accepts <code>projects/p/topics/t</code>, so <code>Client.Publisher(… Topic:
+"projects/p/topics/t")</code> publishes to that topic of project <code>p</code>, outside
+<code>Config.TopicPrefix</code>. The SQS queue URL and the SNS topic ARN carry a <code>:</code>,
+which <code>mq.ValidateTopic</code> refuses, so on <code>drivers/sqs</code> and <code>drivers/snssqs</code> that
+form is reachable only through the SPI. Earlier versions of this page said the
+same of Pub/Sub, which was never so.</p>
 <p><strong>The client library's stream keep-alive handler outlives a closed source by up
 to ten seconds.</strong> It exits on its own tickers rather than on the iterator's stop
 signal. It is a shutdown lag rather than a leak — one goroutine per closed

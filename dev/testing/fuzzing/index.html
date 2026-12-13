@@ -4093,8 +4093,10 @@
 
 
 <h1 id="fuzzing">Fuzzing<a class="headerlink" href="#fuzzing" title="Permanent link">&para;</a></h1>
-<p>130 fuzz-target functions across the repository, with a ratchet that stops the
-count going down. Specification.</p>
+<p>A ratchet holds the number of fuzz targets in the repository:
+<code>hack/fuzz-ratchet.yaml</code> records it as <code>baseline_count</code>, and <code>make ratchet</code>
+fails when the tree holds fewer targets than that, or more without the bump.
+<code>make fuzz-targets</code> lists what the campaign runs.</p>
 <h2 id="what-is-fuzzed-and-in-what-shape">What is fuzzed, and in what shape<a class="headerlink" href="#what-is-fuzzed-and-in-what-shape" title="Permanent link">&para;</a></h2>
 <p><strong>Parsers and encoders, for crashes and round-trips.</strong> <code>wire</code>'s envelope
 encode/decode, header packing, DSN parsing, the drivers' own native mappings
@@ -4141,6 +4143,12 @@ against a 16-core ceiling. The scheduled campaign job takes
 a manifest with a hole in it</strong>.</p>
 <p>The campaign also records the crashers and exports the corpus before the
 manifest step.</p>
+<p>Each target's memory is bounded, so a target that grows fails itself and not
+its shard. <code>hack/fuzz.sh</code> gives every Go process of a run a <code>GOMEMLIMIT</code>
+(<code>FUZZ_GOMEMLIMIT</code>, 1536 MiB by default) and, outside <code>-race</code>, an
+address-space limit (<code>FUZZ_VMEM_KB</code>, 6 GiB). The weekly shards on GitHub run two
+workers a target. Before both, one target's workers held all 16 GB of a hosted
+runner, and the runner died with every later target of its shard unrun.</p>
 <p><strong>Cadence, and why it is not nightly.</strong> The full campaign runs <strong>weekly</strong>
 (Wednesday 01:00 UTC), not nightly. Eight shards at ten minutes a target is about
 2,000 runner-minutes per campaign, which as a nightly job was 87 % of this
@@ -4191,11 +4199,11 @@ land on different machines:</p>
 <code>conformance/differential</code>'s three <code>FuzzDifferential_*</code> targets are
 <code>//go:build integration</code> and need a live broker, so they are in the manifest
 with their corpus hashes and a <code>build_constraint</code> field rather than counted as
-holes: the campaign enumerates 192 targets where the manifest walk finds 195,
-and those three are the difference.</p>
+holes, so the manifest walk finds three targets more than the campaign runs.</p>
 <p>The weekly race campaign is sharded the same way (<code>hack/fuzz.sh race-shard</code>),
-because one job over 195 targets at two minutes each never finished: it was
-cancelled at its 340-minute timeout every week and reported nothing.</p>
+because one job over every target at two minutes each (more than 190 of them
+then) never finished: it was cancelled at its 340-minute timeout every week
+and reported nothing.</p>
 <h2 id="replaying-a-failing-input">Replaying a failing input<a class="headerlink" href="#replaying-a-failing-input" title="Permanent link">&para;</a></h2>
 <p>Fuzzing writes failing inputs under <code>testdata/fuzz/&lt;target&gt;/</code>. CI uploads
 these files when a shard fails. Replay an input from its module directory:</p>

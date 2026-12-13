@@ -4520,8 +4520,8 @@ the settlement boundary it measures as well.</p>
 <tbody>
 <tr>
 <td><code>goamqp</code></td>
-<td>github.com/Azure/go-amqp</td>
-<td><code>github.com/Azure/go-amqp@v1.7.0</code></td>
+<td>github.com/iqhive/go-amqp</td>
+<td><code>github.com/iqhive/go-amqp@v1.8.0</code></td>
 <td>AMQP 1.0 settled disposition from the broker (Sender.Send)</td>
 </tr>
 </tbody>
@@ -4573,7 +4573,7 @@ creates anything.</p>
 pinned containers; re-verify when a pin moves. Three of the rows below changed
 when the measurements came in — see "What the measurements changed" underneath.</p>
 <ul>
-<li><strong>Clients.</strong> github.com/Azure/go-amqp is an actively maintained MIT-licensed AMQP 1.0 client and is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
+<li><strong>Clients.</strong> github.com/iqhive/go-amqp, a fork of the actively maintained MIT-licensed AMQP 1.0 client github.com/Azure/go-amqp carrying one decoding fix, is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
   <em>Verified against: go-amqp v1.7.0 README.md and LICENSE; internal/activemq/protocol/stomp.go's measured FeatureServerFilter row.</em></li>
 <li><strong>Routing type.</strong> Artemis decides the routing type of an auto-created address from the link's capabilities: a sender or receiver that declares the "queue" capability gets an ANYCAST address and queue, and without it the broker falls back to its default-address-routing-type. That is how the goamqp baseline gets a queue to measure and it is not how this driver works: this driver creates no topology at all, expects auto-creation to be off, and states the routing type explicitly, because a multicast address with a durable queue per subscription is what fan-out needs and an anycast address is not.
   <em>Verified against: Artemis AMQP documentation; verified by the goamqp baseline's link options; drivers/activemq/admin.go's queueConfiguration.</em></li>
@@ -4984,6 +4984,73 @@ own message annotations: a caller's header under it belongs in the
 <strong>message-annotations</strong> section rather than in application-properties. The
 reserved <code>x-iqmq-</code> prefix is the driver's own, and a caller's header under it is
 refused rather than shadowed.</p>
+<p><strong>Some names are the brokers'</strong>, and a header under one is not carried as one
+of yours:</p>
+<table>
+<thead>
+<tr>
+<th>Names</th>
+<th>Why</th>
+<th>Use instead</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>every name that begins with <code>AMQ_SCHEDULED_</code>, and <code>scheduledJobId</code></td>
+<td>Classic's scheduler: <code>AMQ_SCHEDULED_REPEAT: 3</code> with <code>AMQ_SCHEDULED_PERIOD: 200</code> delivered one publication four times, <code>AMQ_SCHEDULED_CRON</code> held one back until its schedule, a <code>scheduledJobId</code> made it skip this driver's own delay, and Classic hands back the <code>AMQ_SCHEDULED_DELAY</code> of a message this driver delayed</td>
+<td><code>PublishOptions.Delay</code> or <code>DeliverAt</code></td>
+</tr>
+<tr>
+<td><code>JMSExpiration</code></td>
+<td>Classic sets the message's expiry from it: measured, <code>JMSExpiration: 1</code> expired a message on arrival</td>
+<td><code>PublishOptions.TTL</code></td>
+</tr>
+<tr>
+<td><code>JMSXDeliveryCount</code>, <code>JMSRedelivered</code></td>
+<td>Classic sets the delivery count and the redelivered flag from them: <code>JMSXDeliveryCount: 5</code> arrived as attempt 5, redelivered, on its first delivery, <code>JMSRedelivered: true</code> as attempt 2, and Classic hands the count back, so a dead-letter copy started at attempt 5 again</td>
+<td>nothing: the attempt is the broker's to count</td>
+</tr>
+<tr>
+<td><code>JMSDeliveryMode</code></td>
+<td>Classic sets the delivery mode from it: a message published with <code>JMSDeliveryMode: 1</code> under <code>ConfirmDurable</code> was accepted and lost when the broker restarted</td>
+<td><code>Config.NonDurable</code></td>
+</tr>
+<tr>
+<td><code>JMSXGroupSeq</code></td>
+<td>a message published with <code>JMSXGroupSeq: abc</code> made Artemis remove every STOMP consumer it was delivered to ("AMQ222151: removing consumer which did not handle a message"), and it stayed undelivered there</td>
+<td>the <code>iqmq-amqp-group-sequence</code> header, which is AMQP's <code>group-sequence</code></td>
+</tr>
+<tr>
+<td><code>_AMQ_DUPL_ID</code></td>
+<td>Artemis's de-duplication ID: a caller's made Artemis discard a different message that carried the same value, and Artemis hands back the one this driver wrote for a <code>PublishOptions.DedupKey</code></td>
+<td><code>PublishOptions.DedupKey</code></td>
+</tr>
+<tr>
+<td><code>x-opt-delivery-delay</code>, <code>x-opt-delivery-time</code>, <code>x-opt-routing-type</code>, and every name that begins with <code>x-opt-jms-</code></td>
+<td>the Artemis annotations the broker reads: it hands back the delay of a message this driver delayed, and the <code>x-opt-jms-dest</code> and <code>x-opt-jms-msg-type</code> of a JMS producer's message, and refused a copy of that message whose <code>x-opt-jms-dest</code> had become text ("class java.lang.String cannot be cast to class java.lang.Number"). It refused a publication with a header <code>x-opt-routing-type</code> the same way, at the broker, as <code>CodeUnknown</code>, under <code>MetadataAdaptive</code> as well, up to v1.1.4</td>
+<td><code>PublishOptions.Delay</code> or <code>DeliverAt</code>; a topic's routing type is the driver's</td>
+</tr>
+</tbody>
+</table>
+<p>A header under a reserved name is refused <strong>before any I/O</strong> with
+<code>InvalidArgument</code> under <code>MetadataNativeStrict</code>. <code>MetadataPortableEnvelope</code> and
+<code>MetadataAdaptive</code> carry it in the envelope, where no broker reads it, and it
+comes back as it went out; <code>MetadataLenientDrop</code> drops it and counts it. A
+delivery's own application property or annotation under one of these names is
+left out of the message, in every mode, so a forwarder, or the runner's
+dead-letter copy, does not publish it again.</p>
+<p>Every other name is carried as it was before, both ways. Measured for what
+each product did with it (the delivery's key, identifiers, attempt and
+redelivered flag, its arrival, and whether it survived a restart), and not only
+for whether it came back: <code>JMSType</code>, <code>JMSCorrelationID</code>, <code>JMSReplyTo</code>,
+<code>JMSTimestamp</code>, <code>JMSPriority</code>, <code>JMSXGroupID</code>, <code>JMSXUserID</code>, a vendor's <code>JMS_</code>
+properties, <code>JMS_AMQP_NATIVE</code> and Artemis's other <code>_AMQ_</code> names changed nothing
+on either product, so they travel as application properties, and every other
+<code>x-opt-</code> header is still an annotation of yours. The STOMP
+driver reserves more, because more is read off a STOMP frame
+(<a href="../activemq-stomp/#reserved-names">activemq-stomp.md</a>). Up to v1.1.4 this
+driver reserved none of them. Measured on apache/activemq-classic:6.2.0 with
+its scheduler on and apache/activemq-artemis:2.44.0-alpine.</p>
 <p><strong>The limits, and why none is advertised:</strong></p>
 <table>
 <thead>
@@ -5569,6 +5636,16 @@ requeue is a subscription reset whose cost falls on <em>every</em> delivery the 
 was holding. A caller who nacks often, or who holds a deep prefetch, wants this
 driver and not that one. <a href="../activemq-stomp/">activemq-stomp.md</a> states the whole
 finding first, because it is the one a reader most needs.</p>
+<p>Publishing through this driver to Classic and consuming over STOMP has one
+condition of its own: a message published with a <code>Message.ID</code> cannot be
+acknowledged or rejected over STOMP on Classic, only requeued. <code>Message.ID</code> is
+the AMQP message-id, Classic stores the message under an identifier of its own
+and keeps that id only as text, and its STOMP <code>ACK</code> and <code>NACK</code> name the message
+by the text, which never finds it. The STOMP driver refuses such a settlement
+rather than write a frame Classic answers with an ERROR or by closing the
+connection (<a href="../activemq-stomp/#a-classic-delivery-of-an-amqp-10-publication">activemq-stomp.md</a>).
+A message published with no <code>Message.ID</code> carries Classic's own identifier and is
+settled over STOMP as any other.</p>
 <p>What criterion does <strong>not</strong> decide from a benchmark is the second
 term, perf. The benchmark measures the cost of the <strong>property mapping</strong>
 each protocol's message model demands, which is on the hot path of every

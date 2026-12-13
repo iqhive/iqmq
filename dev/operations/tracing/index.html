@@ -4065,7 +4065,10 @@ through a message's headers.</p>
 <p>Use <code>PublishMiddlewareFor("orders")</code> for a publisher bound to a topic.
 <code>mq.PublishFunc</code>'s topic argument is read from <code>Message.Topic</code>, and the specification says
 a bound publisher <em>ignores</em> <code>Message.Topic</code> — so the chain sees an empty one,
-and a span built from it would have no <code>messaging.destination.name</code>.</p>
+and a span built from it would have no <code>messaging.destination.name</code>. The bound
+topic also wins over the one the message carries: a message forwarded from a
+delivery still holds the topic it was received from, and its span names where
+it went.</p>
 <h2 id="the-four-spans">The four spans<a class="headerlink" href="#the-four-spans" title="Permanent link">&para;</a></h2>
 <table>
 <thead>

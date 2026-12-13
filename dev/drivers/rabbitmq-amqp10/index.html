@@ -4347,7 +4347,7 @@ substituted</strong> for one another — the specification says so, and the list
 gotchas" is why.</p>
 <h2 id="client-version-policy">Client &amp; version policy<a class="headerlink" href="#client-version-policy" title="Permanent link">&para;</a></h2>
 <p>The profile is built on <code>drivers/amqp10</code>, the shared AMQP 1.0 core, which wraps
-<code>github.com/Azure/go-amqp</code>. It has no native baseline of its own yet: the
+<code>github.com/iqhive/go-amqp</code>. It has no native baseline of its own yet: the
 <code>amqp091</code> baseline in <code>benchmarks/native-baselines/</code> measures the other
 protocol's client against the harness's <code>rabbitmq</code> image, and a number taken
 from it is not comparable with this profile's, because the confirmation
@@ -4364,8 +4364,8 @@ boundary is reached by a different mechanism.</p>
 <tbody>
 <tr>
 <td>(none yet)</td>
-<td>github.com/Azure/go-amqp</td>
-<td><code>github.com/Azure/go-amqp@v1.7.0</code></td>
+<td>github.com/iqhive/go-amqp</td>
+<td><code>github.com/iqhive/go-amqp@v1.8.0</code></td>
 <td>would be: the peer's <code>accepted</code> disposition on a durable quorum queue</td>
 </tr>
 </tbody>
@@ -4611,11 +4611,67 @@ than leaving it to a broker's reading of a requeue.</p>
 </tr>
 <tr>
 <td>a delivery this driver could not decode</td>
-<td><code>modified{undeliverable-here}</code></td>
-<td>so that it goes back to the queue without this link being handed it again</td>
+<td>a copy to the back of the queue, then <code>accepted</code>; with <code>Config.DeadLetter</code>, <code>rejected</code></td>
+<td>see below</td>
 </tr>
 </tbody>
 </table>
+<p><strong>A delivery the consumer cannot decode is moved to the back of its queue.</strong>
+That covers a body iqmq has no field for, such as an amqp-value holding a map
+or a number from a JMS client, and, under <code>MetadataPortableEnvelope</code>, a plain
+message. The driver publishes a copy to the queue's own address, waits for
+the broker to accept it and then accepts the original, so nothing is destroyed
+and the messages behind it keep arriving. The move runs beside the consumer's
+<code>Receive</code>, not under its context, so a short poll does not leave the message
+in the queue twice. With <code>Config.DeadLetter</code> the delivery is rejected instead,
+and the queue's dead-letter exchange takes it. <code>Source.Undecodable</code> counts
+both.</p>
+<p>The copy leaves out the <code>x-cc</code> annotation, the more routing keys the
+original's producer chose: an AMQP 1.0 producer's, or the <code>CC</code> header of an
+AMQP 0-9-1 one, which RabbitMQ hands this consumer as <code>x-cc</code>. RabbitMQ routes a
+copy that keeps it to those keys again, on the default exchange, so one
+undecodable message put about 1,600 copies a second in the queue a key names
+(measured on 4.3.5, with an early build of this move that kept it).</p>
+<p>The copy is a new queue entry, so a quorum queue's delivery limit never sees
+it come round: it circulates until a dead-letter route or an operator takes
+it, as it does through <code>drivers/rabbitmq</code>. On a queue with nothing else in it,
+it goes round at broker round-trip speed, which costs CPU on both sides and,
+on a quorum queue, a replicated write per round (about 570 rounds a second,
+measured on 4.3.5). A consumer that closes while a move is on its way waits
+for it, and a client closed under one can leave one extra copy behind.</p>
+<p><strong>Moving it takes publish access to the queue.</strong> A consumer whose user may
+read the queue and not write to it is refused the move. That refusal is final
+for the consumer: the delivery, and every later one it cannot decode, is
+settled <code>modified{undeliverable-here}</code>, which RabbitMQ reads as a rejection,
+so the queue's dead-letter exchange takes it or, with none, the broker drops
+it. The consumer then carries on with the messages behind it, and the shared
+core's <code>Backend.Stats().MovesAbandoned</code> counts each one.</p>
+<p>A copy the broker rejects for another reason is not final, because the reason
+can pass: a queue at its <code>max-length</code> with <code>overflow: reject-publish</code> rejects
+the copy as <code>amqp:resource-limit-exceeded</code> until it has room. The original
+comes back with its attempt counted, <code>Undecodable</code> counts the round, and the
+move is tried again on the next round. A move that fails for any other
+reason, a link that went, gives the original back the same way.</p>
+<p><strong>A delivery whose move keeps failing is given back 20 times, then dropped or
+dead-lettered.</strong> The bound is the delivery's own <code>delivery-count</code>, which
+RabbitMQ raises on classic and quorum queues alike, and 20 is a quorum
+queue's default delivery limit, so the two end such a delivery at the same
+count. The next failed move settles it <code>modified{undeliverable-here}</code>, so the
+queue's dead-letter exchange takes it or, with none, the broker drops it, as
+v1.1.4 did at once; the core's <code>Backend.Stats().MovesAbandoned</code> counts it, and
+the consumer goes on
+moving the others. Without the bound a classic queue at its <code>max-length</code> under
+<code>Prefetch: 1</code> stalled the consumer for good: taking the delivery freed the
+place a publisher filled, the copy was rejected, and the delivery came back to
+the head as the only one the consumer got (about 2,700 rejected moves a
+second, measured on 4.3.5). A copy the broker accepts starts at a count of 0.</p>
+<p>No disposition does better on RabbitMQ 4 (measured on 4.3.5, classic and
+quorum queues): <code>modified</code> with <code>undeliverable-here</code> is a rejection, which
+dead-letters the message or, with no dead-letter exchange, drops it, and
+<code>released</code> or a plain <code>modified</code> puts it back at the head of the queue, where
+this consumer gets it again at once and, under <code>Prefetch: 1</code>, nothing else.
+Up to v1.1.4 the driver sent <code>modified{undeliverable-here}</code>, and this page
+said the message went back to the queue.</p>
 <p>A settlement the driver cannot perform is refused <strong>before</strong> the delivery's
 slot moves, which is the specification's "returns <code>ErrUnsupported</code> and settles nothing": a
 driver that took the slot first and then discovered it could not honour the
@@ -4734,6 +4790,19 @@ rather than an advertised limit. Up to v1.1.2 the profile advertised it as
 <code>MaxHeaderBytes</code> = 255, which the shared core enforces on the whole set, so a
 message with more than 255 bytes of headers, a trace context and a baggage
 header for example, was refused with <code>MessageTooLarge</code>.</p>
+<p><strong><code>CC</code> and <code>BCC</code> are not carried natively either.</strong> RabbitMQ reads them, spelt
+so, on an AMQP 0-9-1 publication as more routing keys, and only as an array of
+them. A header of yours under either name went out as an application property,
+and RabbitMQ handed a <code>drivers/rabbitmq</code> consumer of the same queue a string
+header <code>CC</code>. That consumer's delayed nack re-published it, which RabbitMQ
+refused with 406: the consumer lost its channel and the nack reported
+<code>SettlementUnknown</code>, on every delayed nack of the message. So this profile
+treats them as the other one does: refused before any I/O with
+<code>InvalidArgument</code> under <code>MetadataNativeStrict</code>, carried in the envelope under
+<code>MetadataAdaptive</code> and <code>MetadataPortableEnvelope</code>, and dropped and counted
+under <code>MetadataLenientDrop</code>. A delivery's own application property under either
+name is left out of the message. A <code>cc</code> header is an ordinary one. Up to v1.1.4
+both were carried.</p>
 <h2 id="reconnect">Reconnect<a class="headerlink" href="#reconnect" title="Permanent link">&para;</a></h2>
 <p>The driver owns its dial loop, which the specification requires: go-amqp does not reconnect,
 so the shared core's supervisor notices the connection's death, bumps the

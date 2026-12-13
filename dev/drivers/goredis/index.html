@@ -4710,7 +4710,11 @@ clear. It does not see a copy: a <code>TLSConfig</code> set on the <code>Options
 clear <code>Dialer</code> there too.</p>
 <p><strong>One address of a Redis Cluster is a cluster.</strong> <code>Config.Addrs</code> says one
 address is a standalone server or a cluster entry point, and <code>redis</code> finds the
-cluster from it. go-redis does not: <code>NewUniversalClient</code> makes one address a
+cluster from it when the user may read the cluster's slots. When the ACL keeps
+them from the user, <code>redis</code> refuses the open, or, for a user it does not let
+run <code>INFO</code> either, keeps a single-node client and fails each redirect as
+<code>InvalidConfig</code> (see <a href="../redis/#config-dsn"><code>redis</code></a>). go-redis does not:
+<code>NewUniversalClient</code> makes one address a
 single-node client unless <code>IsClusterMode</code> is set, and that client cannot
 follow <code>MOVED</code>. So <code>Open</code> and <code>OpenBackend</code> ask the one address <code>INFO cluster</code>
 first, on the single-node client that serves it otherwise, and a node that

@@ -4374,6 +4374,12 @@ which bound it was, as in <code>stopped: the --timeout of 5s ran out</code> or
 where the driver's own error alone read like a Ctrl-C. The 10-second bounds on
 <code>tail</code>'s read of the driver's capabilities, on the flush after a stop and on
 <code>tail</code>'s removal of its subscription are named the same way when they run out.</p>
+<p>Up to v1.1.4, on <code>redis://</code> the first Ctrl-C of a <code>sub</code>, <code>tail</code> or <code>bridge</code>
+run with <code>--timeout</code> or <code>--idle</code> stopped it only when the blocking read under
+way returned, up to the driver's block (<code>block=</code>, 5 seconds by default). Since
+v1.1.5 it stops the run at once, unless the run's end is less than one block
+and a second away; that read ends with the run anyway. A second Ctrl-C always
+exits at once.</p>
 <h2 id="credentials-never-reach-the-terminal">Credentials never reach the terminal<a class="headerlink" href="#credentials-never-reach-the-terminal" title="Permanent link">&para;</a></h2>
 <p>This is a security property, not a convenience, and it is built in two layers
 because neither is enough alone.</p>
@@ -4595,6 +4601,18 @@ killed process ends the run first, <code>tail</code> cannot remove it. That does
 change the exit status. A removal that fails or cannot be made is a note on
 stderr naming the subscription, and the <code>subscription</code> line <code>tail</code> prints when
 it starts names it in every case, so you can delete it on the broker.
+On Artemis, the <code>activemq://</code> driver's consumer attaches to a subscription and
+never creates one, so <code>tail</code> creates the one it generates through <code>Admin</code> before it
+consumes and removes it as above; up to v1.1.4 every such <code>tail</code> failed at its
+first fetch with "does not exist". Creating the subscription creates the topic's
+address too when the broker has none, so a <code>tail</code> of a misspelt topic leaves
+that address behind: <code>tail</code> removes subscriptions, not addresses. Its "created
+the subscription" line says so whenever the topic had no subscription to show
+the address was already there. A subscription you name there has to exist already. On
+RabbitMQ, Pub/Sub and SNS/SQS a consumer creates its subscription only when
+the DSN turns creation on (<code>declare=true</code> on RabbitMQ, <code>autocreate=true</code> on
+the others), so without it a generated subscription is refused when the
+consumer opens.
 On JetStream, add <code>inactivethreshold=</code> to the DSN (<code>inactivethreshold=1h</code>, say)
 and the server deletes tail's durable consumer that long after its last pull,
 which covers a crash too (<a href="../drivers/jetstream/">driver page</a>). A driver with no durable subscriptions (NATS Core) keeps nothing to remove. On
@@ -4705,7 +4723,8 @@ absent is reported as <code>ENSURED BUT NOT VISIBLE</code> and fails the run, be
 is a defect in the driver and not in the spec.</p>
 <p>A topic is looked up in <code>ListTopics</code> by its portable name, and the drivers
 list portable names: <code>snssqs://</code> and <code>gcppubsub://</code> take <code>Config.TopicPrefix</code>
-(the DSN's path) off and undo their escapes. On every driver, a hierarchical
+(the DSN's path for <code>snssqs://</code>, <code>topicprefix=</code> for <code>gcppubsub://</code>) off and
+undo their escapes. On every driver, a hierarchical
 topic the listing does not name, but names with each <code>/</code> written as one other
 byte, is <code>unknown</code>, not <code>absent</code>, and <code>ensured, not verifiable</code> after an
 <code>apply</code>. <code>/</code> is the byte drivers write their own way, and a mapping that is not
@@ -4717,6 +4736,14 @@ fails the run. Earlier versions read every SNS topic under a DSN prefix or
 holding <code>_</code> or <code>/</code>, every Pub/Sub topic under a prefix, and every SQS topic
 holding <code>/</code> as absent, so <code>plan</code> asked to create a topic that existed and
 <code>apply</code> failed with <code>ENSURED BUT NOT VISIBLE</code> on every run.</p>
+<p>Two drivers list only part of what exists, and on them any topic the listing
+does not name is <code>unknown</code> and, after an <code>apply</code>, <code>ensured, not verifiable</code>.
+The report says so in its notes. <code>rabbitmq://</code> lists the exchanges the same
+client declared, and every <code>iqmq</code> run is a new client. <code>activemq://</code> on
+Artemis lists a topic once it has a subscription; under <code>addressing=queue</code>
+every queue is a topic and its listing is whole. Up to v1.1.4 a <code>plan</code> on
+RabbitMQ read every existing exchange as absent, and an <code>apply</code> on Artemis of
+a topic with no subscription failed with <code>ENSURED BUT NOT VISIBLE</code> every time.</p>
 <p><strong>A state nothing could read is <code>unknown</code>, not <code>absent</code>.</strong> the specification's <code>Admin</code> has
 no <code>ListSubscriptions</code>, so the only read-only question there is about a
 subscription is <code>Stats</code>. A <code>CodeNotFound</code> answer is evidence of absence;

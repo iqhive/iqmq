@@ -4298,6 +4298,10 @@ to name <code>internal/queue</code> and <code>wire</code> — <code>wire</code> 
 <td>pinned by full commit SHA, least-privilege <code>permissions:</code>, held by <code>make workflows-lint</code></td>
 </tr>
 <tr>
+<td>Python tools</td>
+<td>the docs site's packages are pinned with hashes (<code>docs/requirements.txt</code>, compiled from <code>docs/requirements.in</code>) and installed with <code>--require-hashes</code>, held by <code>make security-check</code>; the deploy job that runs them can push</td>
+</tr>
+<tr>
 <td>Scorecard</td>
 <td><code>scorecard.yml</code> weekly; the target is ≥ 8, and ≥ 7 at v1.0</td>
 </tr>
