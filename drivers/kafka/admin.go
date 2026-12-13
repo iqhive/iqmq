@@ -509,9 +509,10 @@ func (a *admin) failSub(topic, sub string, err error) error {
 // that could not be read leave the start position to be read for every
 // partition, and kept but not committed: a commit could move a position the
 // group already has, and the source applies a kept position only to a
-// partition that turns out to have none. A partition whose start could not
-// be read is reported on path rather than left out without a word, and
-// starts at the start offset when the group assigns it (see
+// partition that turns out to have none. An answer with an error for one
+// partition says the same of that partition alone. A partition whose start
+// could not be read is reported on path rather than left out without a word,
+// and starts at the start offset when the group assigns it (see
 // [Backend.startOffsets] for what is asked again first).
 //
 // So is a topic the broker does not report: one that does not exist yet, or
@@ -544,18 +545,37 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, top
 	all := slices.Sorted(maps.Keys(td.Partitions))
 	early := make(kadm.Offsets)
 	_, _ = b.readStartOffsets(ctx, topic, all, start, early)
-	committed, err := b.retryCoordinator(ctx, func() (kadm.OffsetResponses, error) {
-		return b.adm.FetchOffsets(ctx, group)
-	})
+	positions := func() (kadm.OffsetResponses, error) {
+		return b.retryCoordinator(ctx, func() (kadm.OffsetResponses, error) {
+			return b.adm.FetchOffsets(ctx, group)
+		})
+	}
+	committed, err := positions()
+	if anyUnread(committed[topic]) {
+		// Asked once more, because a partition left unread that has no
+		// position keeps its start only until this source closes.
+		if again, aerr := positions(); aerr == nil {
+			committed = again
+		}
+	}
+	// unread is why a partition's committed position could not be read, and
+	// none are the partitions the group was found to have no position on.
 	var unread error
-	if err != nil && !errors.Is(err, kerr.GroupIDNotFound) {
-		unread = b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, topic), group, err)
-		committed = nil
+	answered := err == nil || errors.Is(err, kerr.GroupIDNotFound)
+	if !answered {
+		unread, committed = err, nil
 	}
 	want := make([]int32, 0, len(all))
+	none := make([]int32, 0, len(all))
 	for _, p := range all {
-		if o, has := committed.Lookup(topic, p); has && o.Err == nil && o.At >= 0 {
+		o, has := committed.Lookup(topic, p)
+		switch {
+		case has && o.Err != nil:
+			unread = cmp.Or(unread, o.Err)
+		case has && o.At >= 0:
 			continue
+		case answered:
+			none = append(none, p)
 		}
 		want = append(want, p)
 	}
@@ -566,16 +586,22 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, top
 	}
 	offsets, rerr := b.startOffsets(ctx, topic, want, start, early)
 	if unread != nil {
-		b.failed(path, unread)
+		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, topic), group, unread))
 	}
 	if rerr != nil {
 		b.failed(path, rerr)
 	}
-	if unread != nil || len(offsets) == 0 {
+	commits := make(kadm.Offsets)
+	for _, p := range none {
+		if o, ok := offsets.Lookup(topic, p); ok {
+			commits.Add(o)
+		}
+	}
+	if len(commits) == 0 {
 		return offsets.Sorted(), nil
 	}
 	_, cerr := b.retryCoordinator(ctx, func() (kadm.OffsetResponses, error) {
-		resp, err := b.adm.CommitOffsets(ctx, group, offsets)
+		resp, err := b.adm.CommitOffsets(ctx, group, commits)
 		if err == nil {
 			err = resp.Error()
 		}
@@ -589,11 +615,22 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, top
 		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, topic), group, cerr))
 		return offsets.Sorted(), nil
 	}
-	if rerr == nil {
+	if rerr == nil && unread == nil {
 		b.recovered(path)
 		b.subscriptionWorks(group)
 	}
 	return offsets.Sorted(), nil
+}
+
+// anyUnread reports whether the broker answered an error for the committed
+// position of any of one topic's partitions.
+func anyUnread(parts map[int32]kadm.OffsetResponse) bool {
+	for p := range parts {
+		if parts[p].Err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // retryCoordinator runs a group-coordinator round trip, retrying while the

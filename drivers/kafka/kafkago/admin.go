@@ -461,8 +461,11 @@ func (a *admin) Stats(ctx context.Context, topic, sub string) (mq.QueueStats, er
 		if !ok {
 			continue
 		}
-		at, has := committed[p]
+		pos, has := committed[p]
+		at := pos.at
 		switch {
+		case pos.err != nil:
+			return mq.QueueStats{}, a.failSub(topic, sub, pos.err)
 		case !has || at < 0:
 			// The group has no position for this partition, so it has
 			// consumed nothing of it: the whole log is its backlog.
@@ -652,9 +655,28 @@ func (b *Backend) offsetsAt(ctx context.Context, name string, parts []int, t tim
 	return out, first
 }
 
+// groupOffset is a group's committed position on one partition, negative when
+// it has none, or err, why the broker would not give it.
+type groupOffset struct {
+	at  int64
+	err error
+}
+
+// anyUnread reports whether the broker answered an error for any of these
+// positions.
+func anyUnread(positions map[int]groupOffset) bool {
+	for _, pos := range positions {
+		if pos.err != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // committedOffsets reads a group's committed position for every named
-// partition.
-func (b *Backend) committedOffsets(ctx context.Context, group, name string, parts []int) (map[int]int64, error) {
+// partition. A partition whose committed offset the answer carries an error
+// for keeps that error: it used to be left out, which reads as no position.
+func (b *Backend) committedOffsets(ctx context.Context, group, name string, parts []int) (map[int]groupOffset, error) {
 	resp, err := retryCoordinator(ctx, func() (*kgo.OffsetFetchResponse, error) {
 		r, err := b.cl.OffsetFetch(ctx, &kgo.OffsetFetchRequest{
 			GroupID: group,
@@ -668,12 +690,9 @@ func (b *Backend) committedOffsets(ctx context.Context, group, name string, part
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[int]int64, len(parts))
+	out := make(map[int]groupOffset, len(parts))
 	for _, p := range resp.Topics[name] {
-		if p.Error != nil {
-			continue
-		}
-		out[p.Partition] = p.CommittedOffset
+		out[p.Partition] = groupOffset{at: p.CommittedOffset, err: p.Error}
 	}
 	return out, nil
 }
@@ -743,8 +762,9 @@ func (b *Backend) commitForGroup(ctx context.Context, group, name string, commit
 // could not be read leave the start position to be read for every partition,
 // and kept but not committed: a commit could move a position the group
 // already has, and the source applies a kept position only to a partition
-// that turns out to have none. A partition whose start could not be read is
-// reported on path, and starts at the group's StartOffset when its reader
+// that turns out to have none. An answer with an error for one partition says
+// the same of that partition alone. A partition whose start could not be read
+// is reported on path, and starts at the group's StartOffset when its reader
 // starts (see [Backend.startOffsets] for what is asked again first).
 //
 // So is a topic the client's metadata does not hold: one that does not exist
@@ -771,15 +791,31 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 	// while a partition cannot be read.
 	early, _, _ := b.readStartOffsets(ctx, name, parts, start)
 	committed, err := b.committedOffsets(ctx, group, name, parts)
+	if anyUnread(committed) {
+		// Asked once more, because a partition left unread that has no
+		// position keeps its start only until this source closes.
+		if again, aerr := b.committedOffsets(ctx, group, name, parts); aerr == nil {
+			committed = again
+		}
+	}
+	// unread is why a partition's committed position could not be read, and
+	// none are the partitions the group was found to have no position on.
 	var unread error
-	if err != nil && !errors.Is(err, kgo.GroupIdNotFound) {
-		unread = b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, err)
-		committed = nil
+	answered := err == nil || errors.Is(err, kgo.GroupIdNotFound)
+	if !answered {
+		unread, committed = err, nil
 	}
 	want := make([]int, 0, len(parts))
+	none := make(map[int]bool, len(parts))
 	for _, p := range parts {
-		if at, has := committed[p]; has && at >= 0 {
+		pos, has := committed[p]
+		switch {
+		case pos.err != nil:
+			unread = cmp.Or(unread, pos.err)
+		case has && pos.at >= 0:
 			continue
+		case answered:
+			none[p] = true
 		}
 		want = append(want, p)
 	}
@@ -788,15 +824,21 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 		b.subscriptionWorks(group)
 		return nil, nil
 	}
-	commits, rerr := b.startOffsets(ctx, name, want, start, early)
+	starts, rerr := b.startOffsets(ctx, name, want, start, early)
 	if unread != nil {
-		b.failed(path, unread)
+		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, unread))
 	}
 	if rerr != nil {
 		b.failed(path, rerr)
 	}
-	if unread != nil || len(commits) == 0 {
-		return commits, nil
+	commits := make([]kgo.OffsetCommit, 0, len(none))
+	for _, c := range starts {
+		if none[c.Partition] {
+			commits = append(commits, c)
+		}
+	}
+	if len(commits) == 0 {
+		return starts, nil
 	}
 	if cerr := b.commitForGroup(ctx, group, name, commits); cerr != nil {
 		// A live group refuses the commit. The subscription still starts
@@ -804,13 +846,13 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 		// position; what is lost is the DURABILITY of that position until
 		// the member first commits.
 		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, cerr))
-		return commits, nil
+		return starts, nil
 	}
-	if rerr == nil {
+	if rerr == nil && unread == nil {
 		b.recovered(path)
 		b.subscriptionWorks(group)
 	}
-	return commits, nil
+	return starts, nil
 }
 
 // startOffsets resolves the start position into one offset per partition.

@@ -331,3 +331,91 @@ func TestAStartSequenceBeyondTheOffsetRangeStartsAtTheEnd(t *testing.T) {
 		}
 	}
 }
+
+// TestAPositionTheOpenCouldNotReadIsKept: opening a subscription commits a
+// start position for the partitions the group has none for, and an answer that
+// carries an error for one partition's committed offset does not say it has
+// none. It was read that way, so the open committed "latest" over the position
+// the group had, with health Ready, and the records between the two were never
+// delivered. The topic's other partition truly has no position, and still has
+// its start committed. The position is asked for once more before it is taken
+// as unread, so an error that passes leaves nothing to report.
+func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
+	const sub = "g-position-unread"
+	ensure := func(t *testing.T, c *mq.Client, topic string) {
+		t.Helper()
+		admin, err := c.Admin()
+		if err != nil {
+			t.Fatalf("Admin: %v", err)
+		}
+		if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub}); err != nil {
+			t.Fatalf("EnsureSubscription: %v", err)
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		open   func(t *testing.T, c *mq.Client, topic string)
+		passes bool
+		health mq.HealthState
+	}{
+		{"EnsureSubscription", ensure, false, mq.HealthDegraded},
+		{"EnsureSubscription with an error that passes", ensure, true, mq.HealthReady},
+		{"a consumer", func(t *testing.T, c *mq.Client, topic string) {
+			t.Helper()
+			consumerOn(t, c, topic, sub)
+		}, false, mq.HealthDegraded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			topic := newTopic("position-unread")
+			cl := cluster(t, 1, []string{topic})
+			before, err := openOn(t, cl).Admin()
+			if err != nil {
+				t.Fatalf("Admin: %v", err)
+			}
+			if err := before.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub}); err != nil {
+				t.Fatalf("EnsureSubscription: %v", err)
+			}
+			// The group is at the start of partition 0 and has no position
+			// on partition 1, which holds "p1" already.
+			growTo(t, cl, topic, 2)
+
+			// No commit round, so nothing but the open touches the path the
+			// failure is reported on. A client opened after the growth has
+			// both partitions in its metadata.
+			c, b := openPair(t, cl, func(cfg *kq.Config) { cfg.CommitInterval = -1 })
+			var unread atomic.Int32
+			var opened atomic.Bool
+			cl.ControlKey(int16(kmsg.OffsetFetch), func(req kmsg.Request) (kmsg.Response, error, bool) {
+				cl.KeepControl()
+				if opened.Load() || tc.passes && unread.Load() > 0 {
+					return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers
+				}
+				unread.Add(1)
+				return offsetUnread(req, topic), nil, true
+			})
+			tc.open(t, c, topic)
+			opened.Store(true)
+			if unread.Load() == 0 {
+				t.Fatal("the open never met the injected error, so the test proves nothing")
+			}
+			if h := b.Health(); h.State != tc.health {
+				t.Errorf("health after the open = %v (%v), want %v", h.State, h.Err, tc.health)
+			}
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+
+			c = openOn(t, cl)
+			publishTo(t, c, topic, 1, "after")
+			cons := consumerOn(t, c, topic, sub)
+			got := map[string]int{}
+			receiveN(t, cons, 2, 10*time.Second, func(d *mq.Delivery) error {
+				got[string(d.Body)]++
+				return d.Ack()
+			})
+			if got["p0"] != 1 || got["after"] != 1 {
+				t.Fatalf("received %v, want p0, which follows the position the open could not read, and after, which follows the start it committed for the other partition", got)
+			}
+		})
+	}
+}

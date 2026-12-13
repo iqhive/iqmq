@@ -181,6 +181,31 @@ func TestPurgeReportsACommittedOffsetItCouldNotRead(t *testing.T) {
 	}
 }
 
+// TestStatsReportsACommittedOffsetItCouldNotRead: a partition whose committed
+// offset the answer carries an error for is that failure. The kafka-go
+// driver's Stats read it as no position: unknown figures and no error, or,
+// beside a partition that was read, the partition's whole log in a depth
+// reported as known.
+func TestStatsReportsACommittedOffsetItCouldNotRead(t *testing.T) {
+	topic := newTopic("stats-unread")
+	cl := cluster(t, 1, []string{topic})
+	const sub = "g-stats-unread"
+	admin, err := openOn(t, cl).Admin()
+	if err != nil {
+		t.Fatalf("Admin: %v", err)
+	}
+	if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub}); err != nil {
+		t.Fatalf("EnsureSubscription: %v", err)
+	}
+	cl.ControlKey(int16(kmsg.OffsetFetch), func(req kmsg.Request) (kmsg.Response, error, bool) {
+		cl.KeepControl()
+		return offsetUnread(req, topic), nil, true
+	})
+	if st, err := admin.Stats(t.Context(), topic, sub); err == nil || mq.IsSubscriptionNotFound(err) {
+		t.Errorf("Stats while the committed offset of a partition could not be read = %+v, %v, want that failure", st, err)
+	}
+}
+
 // offsetUnread answers an OffsetFetch with UNKNOWN_SERVER_ERROR for partition 0
 // of topic, in the request's own version's shape.
 func offsetUnread(req kmsg.Request, topic string) kmsg.Response {

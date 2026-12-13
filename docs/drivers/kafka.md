@@ -474,7 +474,12 @@ no position for a partition that stays without a leader. The start position is
 read once before the group's committed positions as well, so a failed read of
 those, a coordinator still loading when the bound ends among them, does not
 leave it unread: it is kept for the partitions that turn out to have no
-position, and not committed. A partition whose start position could not be
+position, and not committed. An answer that carries an error for one
+partition's committed position is asked for once more, and one that still
+carries it is treated the same way for that partition alone, and reported
+through health. It used to be read as no position, so the
+consumer opened `Ready` and the start position was committed over the group's
+own. A partition whose start position could not be
 read, or whose topic the broker did not report when the consumer opened,
 starts at its start position as of the moment the group assigns it, which for
 `StartLatest` is the end of the log then, so a record published between the

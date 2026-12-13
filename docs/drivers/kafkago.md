@@ -91,7 +91,8 @@ answers `GROUP_ID_NOT_FOUND` for is `CodeNotFound` naming the subscription
 nobody made without that error, so there the figures stay unknown. This
 driver reads a group through its committed offsets alone, so a group of the
 consumer protocol (KIP-848) has its depth, and is purged and deleted, as a
-classic one is.
+classic one is. A partition whose committed offset the broker could not read is
+that error from `Stats`; it used to count as a partition with no position.
 
 `Admin.ListTopics` on a context that has already ended yields the context's
 error. kafka-go's transport answers from its cached metadata without asking
@@ -326,8 +327,12 @@ whole bound when the group has no position for a partition that stays without
 a leader. The start position is read once before the group's committed
 positions as well, so a failed read of those, a coordinator still loading when
 the bound ends among them, does not leave it unread: it is kept for the
-partitions that turn out to have no position, and not committed. A partition
-whose start position could not be read, or whose topic the client's metadata
+partitions that turn out to have no position, and not committed. An answer that
+carries an error for one partition's committed position is asked for once more,
+and one that still carries it is treated the same way for that partition alone,
+and reported through health. It used to be read as no
+position, so the consumer opened `Ready` and the start position was committed
+over the group's own. A partition whose start position could not be read, or whose topic the client's metadata
 did not hold when the consumer opened, starts at the group's start offset when
 its reader starts, which is `LastOffset` for every start but `StartEarliest`:
 a record published between the open and that moment is not delivered to it,
