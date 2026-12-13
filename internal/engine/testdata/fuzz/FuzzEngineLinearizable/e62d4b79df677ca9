@@ -1,0 +1,2 @@
+go test fuzz v1
+[]byte("\x1d())$\xe7x\xafS\x1eū\x010")

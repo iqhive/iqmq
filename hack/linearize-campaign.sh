@@ -59,6 +59,18 @@ clean_fixture() {
   rm -rf -- "$root/$FIXTURE/testdata"
 }
 
+# rounds prints the fuzz budget $1 as a list of -fuzztime values of at most $2
+# seconds each. A budget that is not whole hours, minutes and seconds (`100x`,
+# `1.5h`) is one round, as go test reads it.
+rounds() {
+  local left
+  if ! [[ "$1" =~ ^(([0-9]+)h)?(([0-9]+)m)?(([0-9]+)s)?$ ]]; then echo "$1"; return; fi
+  left=$(( 10#${BASH_REMATCH[2]:-0} * 3600 + 10#${BASH_REMATCH[4]:-0} * 60 + 10#${BASH_REMATCH[6]:-0} ))
+  if [ "$left" -eq 0 ]; then echo "$1"; return; fi
+  while [ "$left" -gt "$2" ]; do echo "$2s"; left=$((left - $2)); done
+  echo "${left}s"
+}
+
 if [ "${1:-}" = "--selftest" ]; then
   # refused_pkg runs the campaign with one selection deliberately wrong and
   # asserts it exits 2, says why, and starts no stage.
@@ -225,6 +237,60 @@ if [ "${1:-}" = "--selftest" ]; then
     fails=1
   fi
 
+  # The fuzz budget is spent in rounds that add up to it, and a round's length
+  # is what reaches `go test`. The control package fails in its first round, so
+  # the split itself is read from the function.
+  for spec in "3h:1800s 1800s 1800s 1800s 1800s 1800s" "1h1s:1800s 1800s 1s" "30m:1800s" "10s:10s" "100x:100x"; do
+    got="$(rounds "${spec%%:*}" 1800 | xargs)"
+    if [ "$got" != "${spec#*:}" ]; then
+      echo "linearize-campaign: SELF-TEST FAILED: a budget of ${spec%%:*} is the rounds '$got', want '${spec#*:}'" >&2
+      fails=1
+    fi
+  done
+  round="$(
+    LIN_CHECKER_PKG=./hack/testdata/linearize-selftest \
+    LIN_ENGINE_PKG=./hack/testdata/linearize-selftest \
+    LIN_TEST='^TestLinearizeSelfTest$' \
+    LIN_FUZZ='^FuzzLinearizeSelfTest$' \
+    LIN_COUNT=1 LIN_ROUND=4 \
+    IQMQ_LINEARIZE_REPORTS="$(mktemp -d)" \
+    "$0" 10s 2>&1
+  )" || true
+  clean_fixture
+  if [ "$(printf '%s\n' "$round" | grep -c 'stage fuzz: go test .* -fuzztime=4s ')" -ne 1 ]; then
+    echo "linearize-campaign: SELF-TEST FAILED: LIN_ROUND=4 did not give one failed round of 4s" >&2
+    printf '%s\n' "$round" >&2
+    fails=1
+  fi
+
+  for v in 0 30m -5; do
+    bad="$(LIN_ROUND="$v" IQMQ_LINEARIZE_REPORTS="$(mktemp -d)" "$0" 10s 2>&1)" && bst=0 || bst=$?
+    if [ "$bst" -ne 2 ] || ! printf '%s' "$bad" | grep -q 'LIN_ROUND must be a whole number'; then
+      echo "linearize-campaign: SELF-TEST FAILED: LIN_ROUND=$v exited $bst without refusing it" >&2
+      printf '%s\n' "$bad" >&2
+      fails=1
+    fi
+  done
+  # A stage that failed before the fuzzer does not shorten it. The control
+  # package fails every stage, so this one runs over a stub `go` whose checker
+  # stage fails and whose rounds pass.
+  stub="$(mktemp -d)"
+  cat > "$stub/go" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *" -list "*) printf 'TestX\nFuzzX\n' ;;
+  *" ./stub-checker "*) exit 1 ;;
+esac
+STUB
+  chmod +x "$stub/go"
+  full="$(PATH="$stub:$PATH" LIN_CHECKER_PKG=./stub-checker LIN_ROUND=4 IQMQ_LINEARIZE_REPORTS="$stub/reports" "$0" 10s 2>&1)" && fst=0 || fst=$?
+  rm -rf -- "$stub"
+  if [ "$fst" -ne 1 ] || [ "$(printf '%s\n' "$full" | grep -c 'stage fuzz: ok')" -ne 3 ]; then
+    echo "linearize-campaign: SELF-TEST FAILED: after a failed checker stage, 10s in rounds of 4s was not three rounds and exit 1 (exit $fst)" >&2
+    printf '%s\n' "$full" >&2
+    fails=1
+  fi
+
   if [ "$fails" -ne 0 ]; then exit 1; fi
   echo "linearize-campaign: self-test ok -- all three stages fail on a non-linearizable history and say" \
        "so distinguishably, a selection that would run nothing is refused before any stage starts, and an" \
@@ -277,6 +343,13 @@ if [ "$parallel" -gt "$lin_cap" ]; then
        "threads against the $("$root/hack/cpucap.sh" ceiling)-CPU ceiling. Raise IQMQ_MAX_CPUS to raise it." >&2
   parallel="$lin_cap"
 fi
+# By shape too, and above zero: rounds of no length never use the budget up.
+round_s="${LIN_ROUND:-1800}"
+if ! [[ "$round_s" =~ ^0*[1-9][0-9]{0,8}$ ]]; then
+  echo "linearize-campaign: LIN_ROUND must be a whole number of seconds above zero (got '$round_s')" >&2
+  exit 2
+fi
+round_s=$((10#$round_s))
 reports="${IQMQ_LINEARIZE_REPORTS:-$root/reports/linearize}"
 mkdir -p "$reports"
 stamp="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -291,6 +364,7 @@ stage() { # name command...
   start=$(date +%s)
   echo "linearize-campaign: stage $name: $*"
   if "$@"; then rc=0; else rc=$?; fi
+  stage_rc=$rc
   end=$(date +%s)
   if [ "$rc" -eq 0 ]; then
     echo "linearize-campaign: stage $name: ok in $((end-start))s"
@@ -351,8 +425,22 @@ stage checker go test -race -count=1 "$checker_pkg"
 #    are interleavings, so one pass proves much less than twenty.
 stage engine go test -race -count="$count" -run "$lin_test" "$engine_pkg"
 
-# 3. The fuzzer's own shapes, for the campaign's whole budget.
-stage fuzz go test -race -run='^$' -fuzz="$lin_fuzz" -fuzztime="$time" -parallel "$parallel" "$engine_pkg"
+# 3. The fuzzer's own shapes, for the campaign's whole budget, in rounds of at
+#    most LIN_ROUND seconds.
+#
+#    A `-fuzz` worker is one process for the whole run, and the race detector's
+#    memory grows by about a kilobyte per execution of this target and is never
+#    given back, while the engine's own heap stays flat. The two monthly runs of
+#    2026-11-01 and 2026-12-01 both failed after two and a half hours, at about
+#    2.7 million executions a worker, with one execution that took about a
+#    minute. A new `go test` starts with new processes, and the inputs found so
+#    far are in the fuzz cache, so a round goes on where the last one stopped.
+for round in $(rounds "$time" "$round_s"); do
+  stage fuzz go test -race -run='^$' -fuzz="$lin_fuzz" -fuzztime="$round" -parallel "$parallel" "$engine_pkg"
+  # The round's own result: an earlier stage's failure is not a reason to fuzz
+  # for less than the budget.
+  if [ "$stage_rc" -ne 0 ]; then break; fi
+done
 
 verdict=failed
 if [ "$status" -eq 0 ]; then verdict=ok; fi
