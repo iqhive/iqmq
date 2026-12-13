@@ -56,6 +56,7 @@ func (c *stallCmder) Do(ctx context.Context, cmd streams.Cmd) (streams.Value, er
 // and a caller that published it again stored it twice. Each is now an
 // unknown outcome, still CodeClosed.
 func TestAPublicationInFlightWhenTheBackendClosesIsUnknown(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		n        int
@@ -231,6 +232,7 @@ func (c *silentCmder) Do(ctx context.Context, cmd streams.Cmd) (streams.Value, e
 // tidy-ups after the backend began to close (Backend.BeginClose, which
 // Client.Close calls first, or Close) share one closeTimeout.
 func TestClosingAgainstASilentServerTakesOneBound(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out the 5s tidy-up")
 	}
@@ -325,6 +327,7 @@ func consumerRows(t *testing.T, srv *fakestreams.Server) int {
 // while it lasts or once a tidy-up has run out of time
 // (TestClosingAgainstASilentServerTakesOneBound is that side).
 func TestASourceClosedLongAfterBeginCloseStillTidiesUp(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out the 5s bound")
 	}
@@ -429,6 +432,7 @@ func (h *roundHolder) hold(ctx context.Context) bool {
 // defaults, before its own tidy-up. A round the close ended is not a failed
 // one, and the health does not say so.
 func TestClosingASourceEndsItsSweepRound(t *testing.T) {
+	t.Parallel()
 	const interval = 2 * time.Second
 	srv := fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})
 	holder := &roundHolder{Server: srv, held: make(chan struct{})}

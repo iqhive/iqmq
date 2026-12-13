@@ -223,6 +223,7 @@ func slowWaitBackend(t *testing.T, fake *slowWait, connBound time.Duration, cfg 
 // DurableTimeout and DialTimeout instead. Here the connection's bound is
 // 200ms, standing in for the ten seconds, and the server answers after 600ms.
 func TestADurableTimeoutLongerThanTheConnectionsBoundIsHonoured(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		ctx  func() (context.Context, context.CancelFunc)

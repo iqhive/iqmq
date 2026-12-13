@@ -297,6 +297,7 @@ func TestHealthIsReadyOnceTheFailingSourceCloses(t *testing.T) {
 // interval later. A Degraded health names the latest failure of a loop that
 // is still failing.
 func TestHealthNamesALoopThatIsStillFailing(t *testing.T) {
+	t.Parallel()
 	h := newHealthRig(t, func(c *rd.Config) {
 		c.AckDeadline = 3 * time.Second
 		c.ClaimInterval = time.Second // the failing sweep reports once a second

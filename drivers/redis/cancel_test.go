@@ -21,6 +21,7 @@ import (
 // up to Config.Block to stop it, where an unbounded one stopped at once. A
 // Fetch whose deadline is near keeps it, and its block ends before it.
 func TestCancellingAFetchUnderADistantDeadlineEndsItsRead(t *testing.T) {
+	t.Parallel()
 	fake := fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})
 	srv, err := respsrv.Serve(fake, respsrv.Options{Version: "7.4.2"})
 	if err != nil {

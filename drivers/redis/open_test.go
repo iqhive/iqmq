@@ -214,6 +214,7 @@ func silentListener(t *testing.T) string {
 // dial and handshake, so an open against a server that accepted and did not
 // answer went on for DialTimeout whatever its context said.
 func TestOpenEndsWithItsContextWhileItDials(t *testing.T) {
+	t.Parallel()
 	addr := silentListener(t)
 	// rueidis leaves a goroutine asleep for up to a second behind a client
 	// that did not open, which TestMain would take for a leak of the driver's.

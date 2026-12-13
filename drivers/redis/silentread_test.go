@@ -195,6 +195,7 @@ func parked(ctx context.Context, src mq.Source) <-chan error {
 // is now given up DialTimeout after its block, as a retryable failure that
 // Health shows, and the next one dials again.
 func TestAReadTheServerNeverAnswersIsGivenUp(t *testing.T) {
+	t.Parallel()
 	r := newSilentRig(t, rd.Config{ClaimInterval: time.Hour, Block: 20 * time.Millisecond, DialTimeout: 500 * time.Millisecond})
 	src := r.open(t, r.b)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -386,6 +387,7 @@ func TestACallerEndingAFetchOnASilentConnectionIsNotItsFailure(t *testing.T) {
 // went on claiming other consumers' expired messages, and kept them fresh in a
 // buffer nothing drained. A consumer that was fetching got none of them.
 func TestASourceWhoseReadIsOverdueClaimsNothing(t *testing.T) {
+	t.Parallel()
 	r := newSilentRig(t, rd.Config{ClaimInterval: 20 * time.Millisecond, Block: 20 * time.Millisecond, DialTimeout: time.Minute})
 	stalled := r.open(t, r.b)
 	ctx, cancel := context.WithCancel(context.Background())

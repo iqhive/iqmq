@@ -146,6 +146,7 @@ func TestARefusedDialIsADefiniteFailure(t *testing.T) {
 // stopped resending, and the warning on BackendWithClient and on the driver
 // page can go.
 func TestAConnLifetimeClientSendsAWrittenCommandAgain(t *testing.T) {
+	t.Parallel()
 	fake := &stallCmder{
 		Server:  fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"}),
 		verb:    "XADD",

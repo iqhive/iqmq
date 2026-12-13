@@ -211,6 +211,7 @@ func parkFetch(src mq.Source) <-chan error {
 // which rueidis does at once when the read's context ends, or, on a client
 // that cannot (go-redis), waits for it, at most its block.
 func TestClosingASourceUnderAParkedFetchRemovesItsRow(t *testing.T) {
+	t.Parallel()
 	const block = time.Second
 	for _, tc := range []struct {
 		name   string
@@ -270,6 +271,7 @@ func TestClosingASourceUnderAParkedFetchRemovesItsRow(t *testing.T) {
 // the read (rueidis), the first tidy-up's round trips run out of their second,
 // which says the server is not answering, and the closes after it do not wait.
 func TestClosingParkedReadsAgainstASilentServerTakesOneBound(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out most of the 5s bound")
 	}
@@ -335,6 +337,7 @@ func TestClosingParkedReadsAgainstASilentServerTakesOneBound(t *testing.T) {
 // after the bound, which the closing sources share, and removes its row; a
 // wait that ended at the bound left the row.
 func TestAReadAtTheEndOfTheSharedBoundIsWaitedFor(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out most of the 5s bound")
 	}
@@ -375,6 +378,7 @@ func TestAReadAtTheEndOfTheSharedBoundIsWaitedFor(t *testing.T) {
 // so the row goes, and the source closed after it removes its row too:
 // running out of what a long wait left says nothing about the server.
 func TestATidyUpAfterALongWaitForAReadStillGetsASecond(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out most of the 5s bound")
 	}
@@ -421,6 +425,7 @@ func TestATidyUpAfterALongWaitForAReadStillGetsASecond(t *testing.T) {
 // five seconds of its own, and then a second, so the first of them added that
 // to a close that had already taken the bound and the second after it.
 func TestASilentServerTakesOneBoundWhenAReadOutlastsIt(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out the 5s bound")
 	}
@@ -471,6 +476,7 @@ func TestASilentServerTakesOneBoundWhenAReadOutlastsIt(t *testing.T) {
 // one, and the closes added up a round each. A round now ends by the shared
 // bound, and none starts after it.
 func TestSweepRoundsTheCloseCannotEndKeepToTheSharedBound(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out the 5s bound")
 	}
@@ -512,6 +518,7 @@ func TestSweepRoundsTheCloseCannotEndKeepToTheSharedBound(t *testing.T) {
 // after the bound had five seconds of its own, so such a close took the whole
 // close the bound and five seconds more.
 func TestASourceClosedAfterTheSharedBoundWaitsASecondForASilentServer(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out the 5s bound")
 	}
@@ -547,6 +554,7 @@ func TestASourceClosedAfterTheSharedBoundWaitsASecondForASilentServer(t *testing
 // grew with every restart and read as a list of crashed processes. With
 // IQMQ_REDIS_ADDR set it also runs against that server.
 func TestAConsumerClosedWithItsReceiveParkedRemovesItsRow(t *testing.T) {
+	t.Parallel()
 	t.Run("the in-memory server", func(t *testing.T) {
 		fake := fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})
 		srv, err := respsrv.Serve(fake, respsrv.Options{Version: "7.4.2"})
@@ -695,6 +703,7 @@ func groupRows(t *testing.T, raw rueidis.Client, keys streams.Keys, sub string) 
 // within the bound once the backend is closing, and the closes share one
 // second after it.
 func TestClosingAClientOfManyParkedConsumersTakesOneBound(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out a 5s block")
 	}
@@ -1054,6 +1063,7 @@ func (c *latencyCmder) DoMulti(ctx context.Context, cmds []streams.Cmd) ([]strea
 // the server is not answering. On a server that answers nothing the closes
 // still take that second and not a tidy-up for each.
 func TestATidyUpAtTheEndOfTheSharedBoundDoesNotSkipTheRest(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("waits out most of the 5s bound")
 	}
@@ -1117,6 +1127,7 @@ func TestATidyUpAtTheEndOfTheSharedBoundDoesNotSkipTheRest(t *testing.T) {
 // control, the same sources closed one by one with no close of the backend
 // under way, removes every row too.
 func TestClosingManySourcesOnAFarServerRemovesEveryRow(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("takes 20 tidy-ups of 300ms")
 	}

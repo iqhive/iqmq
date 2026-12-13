@@ -612,6 +612,7 @@ func blockOf(c streams.Cmd) string {
 // a deadline later, as attempt 2. The read now asks the server to give up
 // first, and the server's empty answer is what ends it.
 func TestAFetchDeadlineInsideTheBlockEndsTheReadFirst(t *testing.T) {
+	// Serial: the Fetch may end at most 100ms late.
 	if v, old := rd.RootModuleBeforeForTest(t, "v1.1.2"); old {
 		t.Skipf("this build uses root module %s, whose streams consumer reads with the whole block", v)
 	}
@@ -660,6 +661,7 @@ func TestAFetchDeadlineInsideTheBlockEndsTheReadFirst(t *testing.T) {
 // answer still to come, so every idle pull with a deadline shorter than
 // Config.Block dialled again, and over TLS shook hands again.
 func TestShortFetchesKeepTheirConnection(t *testing.T) {
+	// Serial: each read has to end just inside a 200ms deadline.
 	if v, old := rd.RootModuleBeforeForTest(t, "v1.1.2"); old {
 		t.Skipf("this build uses root module %s, whose streams consumer reads with the whole block", v)
 	}
