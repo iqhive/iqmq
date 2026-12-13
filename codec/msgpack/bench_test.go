@@ -72,3 +72,35 @@ func BenchmarkCodec(b *testing.B) {
 		}
 	})
 }
+
+// BenchmarkUnmarshalTargets is what the search of a target for values its
+// interfaces hold costs: nothing to speak of for a type that reaches no
+// interface (order), one walk for one that does (envelope), and a stand-in for
+// each held value when such a target is used again.
+func BenchmarkUnmarshalTargets(b *testing.B) {
+	c := iqmsgpack.New()
+	plain, err := c.Marshal(&order{ID: "a", Qty: 7, Tags: []string{"a", "b"}, Meta: map[string]string{"k": "v"}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	held, err := c.Marshal(&envelope{Kind: "k", Meta: []byte("payload"), List: []any{"a", int8(1)}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	run := func(name string, body []byte, target func() any) {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := c.Unmarshal(body, target()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+	var o order
+	run("no-interface/fresh", plain, func() any { return new(order) })
+	run("no-interface/reused", plain, func() any { return &o })
+	var e envelope
+	run("interface/fresh", held, func() any { return new(envelope) })
+	run("interface/reused", held, func() any { return &e })
+}

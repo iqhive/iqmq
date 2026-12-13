@@ -24,10 +24,9 @@ func validate(data []byte, l limits) error {
 }
 
 // walker is one validation: the limits, the values counted so far against
-// MaxElements (elements), and, when collect is set (Unmarshal), the extension
+// MaxElements (elements) and, when collect is set (Unmarshal), the extension
 // payloads the decoder must not let the library read as a map (traps, as
-// offsets into the body, in ascending order) and the deepest container
-// nesting the body has (deepest).
+// offsets into the body, in ascending order).
 //
 // vmihailenco/msgpack v5.4.1 decoding into a map skips an extension's header
 // and reads what follows as the map (Decoder.DecodeMapLen), for an extension
@@ -52,7 +51,6 @@ type walker struct {
 	lim      limits
 	collect  bool
 	traps    []int
-	deepest  int
 	elements int
 }
 
@@ -205,7 +203,6 @@ func (w *walker) walk(data []byte, base int, nested bool) error {
 			}
 			counts = append(counts, pending)
 			pending = children
-			w.deepest = max(w.deepest, len(counts))
 		}
 	}
 }

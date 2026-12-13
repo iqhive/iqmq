@@ -72,7 +72,6 @@
 package msgpack
 
 import (
-	"encoding"
 	"fmt"
 	"io"
 	"reflect"
@@ -222,8 +221,8 @@ func Register(r *codec.Registry) error {
 }
 
 // msgpackCodec holds the resolved configuration and the encoder and decoder
-// pools. It is immutable after construction; the pools are safe for
-// concurrent use.
+// pools. Its configuration is immutable after construction; the pools and
+// the type caches are safe for concurrent use.
 type msgpackCodec struct {
 	cfg      Config
 	lim      limits
@@ -231,6 +230,9 @@ type msgpackCodec struct {
 	decoders sync.Pool
 	// writers keeps the append path's writer off the heap.
 	writers sync.Pool
+	// reaches and fields hold what the walk of a target (heldWalk) needs to
+	// know of each reflect.Type: a bool and a *heldFields.
+	reaches, fields sync.Map
 }
 
 // ContentType implements codec.Codec.
@@ -291,18 +293,31 @@ func (c *msgpackCodec) AppendMarshal(dst []byte, v any) ([]byte, error) {
 // A MessagePack nil decodes into a pointer as nil: Typed[*T] decodes a body
 // that Typed[*T].Encode(nil) wrote to a nil *T (nilableTarget).
 //
-// A target used again keeps what an earlier decode put in it, and the
-// library cannot decode into a value an interface holds unless it is a
-// non-nil pointer. So, as encoding/json does, the interface v points at is
-// set to nil first when it holds anything else; and when a decode fails
-// (an error or a panic) and the target has such an interface deeper in it,
-// Unmarshal sets every such interface to nil and decodes the body again,
-// once. Unlike encoding/json, that second decode also clears such an
-// interface in a field the body leaves out, and a decode method of the
-// target's own (DecodeMsgpack, UnmarshalMsgpack and the like) runs in both
-// decodes. A panic while decoding, the library's (such as a map key a
-// map[any]any cannot hold) or one in the target's own decode method, is a
-// *codec.DecodeError.
+// A target used again keeps what an earlier decode put in it, and a value an
+// interface in it holds may be one the caller kept. So, as encoding/json does,
+// Unmarshal sets an interface the body has a value for to nil before it
+// decodes, and does not write to what the interface held, unless that is a
+// non-nil pointer and the body's value is not nil: then it decodes into what
+// the pointer points at. That includes a pointer the library made: where the
+// application registers a pointer type as an extension (RegisterExt), the next
+// such extension is decoded into the value kept from the last one. Unlike
+// encoding/json, a nil body for an any that is itself the target, and holds a
+// pointer, sets what the pointer points at to its zero value.
+//
+// The library puts only an extension's value in an interface with methods (and
+// a string in an error), so a body with a map or any other value for one that
+// holds a struct or a map is refused as corrupt, as encoding/json refuses it:
+// put a pointer there to decode into.
+//
+// What the body leaves out is not touched, or read. Typed fields are decoded in
+// place, as the library does it: a []byte, a slice or a map other than a
+// map[string]any that a field held is written over or added to, so copy one you
+// keep past the next decode, or decode into a fresh value as codec.Typed does.
+//
+// A decode that fails leaves the target partly written, as encoding/json does:
+// an interface the body has a value for may be nil. A panic while decoding, the
+// library's (such as a map key a map[any]any cannot hold) or one in the
+// target's own decode method, is a *codec.DecodeError.
 func (c *msgpackCodec) Unmarshal(data []byte, v any) error {
 	t, err := nilableTarget(v)
 	if err != nil {
@@ -319,19 +334,10 @@ func (c *msgpackCodec) Unmarshal(data []byte, v any) error {
 		}
 		return err
 	}
-	clearHeldAt(t)
-	panicked, derr := decode(st, data, t)
-	// The library panics on a held value of the body's own shape and returns
-	// an error for one of another shape (an int where the body has a map, a
-	// type whose decoder takes a pointer), so either may be a held value.
-	if (panicked || derr != nil) && clearHeld(t, w.deepest) {
-		if panicked {
-			next, _ := c.decoders.Get().(*decState)
-			next.r.traps, st.r.traps = st.r.traps, next.r.traps
-			st = next
-		}
-		panicked, derr = decode(st, data, t)
+	if st.reachesInterface(c, reflect.TypeOf(t)) {
+		c.clearHeld(data, t)
 	}
+	panicked, derr := decode(st, data, t)
 	if !panicked {
 		// After a panic the library decoder's state is not known, so it is
 		// left to the collector rather than pooled.
@@ -355,128 +361,6 @@ func decode(st *decState, data []byte, t any) (panicked bool, err error) {
 		}
 	}()
 	return false, st.d.Decode(t)
-}
-
-// clearHeldAt sets the interface the target t points at to nil when it holds a
-// value the library cannot decode into (holdsValue). nilableTarget stops at
-// such an interface.
-func clearHeldAt(t any) {
-	if e := reflect.ValueOf(t).Elem(); e.Kind() == reflect.Interface && holdsValue(e) && e.CanSet() {
-		e.SetZero()
-	}
-}
-
-// holdsValue reports whether the non-nil interface i holds something the
-// library cannot decode into: anything but a non-nil pointer.
-func holdsValue(i reflect.Value) bool {
-	if i.IsNil() {
-		return false
-	}
-	h := i.Elem()
-	return h.Kind() != reflect.Pointer || h.IsNil()
-}
-
-// clearHeld sets to nil every interface in the target t that holds a value the
-// library cannot decode into, and reports whether it set any. It goes where
-// the library writes: through pointers and the pointers interfaces hold,
-// struct fields, array elements and slice elements up to the slice's capacity
-// (the library reuses them), no deeper than the body's deepest container. It
-// does not go into maps, whose values the library makes afresh, nor into a
-// type that decodes itself.
-func clearHeld(t any, deepest int) bool {
-	w := heldWalk{seen: map[heldKey]struct{}{}, deepest: deepest}
-	w.value(reflect.ValueOf(t), 0)
-	return w.cleared
-}
-
-// heldWalk is clearHeld's state. seen holds the pointers it has been through,
-// so a target that leads back to itself is walked once.
-type heldWalk struct {
-	seen    map[heldKey]struct{}
-	deepest int
-	cleared bool
-}
-
-type heldKey struct {
-	p uintptr
-	t reflect.Type
-}
-
-// value walks v, which sits inside depth containers of the body.
-func (w *heldWalk) value(v reflect.Value, depth int) {
-	switch v.Kind() {
-	case reflect.Interface:
-		switch {
-		case v.IsNil():
-		case holdsValue(v):
-			if v.CanSet() {
-				v.SetZero()
-				w.cleared = true
-			}
-		default:
-			w.value(v.Elem(), depth)
-		}
-	case reflect.Pointer:
-		if v.IsNil() {
-			return
-		}
-		k := heldKey{v.Pointer(), v.Type()}
-		if _, ok := w.seen[k]; ok {
-			return
-		}
-		w.seen[k] = struct{}{}
-		w.value(v.Elem(), depth)
-	case reflect.Struct:
-		if depth >= w.deepest || decodesItself(v.Type()) {
-			return
-		}
-		t := v.Type()
-		for i := range t.NumField() {
-			switch f := t.Field(i); {
-			case f.Anonymous:
-				// An embedded struct's fields are the outer struct's.
-				w.value(v.Field(i), depth)
-			case f.IsExported():
-				w.value(v.Field(i), depth+1)
-			}
-		}
-	case reflect.Slice, reflect.Array:
-		if depth >= w.deepest || scalar(v.Type().Elem().Kind()) || decodesItself(v.Type()) {
-			return
-		}
-		if v.Kind() == reflect.Slice {
-			v = v.Slice(0, v.Cap())
-		}
-		for i := range v.Len() {
-			w.value(v.Index(i), depth+1)
-		}
-	default:
-		// A scalar, or a map, whose values the library makes afresh.
-	}
-}
-
-// decodesItself reports whether the library decodes a t through a method of
-// t or *t rather than by its fields or elements.
-func decodesItself(t reflect.Type) bool {
-	for _, x := range []reflect.Type{t, reflect.PointerTo(t)} {
-		if x.Implements(customDecoderType) || x.Implements(unmarshalerType) ||
-			x.Implements(binaryUnmarshalerType) || x.Implements(textUnmarshalerType) {
-			return true
-		}
-	}
-	return false
-}
-
-var (
-	customDecoderType     = reflect.TypeFor[mp.CustomDecoder]()
-	unmarshalerType       = reflect.TypeFor[mp.Unmarshaler]()
-	binaryUnmarshalerType = reflect.TypeFor[encoding.BinaryUnmarshaler]()
-	textUnmarshalerType   = reflect.TypeFor[encoding.TextUnmarshaler]()
-)
-
-// scalar reports whether k holds no interface the library could write into.
-func scalar(k reflect.Kind) bool {
-	return k >= reflect.Bool && k <= reflect.Complex128 || k == reflect.String
 }
 
 // nilableTarget is codec.Target that stops one pointer short: it follows and
@@ -524,7 +408,7 @@ func nilableTarget(v any) (any, error) {
 			}
 			rv = e
 		case reflect.Interface:
-			if e.IsNil() || e.Elem().Kind() != reflect.Pointer || e.Elem().IsNil() {
+			if e.IsNil() || holdsValue(e) {
 				return rv.Interface(), nil
 			}
 			rv = e.Elem()
@@ -636,6 +520,20 @@ func (w *appendWriter) WriteByte(c byte) error {
 type decState struct {
 	d *mp.Decoder
 	r byteReader
+	// target is the last target's type, and reaches whether what it points at
+	// reaches an interface: most codecs decode one type, and this spares them a
+	// lookup.
+	target  reflect.Type
+	reaches bool
+}
+
+// reachesInterface is c.reachesInterface for what a target of the pointer type
+// t points at.
+func (st *decState) reachesInterface(c *msgpackCodec, t reflect.Type) bool {
+	if st.target != t {
+		st.target, st.reaches = t, c.reachesInterface(t.Elem())
+	}
+	return st.reaches
 }
 
 // byteReader is an io.Reader over a byte slice that also implements
