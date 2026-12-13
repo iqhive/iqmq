@@ -3,6 +3,9 @@ package redis_test
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	rd "github.com/iqhive/iqmq/drivers/redis"
 	"github.com/iqhive/iqmq/internal/streams"
 	"github.com/iqhive/iqmq/internal/streams/fakestreams"
+	"github.com/iqhive/iqmq/internal/streams/respsrv"
 )
 
 // The Open family and the configuration it refuses.
@@ -178,3 +182,98 @@ func TestOpenWithCommanderBuildsAClient(t *testing.T) {
 // reach three statements of error mapping would trade a check that finds a
 // leaked reclaim sweep for coverage of a path the container arm exercises on
 // every run.
+
+// silentListener accepts connections and answers nothing on them.
+func silentListener(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Go(func() {
+				_, _ = io.Copy(io.Discard, c)
+				_ = c.Close()
+			})
+		}
+	})
+	t.Cleanup(func() {
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return ln.Addr().String()
+}
+
+// TestOpenEndsWithItsContextWhileItDials: rueidis takes no context for its
+// dial and handshake, so an open against a server that accepted and did not
+// answer went on for DialTimeout whatever its context said.
+func TestOpenEndsWithItsContextWhileItDials(t *testing.T) {
+	addr := silentListener(t)
+	// rueidis leaves a goroutine asleep for up to a second behind a client
+	// that did not open, which TestMain would take for a leak of the driver's.
+	defer time.Sleep(time.Second)
+	for _, tc := range []struct {
+		name string
+		ctx  func() (context.Context, context.CancelFunc)
+		want error
+	}{
+		{"a deadline", func() (context.Context, context.CancelFunc) {
+			return context.WithTimeout(context.Background(), 50*time.Millisecond)
+		}, context.DeadlineExceeded},
+		{"cancelled", func() (context.Context, context.CancelFunc) {
+			ctx, cancel := context.WithCancel(context.Background())
+			time.AfterFunc(50*time.Millisecond, cancel)
+			return ctx, cancel
+		}, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			start := time.Now()
+			h, err := rd.OpenBackend(ctx, rd.Config{Addrs: []string{addr}, DialTimeout: 5 * time.Second})
+			took := time.Since(start)
+			if err == nil {
+				_ = h.Close()
+			}
+			if !errors.Is(err, tc.want) {
+				t.Errorf("OpenBackend under a context that ended = %v, want %v", err, tc.want)
+			}
+			if took > 2*time.Second {
+				t.Errorf("OpenBackend outlived its 50ms context by %v, against a server that accepts and does not answer", took-50*time.Millisecond)
+			}
+		})
+	}
+}
+
+// TestABackendOutlivesTheContextItWasOpenedUnder: the open's context ends the
+// connections of an open still under way, and none of an opened backend's.
+func TestABackendOutlivesTheContextItWasOpenedUnder(t *testing.T) {
+	srv := fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})
+	served, err := respsrv.Serve(srv, respsrv.Options{Version: "7.4.2"})
+	if err != nil {
+		t.Fatalf("respsrv.Serve: %v", err)
+	}
+	t.Cleanup(func() { _ = served.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	b, err := rd.OpenBackend(ctx, rd.Config{Addrs: []string{served.Addr()}, AutoCreate: true})
+	if err != nil {
+		cancel()
+		t.Fatalf("OpenBackend: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	cancel()
+	time.Sleep(20 * time.Millisecond) // a connection still tied to ctx would be closed by now
+	sink, err := b.OpenSink(t.Context(), mq.SinkConfig{Topic: testTopic})
+	if err != nil {
+		t.Fatalf("OpenSink: %v", err)
+	}
+	if err := sink.Publish(t.Context(), &mq.Message{Topic: testTopic, Body: []byte("x")}, nil); err != nil {
+		t.Errorf("Publish after the open's context ended = %v", err)
+	}
+}

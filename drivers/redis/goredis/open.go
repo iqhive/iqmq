@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	redis "github.com/redis/go-redis/v9"
@@ -65,13 +66,83 @@ func OpenBackend(ctx context.Context, cfg Config) (*rd.Backend, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	client := dial(ctx, UniversalOptions(cfg))
+	opt := UniversalOptions(cfg)
+	d := &openDialer{ctx: ctx, next: opt.Dialer}
+	opt.Dialer = d.dial
+	client := dial(ctx, opt)
 	b, err := rd.BackendWithCommander(ctx, &commander{client: client, own: true}, driverkit.ClientOwned, cfg)
+	if ended := d.opened(); ended != nil {
+		if err == nil {
+			_ = b.Close()
+		}
+		// As drivers/redis reports the same open.
+		err = (&driverkit.ErrorMapper{Driver: rd.DriverName}).Map(mq.OpOpen, "", "", ended)
+	}
 	if err != nil {
 		_ = client.Close()
 		return nil, err
 	}
 	return b, nil
+}
+
+// openDialer ties the connections next makes to ctx until the backend has
+// opened, and closes them as ctx ends.
+//
+// go-redis reads a context as a deadline on the socket and never watches it
+// for a cancellation, so an open whose context was cancelled waited out its
+// timeouts, twice the dial timeout and more, against a server that accepted
+// and did not answer. It is drivers/redis's, copied, because this module
+// builds against released versions of that one.
+type openDialer struct {
+	next func(ctx context.Context, network, addr string) (net.Conn, error)
+	mu   sync.Mutex
+	// ctx is the open's context, nil once the backend has opened.
+	ctx context.Context //nolint:containedctx // go-redis hands a dial its own context and not the open's
+	// release unties each connection made so far.
+	release []func() bool
+}
+
+// dial is redis.UniversalOptions.Dialer.
+func (d *openDialer) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	d.mu.Lock()
+	opening := d.ctx
+	d.mu.Unlock()
+	if opening == nil {
+		return d.next(ctx, network, addr)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(opening, cancel)() //nolint:contextcheck // the open's context ends the dial as well as the dial's own
+	conn, err := d.next(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ctx != nil {
+		d.release = append(d.release, context.AfterFunc(opening, func() { _ = conn.Close() })) //nolint:contextcheck // as above
+	}
+	return conn, nil
+}
+
+// opened ends the open, unties the connections from its context, and answers
+// the context's error if that ended first. A context that ends beside this one
+// either finds every connection untied or has closed one, which its untying
+// reports, so a backend is never handed out with a connection the context
+// closed.
+func (d *openDialer) opened() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ended := d.ctx.Err() != nil
+	for _, untie := range d.release {
+		ended = !untie() || ended
+	}
+	var err error
+	if ended {
+		err = d.ctx.Err()
+	}
+	d.ctx, d.release = nil, nil
+	return err
 }
 
 // dial builds the client for opt: a cluster client for several addresses or

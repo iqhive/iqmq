@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/redis/rueidis"
 
@@ -24,7 +25,8 @@ import (
 // see clusterUnread), the version probe
 // (which decides three capability claims) and one SCRIPT LOAD per script. The
 // configuration is validated before the dial, so a typo is an immediate
-// refusal rather than a five-second timeout.
+// refusal rather than a five-second timeout. ctx bounds all of it, and has no
+// effect on the client once Open has returned.
 func Open(ctx context.Context, cfg Config) (*mq.Client, error) {
 	b, err := OpenBackend(ctx, cfg)
 	if err != nil {
@@ -100,7 +102,7 @@ func OpenBackend(ctx context.Context, cfg Config) (*Backend, error) {
 	b := &Backend{cfg: resolved, errs: newErrorMapper()}
 	b.health = driverkit.NewHealth(b.onHealth)
 	b.health.Connecting()
-	client, err := rueidis.NewClient(clientOptions(resolved))
+	client, err := newClient(ctx, clientOptions(resolved))
 	if err != nil {
 		b.health.Degraded(err)
 		b.health.Close()
@@ -119,6 +121,98 @@ func OpenBackend(ctx context.Context, cfg Config) (*Backend, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// newClient is rueidis.NewClient ended by ctx.
+//
+// NewClient takes no context. It dials and shakes hands with the server before
+// it returns, each bounded by the dial timeout alone and for each address in
+// turn, so against a server that accepted and did not answer an open outlived
+// its context by as much. The connections made until it returns are closed as
+// ctx ends, which ends whatever it is waiting for. The ones the client makes
+// later have nothing to do with ctx.
+func newClient(ctx context.Context, opt rueidis.ClientOption) (rueidis.Client, error) {
+	d := &openDialer{ctx: ctx}
+	opt.DialCtxFn = d.dial
+	client, err := rueidis.NewClient(opt)
+	if failed := d.opened(err); failed != nil {
+		if err == nil {
+			client.Close()
+		}
+		return nil, failed
+	}
+	return client, nil
+}
+
+// openDialer dials as rueidis does itself, and ties the connections it makes
+// to ctx until the client has opened.
+type openDialer struct {
+	mu sync.Mutex
+	// ctx is the open's context, nil once the client has opened.
+	ctx context.Context //nolint:containedctx // rueidis hands a dial its own context and not the open's
+	// release unties each connection made so far.
+	release []func() bool
+	// failed is why the client did not open. rueidis can try the address of a
+	// client it has given up on once more, up to a second later, and nothing
+	// would close that connection, so a dial after it is refused.
+	failed error
+}
+
+// dial is rueidis.ClientOption.DialCtxFn.
+func (d *openDialer) dial(ctx context.Context, addr string, dialer *net.Dialer, cfg *tls.Config) (net.Conn, error) {
+	d.mu.Lock()
+	opening, failed := d.ctx, d.failed
+	d.mu.Unlock()
+	if failed != nil {
+		return nil, failed
+	}
+	if opening != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(opening, cancel)() //nolint:contextcheck // the open's context ends the dial as well as the dial's own
+	}
+	var (
+		conn net.Conn
+		err  error
+	)
+	if cfg != nil {
+		conn, err = (&tls.Dialer{NetDialer: dialer, Config: cfg}).DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil || opening == nil {
+		return conn, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failed != nil {
+		_ = conn.Close()
+		return nil, d.failed
+	}
+	if d.ctx != nil {
+		d.release = append(d.release, context.AfterFunc(opening, func() { _ = conn.Close() })) //nolint:contextcheck // as above
+	}
+	return conn, nil
+}
+
+// opened ends the open, unties the connections from its context and answers
+// why it failed: the context's error if that ended first, or err. A context
+// that ends beside this one either finds every connection untied or has closed
+// one, which its untying reports, so a client is never handed out with a
+// connection the context closed.
+func (d *openDialer) opened(err error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ended := d.ctx.Err() != nil
+	for _, untie := range d.release {
+		ended = !untie() || ended
+	}
+	if ended {
+		err = d.ctx.Err()
+	}
+	d.ctx, d.release, d.failed = nil, nil, err
+	return err
 }
 
 // clusterUnread is the open's refusal of a single-node client rueidis built

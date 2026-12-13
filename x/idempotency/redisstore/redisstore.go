@@ -198,7 +198,8 @@ func New(client rueidis.Client, opts Options) (*Store, error) {
 var errNewSafeEviction = errors.New("redisstore: New cannot honour Options.RequireSafeEviction because it makes no round trip; " +
 	"call Store.EvictionPolicy on the store New returns and check it with SafeEvictionPolicy, or use Open")
 
-// Open dials Redis and builds a store that owns the connection.
+// Open dials Redis and builds a store that owns the connection. ctx bounds it,
+// the dial included, and has no effect on the store once Open has returned.
 func Open(ctx context.Context, opts Options) (*Store, error) {
 	if len(opts.Addrs) == 0 {
 		return nil, ErrNoAddrs
@@ -222,7 +223,7 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if opts.TLS != nil {
 		copt.TLSConfig = opts.TLS
 	}
-	client, err := rueidis.NewClient(copt)
+	client, err := newClient(ctx, copt)
 	if err != nil {
 		return nil, fmt.Errorf("redisstore: dialing %s: %w", strings.Join(opts.Addrs, ","), err)
 	}
@@ -239,6 +240,99 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 		}
 	}
 	return s, nil
+}
+
+// newClient is rueidis.NewClient ended by ctx.
+//
+// NewClient takes no context. It dials and shakes hands with the server before
+// it returns, bounded by the dial timeout alone, so against a server that
+// accepted and did not answer Open outlived its context by as much. The
+// connections made until it returns are closed as ctx ends, which ends
+// whatever it is waiting for. The ones the client makes later have nothing to
+// do with ctx. It is drivers/redis's, copied, as that module is not one this
+// package builds on.
+func newClient(ctx context.Context, opt rueidis.ClientOption) (rueidis.Client, error) {
+	d := &openDialer{ctx: ctx}
+	opt.DialCtxFn = d.dial
+	client, err := rueidis.NewClient(opt)
+	if failed := d.opened(err); failed != nil {
+		if err == nil {
+			client.Close()
+		}
+		return nil, failed
+	}
+	return client, nil
+}
+
+// openDialer dials as rueidis does itself, and ties the connections it makes
+// to ctx until the client has opened.
+type openDialer struct {
+	mu sync.Mutex
+	// ctx is the open's context, nil once the client has opened.
+	ctx context.Context //nolint:containedctx // rueidis hands a dial its own context and not the open's
+	// release unties each connection made so far.
+	release []func() bool
+	// failed is why the client did not open. rueidis can try the address of a
+	// client it has given up on once more, up to a second later, and nothing
+	// would close that connection, so a dial after it is refused.
+	failed error
+}
+
+// dial is rueidis.ClientOption.DialCtxFn.
+func (d *openDialer) dial(ctx context.Context, addr string, dialer *net.Dialer, cfg *tls.Config) (net.Conn, error) {
+	d.mu.Lock()
+	opening, failed := d.ctx, d.failed
+	d.mu.Unlock()
+	if failed != nil {
+		return nil, failed
+	}
+	if opening != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		defer context.AfterFunc(opening, cancel)() //nolint:contextcheck // the open's context ends the dial as well as the dial's own
+	}
+	var (
+		conn net.Conn
+		err  error
+	)
+	if cfg != nil {
+		conn, err = (&tls.Dialer{NetDialer: dialer, Config: cfg}).DialContext(ctx, "tcp", addr)
+	} else {
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	}
+	if err != nil || opening == nil {
+		return conn, err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.failed != nil {
+		_ = conn.Close()
+		return nil, d.failed
+	}
+	if d.ctx != nil {
+		d.release = append(d.release, context.AfterFunc(opening, func() { _ = conn.Close() })) //nolint:contextcheck // as above
+	}
+	return conn, nil
+}
+
+// opened ends the open, unties the connections from its context and answers
+// why it failed: the context's error if that ended first, or err. A context
+// that ends beside this one either finds every connection untied or has closed
+// one, which its untying reports, so a client is never handed out with a
+// connection the context closed.
+func (d *openDialer) opened(err error) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ended := d.ctx.Err() != nil
+	for _, untie := range d.release {
+		ended = !untie() || ended
+	}
+	if ended {
+		err = d.ctx.Err()
+	}
+	d.ctx, d.release, d.failed = nil, nil, err
+	return err
 }
 
 // prefixOf resolves the key prefix.

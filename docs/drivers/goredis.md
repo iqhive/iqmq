@@ -460,6 +460,9 @@ added with the cluster client's `AddHook` does not see them.
   the server's answer up to the client's `ReadTimeout`, with no bound on a
   client you built with `ReadTimeout` -1 or -2, and a consumer's `Close`
   waits for it.
+- **A cancelled open can end about half a second late.** go-redis repeats a
+  dial that failed, its cancelled one included, five times 100 ms apart, and
+  the open waits for that. It used to wait for the open's timeouts.
 - **A client you pass in without `ContextTimeoutEnabled` ignores deadlines.**
   The driver cannot turn it on for you without changing your client.
 - **A go-redis hook sees the driver's commands under a type of the driver's
