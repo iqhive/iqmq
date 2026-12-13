@@ -126,6 +126,13 @@ func (a *admin) ListTopics(ctx context.Context) iter.Seq2[string, error] {
 		err := a.b.api.Admin().ListTopics(listCtx, func(id string) bool {
 			topic, ok := a.b.cfg.topicOf(id)
 			if !ok {
+				// Left out, and still one the service answered, so the
+				// next page's bound starts again here too. It did not, and
+				// the pages holding only another prefix's topics shared
+				// one APITimeout.
+				if page != nil {
+					page.Reset(a.b.cfg.APITimeout)
+				}
 				return true
 			}
 			if page != nil {

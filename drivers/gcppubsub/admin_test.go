@@ -2,6 +2,8 @@ package gcppubsub_test
 
 import (
 	"errors"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -338,6 +340,54 @@ func TestListTopicsIsBoundedPerPage(t *testing.T) {
 			t.Errorf("the listing ended after %v, want about 800 ms: the caller's 500 ms and the page's 300 ms", took)
 		}
 	})
+}
+
+// foreignPages answers ListTopics in a page per topic, each after slow. Only
+// the last is a topic under the prefix "app-".
+type foreignPages struct {
+	pages int
+	slow  time.Duration
+}
+
+// React answers one page.
+func (p foreignPages) React(req any) (bool, any, error) {
+	in, ok := req.(*pubsubpb.ListTopicsRequest)
+	if !ok {
+		return false, nil, nil
+	}
+	time.Sleep(p.slow)
+	n, _ := strconv.Atoi(in.GetPageToken())
+	if n == p.pages-1 {
+		return true, &pubsubpb.ListTopicsResponse{Topics: []*pubsubpb.Topic{{Name: in.GetProject() + "/topics/app-mine"}}}, nil
+	}
+	return true, &pubsubpb.ListTopicsResponse{
+		Topics:        []*pubsubpb.Topic{{Name: in.GetProject() + "/topics/other-" + strconv.Itoa(n)}},
+		NextPageToken: strconv.Itoa(n + 1),
+	}, nil
+}
+
+// TestListTopicsBoundsThePagesItLeavesOutOnTheirOwn: the bound of a page
+// started again only once a topic had been yielded, so under a TopicPrefix the
+// pages holding only other deployments' topics shared one Config.APITimeout,
+// and a project with enough of them could not be listed.
+func TestListTopicsBoundsThePagesItLeavesOutOnTheirOwn(t *testing.T) {
+	l := newLive(t, pstest.ServerReactorOption{FuncName: "ListTopics", Reactor: foreignPages{pages: 12, slow: 50 * time.Millisecond}})
+	c := l.open(t, func(cfg *gps.Config) { cfg.APITimeout, cfg.TopicPrefix = 400*time.Millisecond, "app-" })
+	admin, err := c.Admin()
+	if err != nil {
+		t.Fatalf("Admin: %v", err)
+	}
+	var names []string
+	for name, err := range admin.ListTopics(t.Context()) {
+		if err != nil {
+			t.Fatalf("ListTopics listed %q and failed with %v, though each of its 12 pages took 50 ms against an "+
+				"APITimeout of 400 ms", names, err)
+		}
+		names = append(names, name)
+	}
+	if !slices.Equal(names, []string{"mine"}) {
+		t.Errorf("ListTopics listed %q, want the one topic under the prefix", names)
+	}
 }
 
 // TestListTopicsTellsAStopApartFromAFailure.

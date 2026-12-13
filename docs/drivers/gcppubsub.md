@@ -124,8 +124,9 @@ Earlier versions reported the topic ID as it stands, so under a prefix
 nil, and `iqmq topology apply` reported every topic it had ensured as not
 visible. `Config.APITimeout` bounds each page of the listing, counted from
 when your loop asks for the next topic, not the whole iteration; a deadline
-on your own context still bounds the whole of it. Earlier versions gave the
-whole iteration one `APITimeout`, your loop's own work included, so a loop
+on your own context still bounds the whole of it. A page that holds only
+topics the listing leaves out has a bound of its own too. Earlier versions gave
+the whole iteration one `APITimeout`, your loop's own work included, so a loop
 that made a call per listed topic failed part-way through a large project.
 
 An identifier the service's grammar would refuse, or one over its 255
