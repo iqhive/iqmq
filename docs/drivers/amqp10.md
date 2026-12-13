@@ -216,6 +216,13 @@ U+FFFD first. Up to v1.1.4 it went to go-amqp as it was, which fails to encode
 the disposition inside the connection's writer: the connection closed, with
 every delivery and link on it.
 
+The condition's description carries at most 1,024 bytes of the reason, cut at a
+character boundary and ending in `...`. A disposition is a single frame, and one
+larger than the peer's max-frame-size (128 KiB by default on RabbitMQ 4 and
+Artemis) closed the connection the same way up to v1.1.4. The dead-letter copy's
+annotation carries the whole reason, because a message spans as many frames as
+it needs.
+
 ## Ordering
 
 A link delivers in order. Beyond that the protocol promises nothing, and this

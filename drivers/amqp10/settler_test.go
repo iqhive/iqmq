@@ -677,6 +677,55 @@ func TestANackReasonThatIsNotUTF8IsCleaned(t *testing.T) {
 	})
 }
 
+// TestALongNackReasonIsCutInTheRejection: a disposition is one frame, and
+// go-amqp closes the connection rather than write one larger than the peer
+// takes, so a 140 KiB reason on RabbitMQ 4.3.5 lost every delivery the
+// connection held. The rejection's description carries 1,024 bytes of the
+// reason, cut at a character boundary, and the dead-letter copy, a transfer
+// that may span frames, carries all of it.
+func TestALongNackReasonIsCutInTheRejection(t *testing.T) {
+	const prefix = "iqmq: the consumer refused the delivery: "
+	whole := strings.Repeat("x", 1024)
+	for _, tc := range []struct{ name, reason, want string }{
+		{"the longest that is carried whole", whole, whole},
+		{"one byte longer", whole + "x", whole[:1021] + "..."},
+		{"longer than a frame", strings.Repeat("x", 140<<10), whole[:1021] + "..."},
+		// The cut would fall inside the second two-byte character.
+		{"cut inside a character", whole[:1020] + strings.Repeat("\u00e9", 100), whole[:1020] + "..."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testProfile()
+			p.DeadLetterAddress = func(topic, _ string) (string, error) { return "DLQ." + topic, nil }
+			for _, action := range []mq.NackAction{mq.NackActionDrop, mq.NackActionDeadLetter} {
+				f := open(t, p, aq.Config{})
+				src := f.source(mq.SourceConfig{Prefetch: 2})
+				rcv, d := deliverAndFetch(t, f, src, "tag", "x")
+				if err := src.Settler().Nack(t.Context(), &d, mq.NackOptions{Action: action, Reason: tc.reason}); err != nil {
+					t.Fatalf("Nack(%v): %v", action, err)
+				}
+				disps := rcv.Dispositions()
+				if len(disps) != 1 || disps[0].Disposition.Error == nil {
+					t.Fatalf("Nack(%v): the peer received %d disposition(s), want a rejection with an error", action, len(disps))
+				}
+				if got := disps[0].Disposition.Error.Description; got != prefix+tc.want {
+					t.Errorf("Nack(%v): the description is %d bytes ending %q, want %d ending %q", action,
+						len(got), got[max(0, len(got)-8):], len(prefix+tc.want), tc.want[len(tc.want)-8:])
+				}
+				if action != mq.NackActionDeadLetter {
+					continue
+				}
+				copies := f.peer.LastConn().Senders()
+				if len(copies) != 1 || len(copies[0].Sent()) != 1 {
+					t.Fatalf("the dead-letter address has %d link(s), want one with one copy", len(copies))
+				}
+				if got := copies[0].Sent()[0].Annotations[aq.AnnotationDeadLetterReason]; got != tc.reason {
+					t.Error("the dead-letter copy's reason is not the caller's whole reason")
+				}
+			}
+		})
+	}
+}
+
 // TestSettlerDeadLetterCopyDropsTheBrokersOwnNames is a delivery from a
 // foreign producer that set controls the broker acts on, dead-lettered on a
 // profile whose [aq.Profile.BrokerHeader] names them.

@@ -222,12 +222,38 @@ const (
 // payload, a credential or an address in anything iqmq reports, and a
 // description that interpolated the message would put the payload on the wire
 // and into the broker's log.
+//
+// The reason is cut to [maxReasonBytes]. A disposition is one frame, which
+// cannot be split as a transfer is, and go-amqp's writer ends the connection,
+// with every delivery and link on it, over a frame larger than the peer takes.
 func rejectionError(cond amqp.ErrCond, reason string) *amqp.Error {
 	e := &amqp.Error{Condition: cond, Description: "iqmq: the consumer refused the delivery"}
 	if reason != "" {
-		e.Description += ": " + reason
+		e.Description += ": " + cutReason(reason)
 	}
 	return e
+}
+
+// maxReasonBytes is the longest NackOptions.Reason a rejection carries, the
+// marker of a cut one included. It is the bound the root's dead-letter route
+// puts on mq.HeaderFailure, and fits every broker's frame: RabbitMQ 4 and
+// Artemis take 128 KiB by default.
+const maxReasonBytes = 1024
+
+// reasonCut ends a reason cut to [maxReasonBytes].
+const reasonCut = "..."
+
+// cutReason returns reason, which is valid UTF-8, cut at a character boundary
+// to [maxReasonBytes].
+func cutReason(reason string) string {
+	if len(reason) <= maxReasonBytes {
+		return reason
+	}
+	n := maxReasonBytes - len(reasonCut)
+	for n > 0 && !utf8.RuneStart(reason[n]) {
+		n--
+	}
+	return reason[:n] + reasonCut
 }
 
 // begin takes the delivery's slot from active to settling and returns what the
