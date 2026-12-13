@@ -53,10 +53,11 @@ func OpenBackend(ctx context.Context, cfg Config) (*core.Backend, error) {
 // client and its own AMQP code needs, and [driverkit.ClientOwned] closes it
 // with the client.
 //
-// A borrowed connection is NOT redialled. The core's reconnect loop dials, and
-// dialling would replace a connection the caller still holds — so a borrowed
-// client goes Degraded and stays there, which is the honest answer and is what
-// the core's own documentation says.
+// A borrowed connection that dies is redialled like any other, at the addresses
+// in Config.Addrs, and the connection dialled in its place is the driver's own
+// to close. [Config.NoReconnect] turns that off, for a caller that supervises the
+// connection itself or whose addresses do not reach the same broker: the client
+// then goes Degraded and stays there.
 func OpenWithClient(ctx context.Context, conn *amqp.Conn, own driverkit.Ownership, cfg Config) (*mq.Client, error) {
 	if conn == nil {
 		return nil, errNoConn

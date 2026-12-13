@@ -525,10 +525,12 @@ classified as a retryable transport failure by the core and is **not** followed,
 so a redirect costs one reconnect interval rather than being honoured.
 `Config.ReconnectAttempts` bounds the reconnector's whole
 life rather than one outage, which is how the helper defines it; `NoReconnect`
-makes a lost connection terminal, and a **borrowed** connection
-(`OpenWithClient` with `ClientBorrowed`) is never redialled at all — dialling
-would replace a connection the caller still holds — so such a client goes
-Degraded and stays there.
+makes a lost connection terminal: the client goes Degraded and stays there. A
+**borrowed** connection (`OpenWithClient` with `ClientBorrowed`) is redialled
+like any other once it dies, at the addresses in `Config.Addrs`, and the
+driver owns and closes the connection it dials in its place. Set `NoReconnect`
+if you supervise the connection yourself, or if those addresses do not reach the
+same broker.
 
 **There is no topology to restore**, which is the one way a reconnection here is
 simpler than on a driver that declares: this driver declared nothing, so a
