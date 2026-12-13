@@ -12,6 +12,7 @@ import (
 
 	mq "github.com/iqhive/iqmq"
 	rq "github.com/iqhive/iqmq/drivers/rabbitmq"
+	"github.com/iqhive/iqmq/drivers/rabbitmq/internal/client"
 	"github.com/iqhive/iqmq/drivers/rabbitmq/internal/rabbitfake"
 )
 
@@ -888,6 +889,26 @@ func TestAnAlarmThatBeginsDuringAReconnectionIsHeard(t *testing.T) {
 	}
 }
 
+// settlingDialer holds each dial, once settled is set, until settled reports true
+// or a second has passed, and then a moment longer.
+type settlingDialer struct {
+	inner   client.Dialer
+	settled atomic.Pointer[func() bool]
+}
+
+func (d *settlingDialer) Dial(ctx context.Context, urls []string, cfg client.DialConfig) (client.Conn, error) {
+	if settled := d.settled.Load(); settled != nil {
+		for deadline := time.Now().Add(time.Second); !(*settled)() && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		// A repair that has been counted reads the current connection on a
+		// goroutine of its own. There is none until this dial returns, and the
+		// repair fails at once if it looks before that.
+		time.Sleep(50 * time.Millisecond)
+	}
+	return d.inner.Dial(ctx, urls, cfg)
+}
+
 func alarmDuringAReconnection(t *testing.T, afterTheOpen, refuse, clear bool) {
 	var (
 		connMu sync.Mutex
@@ -912,7 +933,13 @@ func alarmDuringAReconnection(t *testing.T, afterTheOpen, refuse, clear bool) {
 		defer connMu.Unlock()
 		return conns[1]
 	}
-	dialer := &openHookDialer{inner: broker.Dialer()}
+	// A handle whose own repair starts as the next connection arrives attaches
+	// beside the dial loop. The two publishers then came back side by side, with
+	// no channel opened between the first and the second, so no hook found one
+	// without the other (about one run in 200). The second dial waits until the
+	// publishers and the consumer have all heard of the loss and answered it.
+	settle := &settlingDialer{inner: broker.Dialer()}
+	dialer := &openHookDialer{inner: settle}
 	var (
 		failedDials atomic.Int32
 		// blockedAfterFailure counts the failed attempts after which the
@@ -944,10 +971,16 @@ func alarmDuringAReconnection(t *testing.T, afterTheOpen, refuse, clear bool) {
 		t.Fatal(err)
 	}
 	receiveOne(t, cons)
+	heard := func() uint64 {
+		return rq.DeclinedClosesForTest(b) + rq.StaleChannelClosesForTest(b) + rq.ChannelRepairsForTest(b)
+	}
+	all := heard() + 3
+	settled := func() bool { return heard() >= all }
+	settle.settled.Store(&settled)
 
 	// The dial loop re-attaches the two publishers in no fixed order, and
-	// whichever is back first publishes: the other is then still waiting
-	// for its channel.
+	// whichever is back first publishes. The other has to be waiting for its
+	// channel then, which it says by refusing at once.
 	var (
 		triggered atomic.Bool
 		waiting   atomic.Pointer[mq.PublisherHandle]
@@ -961,6 +994,12 @@ func alarmDuringAReconnection(t *testing.T, afterTheOpen, refuse, clear bool) {
 			_ = pub.Publish(ctx, &mq.Message{Body: []byte("during the reconnection")})
 			cancel()
 			if !second().Reading() {
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				err := pubs[1-i].Publish(ctx, &mq.Message{Body: []byte("not yet")})
+				cancel()
+				if mq.CodeOf(err) != mq.CodeUnavailable {
+					return nil
+				}
 				waiting.Store(pubs[1-i])
 				triggered.Store(true)
 				if !refuse {
