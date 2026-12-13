@@ -128,6 +128,7 @@ func (b *Backend) newSink(cfg mq.SinkConfig) (*Sink, error) {
 	if err != nil {
 		return nil, err
 	}
+	mapper.user = b.ownUser()
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Sink{
 		b:          b,

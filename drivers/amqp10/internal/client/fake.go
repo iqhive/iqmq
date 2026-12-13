@@ -59,6 +59,10 @@ type Fake struct {
 	// sendPlan is consumed one per transfer across every sender of every
 	// connection, so that a test can script a sequence without reaching for
 	// the link object.
+	// user is the connection's own user, when the peer checks a transfer's
+	// user-id against it.
+	user string
+
 	sendPlan []SendPlan
 	sends    int
 	// hold parks every dial until it is closed. Nil means dials proceed.
@@ -219,6 +223,22 @@ func (f *Fake) Dial(ctx context.Context, _ string, _ *amqp.ConnOptions) (Conn, e
 	f.conns = append(f.conns, c)
 	f.mu.Unlock()
 	return c, nil
+}
+
+// CheckUserID makes the peer refuse a transfer whose user-id property is set
+// and is not user, as RabbitMQ does: it detaches the link with
+// `amqp:unauthorized-access`.
+func (f *Fake) CheckUserID(user string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.user = user
+}
+
+// refusesUser reports whether [Fake.CheckUserID] has the peer refuse m.
+func (f *Fake) refusesUser(m *amqp.Message) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.user != "" && m.Properties != nil && len(m.Properties.UserID) > 0 && string(m.Properties.UserID) != f.user
 }
 
 // nextSendPlan consumes one entry of the transfer script.
@@ -572,6 +592,11 @@ func (s *FakeSender) transfer(ctx context.Context, m *amqp.Message) (*fakeReceip
 		return nil, err
 	}
 	plan := s.sess.conn.peer.nextSendPlan()
+	if s.sess.conn.peer.refusesUser(m) {
+		err := &amqp.LinkError{RemoteErr: &amqp.Error{Condition: amqp.ErrCondUnauthorizedAccess}}
+		s.Detach(err)
+		return nil, err
+	}
 	s.mu.Lock()
 	if s.err != nil {
 		s.mu.Unlock()

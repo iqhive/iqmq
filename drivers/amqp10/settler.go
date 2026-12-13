@@ -495,6 +495,9 @@ func (s *Source) deadLetter(ctx context.Context, d *mq.DriverDelivery, h *held, 
 	defer cancel()
 	copyMsg := deadLetterCopy(h.msg, o.Reason, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
 	dropReserved(copyMsg, s.b.profile.brokerHeader)
+	if s.b.profile.ChecksUserID {
+		restateUserID(copyMsg, s.b.ownUser())
+	}
 	rec, err := link.snd.SendWithReceipt(sctx, copyMsg, nil)
 	if err != nil {
 		s.dropDeadLetterLink(ctx, link, err)
@@ -762,6 +765,26 @@ func backCopy(src *amqp.Message, dedup SlotRule, delay DelayRule, attempt Attemp
 	}
 	out.Annotations = annos
 	return out
+}
+
+// restateUserID moves the `user-id` of out, a copy of another message, to
+// [HeaderOriginUserID] unless it is user, the connection's own. RabbitMQ refuses
+// a transfer that names anybody else, and the original's is its producer's. A
+// name already in HeaderOriginUserID stays, as [Mapper.restatedUser] leaves it.
+// The properties and the application properties are the delivery's own, so both
+// are cloned.
+func restateUserID(out *amqp.Message, user string) {
+	if out.Properties == nil || len(out.Properties.UserID) == 0 || isUser(out.Properties.UserID, user) {
+		return
+	}
+	props := *out.Properties
+	app := make(map[string]any, len(out.ApplicationProperties)+1)
+	maps.Copy(app, out.ApplicationProperties)
+	if _, ok := app[HeaderOriginUserID]; !ok {
+		app[HeaderOriginUserID] = headerValue(props.UserID)
+	}
+	props.UserID = nil
+	out.Properties, out.ApplicationProperties = &props, app
 }
 
 // attemptKey is the key a profile that reads the attempt count from a broker

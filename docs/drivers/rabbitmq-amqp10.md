@@ -238,6 +238,14 @@ on a quorum queue, a replicated write per round (about 570 rounds a second,
 measured on 4.3.5). A consumer that closes while a move is on its way waits
 for it, and a client closed under one can leave one extra copy behind.
 
+The copy leaves out a `user-id` that is not the consumer's own user too, because
+RabbitMQ refuses a transfer that names anybody but the one logged in, and names
+the original producer in the `iqmq-amqp-origin-user-id` application property,
+which nothing verifies (see [AMQP 1.0](amqp10.md#dead-letter-queue)). An
+early build of this move kept the property. One message from another user was
+then refused as unauthorised, and the consumer dropped it and every later
+message it could not decode.
+
 **Moving it takes publish access to the queue.** A consumer whose user may
 read the queue and not write to it is refused the move. That refusal is final
 for the consumer: the delivery, and every later one it cannot decode, is

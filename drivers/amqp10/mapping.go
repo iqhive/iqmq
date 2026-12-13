@@ -38,6 +38,17 @@ const (
 	HeaderSubject = mq.ReservedHeaderPrefix + "amqp-subject"
 	// HeaderUserID is the AMQP `user-id` property, which is binary.
 	HeaderUserID = mq.ReservedHeaderPrefix + "amqp-user-id"
+	// HeaderOriginUserID is the `user-id` the original message carried, on a
+	// copy of it that another user published: a dead-letter copy on a broker
+	// that checks the property ([Profile.ChecksUserID]), and a move to the
+	// back of the queue ([UndecodableToBack]). It is an application property
+	// and not the AMQP one, so publishing the copy again keeps it, and a later
+	// copy does not replace it.
+	//
+	// Nothing verifies it. Any producer can set it, so it is a hint for
+	// whoever reads a dead-letter topic and not a proof of who sent the
+	// message.
+	HeaderOriginUserID = mq.ReservedHeaderPrefix + "amqp-origin-user-id"
 	// HeaderAbsoluteExpiry is the AMQP `absolute-expiry-time` property, in
 	// RFC 3339 with nanoseconds. It is an instant, where
 	// PublishOptions.TTL is a duration: a broker honours whichever it has,
@@ -82,6 +93,7 @@ var reservedHeaders = map[string]struct{}{
 	HeaderTo:             {},
 	HeaderSubject:        {},
 	HeaderUserID:         {},
+	HeaderOriginUserID:   {},
 	HeaderAbsoluteExpiry: {},
 	HeaderGroupSequence:  {},
 	HeaderReplyToGroupID: {},
@@ -137,6 +149,9 @@ type Mapper struct {
 	// backend's [Config.Clock], so that a test driving time drives the
 	// restated delay too; one built with [NewMapper] reads the wall clock.
 	clock mq.Clock
+	// user is who a sink's connection is logged in as, or empty when the
+	// driver does not know ([Backend.ownUser]).
+	user string
 }
 
 // NewMapper returns the mapping for one sink or source.
@@ -209,6 +224,10 @@ type Buf struct {
 	expiry      time.Time
 	groupSeq    uint32
 
+	// deadLettered is whether the message is a dead-letter copy, which
+	// mq.HeaderOriginTopic marks.
+	deadLettered bool
+
 	// dropped counts the metadata MetadataLenientDrop left out of this
 	// message, which the specification requires to be counted rather than silent.
 	dropped int
@@ -238,6 +257,7 @@ func (b *Buf) Reset() {
 	b.contentType, b.contentEnc, b.replyTo = "", "", ""
 	b.to, b.subject, b.groupID, b.replyGroup = "", "", "", ""
 	b.created, b.expiry, b.groupSeq = time.Time{}, time.Time{}, 0
+	b.deadLettered = false
 	b.dropped = 0
 }
 
@@ -285,6 +305,7 @@ func (m *Mapper) Encode(b *Buf, src *mq.Message, o *mq.PublishOptions) (*amqp.Me
 		return nil, errNilMessage
 	}
 	b.Reset()
+	src = m.restatedUser(src)
 	if err := m.CheckPublish(src, o); err != nil {
 		return nil, err
 	}
@@ -471,6 +492,9 @@ func (m *Mapper) encodeProperties(b *Buf, out *amqp.Message, src *mq.Message) er
 	if err := m.encodeHeaders(b, src); err != nil {
 		return err
 	}
+	if b.deadLettered {
+		encodeBinaryIDs(p, src)
+	}
 	out.Properties = p
 	if len(b.appProps) > 0 {
 		out.ApplicationProperties = b.appProps
@@ -483,6 +507,53 @@ func (m *Mapper) encodeProperties(b *Buf, out *amqp.Message, src *mq.Message) er
 	}
 	return nil
 }
+
+// encodeBinaryIDs makes a dead-letter copy's message-id and correlation-id that
+// are not UTF-8 the AMQP binary they were on the original, since a string cannot
+// hold one. They were refused instead, which failed every dead-letter
+// publication, and on a RabbitMQ quorum queue the message was then dropped at
+// the delivery limit, in neither the queue nor the dead-letter topic.
+func encodeBinaryIDs(p *amqp.MessageProperties, src *mq.Message) {
+	if !utf8.ValidString(src.ID) {
+		p.MessageID = []byte(src.ID)
+	}
+	if id := src.Properties.CorrelationID; !utf8.ValidString(id) {
+		p.CorrelationID = []byte(id)
+	}
+}
+
+// restatedUser is src, or, for a dead-letter copy that names another user than
+// this connection's on a broker that checks it ([Profile.ChecksUserID]), a copy
+// of src that names that user in [HeaderOriginUserID] instead of
+// [HeaderUserID]. The broker refused the copy every time, which lost the
+// message as [encodeBinaryIDs] says.
+//
+// It runs before the metadata mode is looked at, so an enveloped copy follows
+// the same rule. A name already in HeaderOriginUserID stays. When the driver
+// does not know its own user the copy is restated, since a property the broker
+// refuses costs the message and a restated one costs only the property.
+func (m *Mapper) restatedUser(src *mq.Message) *mq.Message {
+	if !m.profile.ChecksUserID {
+		return src
+	}
+	uid, ok := src.Headers.Get(HeaderUserID)
+	if !ok || isUser(uid, m.user) {
+		return src
+	}
+	if _, ok := src.Headers.Get(mq.HeaderOriginTopic); !ok {
+		return src
+	}
+	out := *src
+	out.Headers = src.Headers.Clone()
+	out.Headers.Delete(HeaderUserID)
+	if _, ok := out.Headers.Get(HeaderOriginUserID); !ok && len(uid) > 0 {
+		out.Headers.Set(HeaderOriginUserID, uid)
+	}
+	return &out
+}
+
+// isUser reports whether uid, a `user-id`, is user, who is known.
+func isUser(uid []byte, user string) bool { return user != "" && string(uid) == user }
 
 // encodeHeaders folds the header set into the properties, the annotations and
 // the application properties.
@@ -505,6 +576,9 @@ func (m *Mapper) encodeHeaders(b *Buf, src *mq.Message) error {
 		if m.profile.keyTooLong(k) || m.profile.brokerHeader(k) {
 			b.dropped++
 			continue
+		}
+		if k == mq.HeaderOriginTopic {
+			b.deadLettered = true
 		}
 		val := headerValue(v)
 		if m.profile.annotationHeader(k) {
@@ -555,6 +629,8 @@ func (m *Mapper) encodeReserved(b *Buf, key string, val []byte) error {
 		b.props.Subject = &b.subject
 	case HeaderUserID:
 		b.props.UserID = append([]byte(nil), val...)
+	case HeaderOriginUserID:
+		b.appProps[HeaderOriginUserID] = headerValue(val)
 	case HeaderReplyToGroupID:
 		b.replyGroup = string(val)
 		b.props.ReplyToGroupID = &b.replyGroup
@@ -661,7 +737,7 @@ func (m *Mapper) CheckPublish(src *mq.Message, o *mq.PublishOptions) error {
 	if err := src.Headers.Validate(m.limits, false); err != nil && !onlyReservedHeaders(src, err) {
 		return err
 	}
-	if err := utf8Text(src); err != nil {
+	if err := utf8Text(src); err != nil && (!binaryIDsOnly(src) || m.envelopes(src)) {
 		return err
 	}
 	switch m.mode {
@@ -728,6 +804,20 @@ func utf8Text(src *mq.Message) error {
 		}
 	}
 	return nil
+}
+
+// binaryIDsOnly reports whether src is a dead-letter copy in which the only
+// text that is not UTF-8 is the message ID or the correlation ID. Both came
+// from an AMQP binary and go back to one natively ([encodeBinaryIDs]);
+// the envelope has only a string for them. A message of the caller's own is
+// still refused: nothing says the caller meant a binary.
+func binaryIDsOnly(src *mq.Message) bool {
+	if _, ok := src.Headers.Get(mq.HeaderOriginTopic); !ok {
+		return false
+	}
+	p := &src.Properties
+	return utf8.ValidString(p.ContentType) && utf8.ValidString(p.ContentEncoding) &&
+		utf8.ValidString(p.ReplyTo) && utf8.ValidString(p.CausationID)
 }
 
 // textReserved reports whether a header is one of the reserved headers that
@@ -896,12 +986,14 @@ func (m *Mapper) keysValid(src *mq.Message) error {
 // property whose value is not valid UTF-8, has no native representation on
 // this broker and needs MetadataPortableEnvelope or MetadataAdaptive. A message
 // ID or a string property that is not valid UTF-8 has no representation in
-// any mode, and every mode refuses it.
+// any mode, and every mode refuses it, except the message ID and the
+// correlation ID of a dead-letter copy (one with mq.HeaderOriginTopic), which
+// go back to the AMQP binary they were.
 func Representable(p Profile, msg *mq.Message) error {
 	if msg == nil {
 		return errNilMessage
 	}
-	if err := utf8Text(msg); err != nil {
+	if err := utf8Text(msg); err != nil && !binaryIDsOnly(msg) {
 		return err
 	}
 	mp := &Mapper{profile: p}

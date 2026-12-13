@@ -106,6 +106,10 @@ func (c Config) Profile() (core.Profile, error) {
 		// carried natively here
 		// (TestAHeaderKeyOver255BytesIsNotCarriedNatively).
 		MaxHeaderKeyBytes: rabbit.MaxNameLen,
+		// RabbitMQ detaches the link of a transfer whose user-id is not the
+		// connection's own user, with amqp:unauthorized-access, unless that
+		// user has the impersonator tag.
+		ChecksUserID: true,
 		// Undecodable is not the core's zero value. RabbitMQ 4 reads
 		// `undeliverable-here` as a rejection, which dead-letters the
 		// message or, on a queue with no dead-letter exchange, drops it,

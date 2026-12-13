@@ -79,6 +79,9 @@ type Backend struct {
 	// are the driver's own and the driver closes them. It is written once, by
 	// [Backend.init], before any goroutine reads it.
 	lent client.Conn
+	// given says the first connection was the caller's, lent or handed over,
+	// so that [Config.Username] need not be who it is logged in as.
+	given bool
 
 	// supervisor
 	superCtx    context.Context
@@ -372,6 +375,16 @@ func (b *Backend) Native() any {
 		return c
 	}
 	return nil
+}
+
+// ownUser is the user name this client's connections log in as, or empty when
+// the driver does not know it: only SASL PLAIN names the user here, and the
+// connection a caller lent or handed over was opened by somebody else.
+func (b *Backend) ownUser() string {
+	if b.given || !b.cfg.plainSASL() {
+		return ""
+	}
+	return b.cfg.Username
 }
 
 // Conn returns the current connection under the driver's own narrow interface,

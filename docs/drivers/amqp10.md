@@ -266,7 +266,29 @@ instant as given. Naming both on one publication is refused with
 
 ## Dead-letter queue
 
-Two shapes, and a profile picks one.
+`Run` with `WithDeadLetter` publishes its copy through an ordinary publisher, as
+the consumer's user. On a broker that refuses another user's `user-id`
+(`Profile.ChecksUserID`, which RabbitMQ's profile sets), a copy whose `user-id`
+is not the consumer's own user names that user in the
+`iqmq-amqp-origin-user-id` header instead of the property. The driver knows its
+own user under SASL PLAIN, as `Config.Username`, which has to be the name the
+broker knows the user by. Under another mechanism, or on a connection you opened
+yourself, no copy keeps the property, because a property the broker refuses
+would cost the message. The same goes for a user with RabbitMQ's `impersonator`
+tag, who may send any `user-id`. An `iqmq-amqp-origin-user-id` that is already
+there stays as it is.
+
+Treat `iqmq-amqp-origin-user-id` as a hint. Any producer can set it and nothing
+verifies it, unlike a `user-id` RabbitMQ has accepted.
+
+Up to v1.1.4 RabbitMQ refused a copy with another user's `user-id` every time,
+and a quorum queue then dropped the message at its delivery limit, so it was in
+neither queue. A copy whose message-id or correlation-id is not UTF-8 met the
+same end. A consumer with an envelope `Metadata` mode that has to put such a
+copy in the envelope still refuses it, because the envelope has only a string
+for an ID.
+
+The driver's own dead-letter route has two shapes, and a profile picks one.
 
 - **`Profile.DeadLetterAddress` is nil.** The broker's own policy routes a
   `rejected` delivery, which is what a queue argument or an address setting
@@ -330,7 +352,9 @@ that is not valid UTF-8 is refused in every mode before any I/O with
 reach go-amqp, which refuses to marshal it, and Publish failed with
 `CodeUnknown` (`CodeCorruptMessage` under `MetadataPortableEnvelope`). A
 delivery whose message-id or correlation-id is an AMQP binary is handed over
-as those bytes, so publishing it again is refused when they are not UTF-8.
+as those bytes, so publishing it again is refused when they are not UTF-8. A
+dead-letter copy `Run` publishes natively is the exception: its message-id and
+correlation-id go back to the AMQP binary they were.
 The reserved headers that stand for a string property (`iqmq-amqp-to`,
 `iqmq-amqp-subject`, `iqmq-amqp-reply-to-group-id` and `iqmq-causation-id`)
 follow the rule natively: `MetadataNativeStrict` and `MetadataLenientDrop`
@@ -348,7 +372,9 @@ The AMQP properties iqmq has no field for are reachable under the reserved
 `iqmq-` prefix: `iqmq-amqp-to`, `-amqp-subject`, `-amqp-user-id`,
 `-amqp-absolute-expiry-time`, `-amqp-group-sequence`, `-amqp-reply-to-group-id`
 and `-amqp-first-acquirer`, plus `iqmq-causation-id` and `iqmq-key`, which
-the protocol has no home for. Every other name under the prefix is refused in
+the protocol has no home for, and `iqmq-amqp-origin-user-id`, the original
+producer's `user-id` on a copy another user published (see **Dead-letter
+queue**). Every other name under the prefix is refused in
 every metadata mode: a header the mapping does not consume would be published as
 an application property whose name claims to be iqmq's.
 

@@ -243,6 +243,17 @@ type Profile struct {
 	// carries no header natively.
 	MaxHeaderKeyBytes int
 
+	// ChecksUserID says the broker refuses a transfer whose `user-id`
+	// property is not the user the connection logged in as, as RabbitMQ does.
+	//
+	// A dead-letter copy is published by the consumer's user, so on such a
+	// broker a copy that kept another user's user-id was refused on every
+	// attempt. The copy names that user in [HeaderOriginUserID] instead, and
+	// keeps the property when it is the consumer's own user. The driver knows
+	// that user under SASL PLAIN, as [Config.Username]; under another
+	// mechanism, or on a connection the caller opened, no copy keeps it.
+	ChecksUserID bool
+
 	// Undecodable says what the core does with a delivery its mapper cannot
 	// represent, which no caller ever sees ([UndecodableRule]).
 	//

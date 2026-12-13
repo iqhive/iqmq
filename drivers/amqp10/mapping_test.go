@@ -1167,7 +1167,7 @@ func TestMappingReservedHeadersRoundTripThroughAPublish(t *testing.T) {
 // because a caller uses it to decide whether a key is publishable.
 func TestReservedHeaderNamesTheSetItMaps(t *testing.T) {
 	for _, k := range []string{
-		aq.HeaderTo, aq.HeaderSubject, aq.HeaderUserID, aq.HeaderAbsoluteExpiry,
+		aq.HeaderTo, aq.HeaderSubject, aq.HeaderUserID, aq.HeaderOriginUserID, aq.HeaderAbsoluteExpiry,
 		aq.HeaderGroupSequence, aq.HeaderReplyToGroupID, aq.HeaderCausationID, aq.HeaderFirstAcquirer,
 	} {
 		if !aq.ReservedHeader(k) {

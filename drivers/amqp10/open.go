@@ -120,6 +120,7 @@ func openBackend(ctx context.Context, profile Profile, cfg Config, dialer client
 		profile: profile,
 		dialer:  dialer,
 		addrs:   resolved.Addrs,
+		given:   conn != nil,
 	}
 	b.health = driverkit.NewHealth(nil)
 	if conn == nil {

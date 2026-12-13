@@ -703,12 +703,34 @@ func (s *Source) givenBackTooOften(m *amqp.Message) bool {
 
 // moved publishes a copy of m to the back of this source's own address and
 // returns nil once the broker has accepted it.
+//
+// The copy names another user's `user-id` in [HeaderOriginUserID]
+// ([restateUserID]). RabbitMQ refuses one as unauthorised, which
+// [moveForbidden] reads as a user that may not publish to the queue: one such
+// message made the source drop it and every later undecodable delivery. The
+// property is kept when it is the user this client logs in as, and a broker may
+// know that user by another name, so a copy refused with it is sent again
+// without it. After that nothing a message carries is left for a broker to
+// refuse that way, and the refusal is about the address.
 func (s *Source) moved(ctx context.Context, m *amqp.Message) error {
+	user := s.b.ownUser()
+	err := s.sendToBack(ctx, m, user)
+	if moveForbidden(err) && m.Properties != nil && isUser(m.Properties.UserID, user) {
+		return s.sendToBack(ctx, m, "")
+	}
+	return err
+}
+
+// sendToBack is one try at [Source.moved], with user as the one name the copy
+// may keep in its user-id.
+func (s *Source) sendToBack(ctx context.Context, m *amqp.Message, user string) error {
 	link, err := s.sendingLink(ctx, s.address, &s.backLink)
 	if err != nil {
 		return err
 	}
-	rec, err := link.snd.SendWithReceipt(ctx, backCopy(m, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt), nil)
+	out := backCopy(m, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
+	restateUserID(out, user)
+	rec, err := link.snd.SendWithReceipt(ctx, out, nil)
 	if err != nil {
 		s.dropSendingLink(ctx, link, err, &s.backLink)
 		return err
