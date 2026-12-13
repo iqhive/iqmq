@@ -28,10 +28,13 @@ func TestTheTwoDeadLetterRoutesAreCountedSeparately(t *testing.T) {
 		mq.WithMaxAttempts(1),
 		mq.WithDeadLetter("orders.dlq"),
 	)
-	waitFor(t, "the message to be dead-lettered through the route", func() bool {
-		return c.Stats().DeadLetterPublished == 1
+	// The copy is counted before the delivery is settled, so the settlement is
+	// what says that every counter below has its final value.
+	var got mq.ConsumerStats
+	waitFor(t, "the dead-lettered delivery to be settled", func() bool {
+		got = c.Stats()
+		return got.Acked+got.Nacked == 1
 	})
-	got := c.Stats()
 	if err := run.stop(); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run = %v, want context.Canceled", err)
 	}
