@@ -366,5 +366,98 @@ sweep_nobase() {
 nobase_case "compare with no stored baseline" python3 hack/pinsweep.py compare
 nobase_case "a sweep with no stored baseline" sweep_nobase
 
+# ---------------------------------------------- shards, and a sweep that is stopped
+#
+# The sweep outgrew the 90 minutes of its monthly job, and the cancelled job
+# left nothing: the verdicts were printed into a pipe's buffer and written after
+# the last construction. These run in throwaway modules of one rule each.
+note() { # ok|FAILED name detail
+	if [ "$1" = ok ]; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
+	printf '  %-9s %-34s %s\n' "$1" "$2" "$3"
+}
+
+# Every row is in exactly one shard, in order, whatever the split.
+if out="$(python3 -B - <<-'EOF' 2>&1
+	import sys
+	sys.path.insert(0, "hack")
+	import pinsweep
+	rows = pinsweep.read_inventory("hack/pinsweep.tsv")[0]
+	for n in range(1, len(rows) + 3):
+	    got = [r for k in range(1, n + 1) for r in pinsweep.shard(rows, f"{k}/{n}")]
+	    if got != rows:
+	        sys.exit(f"the {n} shards hold {len(got)} row(s), not the inventory's {len(rows)} in order")
+EOF
+)"; then
+	note ok "shards cover the inventory once" ""
+else
+	note FAILED "shards cover the inventory once" "$out"
+fi
+
+# The workflow sweeps every shard of the N it names: a matrix and a SHARDS that
+# disagree would leave constructions no job sweeps, with every job green.
+shards="$(sed -n 's/^          SHARDS: //p' .github/workflows/soak.yml)"
+matrix="$(sed -n 's/^        shard: \[\(.*\)\]$/\1/p' .github/workflows/soak.yml)"
+if [ -n "$shards" ] && [ "$matrix" = "$(seq -s ', ' 1 "$shards")" ]; then
+	note ok "soak.yml runs every shard" "[$matrix] of $shards"
+else
+	note FAILED "soak.yml runs every shard" "matrix [$matrix], SHARDS ${shards:-<none>}"
+fi
+
+dir="$(mktemp -d)"
+for m in a b; do
+	mkdir -p "$dir/$m"
+	printf 'module example.com/%s\n\ngo 1.27.0\n' "$m" > "$dir/$m/go.mod"
+	cat > "$dir/$m/rules.go" <<-EOF
+	// Package $m holds one ambiguous rule for hack/pinsweep_test.sh.
+	package $m
+
+	// Rule is a stand-in for a driver's classification row.
+	type Rule struct{ Ambiguous, Retryable bool }
+
+	// Lost is the one ambiguous construction.
+	var Lost = Rule{Ambiguous: true, Retryable: false}
+	EOF
+	printf '%s/rules.go\tvar Lost\t%s\n' "$m" "$m" >> "$dir/inventory.tsv"
+	printf 'PINNED\t%s/rules.go\tvar Lost\n' "$m" >> "$dir/baseline.tsv"
+done
+printf 'package a\n\nimport "testing"\n\nfunc TestLost(t *testing.T) {\n\tif Lost.Retryable {\n\t\tt.Fatal("retryable")\n\t}\n}\n' > "$dir/a/rules_test.go"
+# b's tests never end, so a sweep that reaches them is stopped there.
+printf 'package b\n\nimport (\n\t"testing"\n\t"time"\n)\n\nfunc TestNeverEnds(t *testing.T) { time.Sleep(time.Hour) }\n' > "$dir/b/rules_test.go"
+sweep() { python3 hack/pinsweep.py --tree "$dir" --inventory "$dir/inventory.tsv" --baseline "$dir/baseline.tsv" --out "$dir/out.tsv" all "$@"; }
+
+if out="$(sweep --shard 1/2 2>&1)" && [ -f "$dir/out.tsv" ] && [ ! -f "$dir/out.tsv.partial" ]; then
+	note ok "a shard compares its own part" "exit=0"
+else
+	note FAILED "a shard compares its own part" "$out"
+fi
+if out="$(sweep --shard 3/2 2>&1)"; then
+	note FAILED "a shard past the last is refused" "$out"
+else
+	note ok "a shard past the last is refused" ""
+fi
+
+# Stopped in the second construction, as a cancelled job is, in a session of its
+# own so that the test run it started goes with it. The first one's
+# verdict has to be in the log and in the partial file, and the results file,
+# which for `make pinsweep-baseline` is the committed baseline, has to be whole.
+printf 'the last whole sweep\n' > "$dir/out.tsv"
+python3 -c 'import os, sys; os.setsid(); os.execvp("python3", ["python3"] + sys.argv[1:])' \
+	hack/pinsweep.py --tree "$dir" --inventory "$dir/inventory.tsv" --baseline "$dir/baseline.tsv" \
+	--out "$dir/out.tsv" all > "$dir/log" 2>&1 &
+sweeper=$!
+for _ in $(seq 600); do
+	[ -f "$dir/out.tsv.partial" ] && break
+	sleep 0.1
+done
+kill -TERM -- "-$sweeper" 2>/dev/null
+wait "$sweeper" 2>/dev/null
+if grep -q "PINNED.*a/rules.go" "$dir/log" && grep -q "^PINNED.*a/rules.go" "$dir/out.tsv.partial" &&
+	grep -q "PARTIAL: 1 of 2" "$dir/out.tsv.partial" && grep -qx "the last whole sweep" "$dir/out.tsv"; then
+	note ok "a stopped sweep keeps its verdicts" "1 of 2"
+else
+	note FAILED "a stopped sweep keeps its verdicts" "log: $(cat "$dir/log")"
+fi
+rm -rf "$dir"
+
 echo "pinsweep self-test: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

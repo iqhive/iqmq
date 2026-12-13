@@ -66,6 +66,7 @@ ci.log
 ci.status
 
 /reports/
+/hack/pinsweep-baseline.tsv.partial
 
 /.claude/
 meas.log

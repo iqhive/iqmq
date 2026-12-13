@@ -74,7 +74,8 @@ WHAT IT DOES NOT COVER
 Usage:
     hack/pinsweep.py one <file> <pattern> <mod>[,<mod>...]
     hack/pinsweep.py all [--inventory hack/pinsweep.tsv] [--filter SUBSTR]
-                         [--out RESULTS.tsv] [--baseline BASELINE.tsv]
+                         [--shard K/N] [--out RESULTS.tsv]
+                         [--baseline BASELINE.tsv]
     hack/pinsweep.py compare <baseline.tsv> <results.tsv>
     hack/pinsweep.py --help
 
@@ -95,6 +96,10 @@ talking:
         sweep no longer covers; or no stored baseline at all, so nothing
         could be compared
 
+With `--filter` or `--shard` only part of the inventory is swept, and only that
+part of the baseline is compared: a construction another shard sweeps is not
+one this sweep dropped.
+
 Drift is red rather than a warning, and the reason is the point of storing a
 baseline at all: an improvement nobody records leaves the baseline saying
 UNPINNED, so the SAME construction regressing back is then invisible.  A gate
@@ -102,6 +107,24 @@ that warns is a gate people learn to ignore (assumption C10.17), so the fix is
 to regenerate the file and commit it, which is what the message says.  The two
 are separate exit statuses because they are different answers: 1 is "somebody
 removed a test", 3 is "this file is out of date".
+
+SHARDS, AND A SWEEP THAT IS STOPPED
+-----------------------------------
+A construction costs a run of every module named for it, one after another, so
+the sweep grows with the inventory and with the modules' own tests. It passed
+the 90 minutes soak.yml gives a job, and because the verdicts were printed
+through a buffered pipe and written only after the last construction, the
+cancelled job left no verdict at all. So:
+
+  * `--shard K/N` sweeps the K-th of N runs of neighbouring rows. The split is
+    by module test runs rather than by rows, because a row naming two modules
+    costs two, and neighbouring rows share a module, so a shard pays for few
+    control runs. Every row is in exactly one shard.
+  * each verdict is printed as it is made, marked REGRESSION when the baseline
+    records a better one, and the verdicts so far are in `RESULTS.tsv.partial`.
+    The results file itself appears only when the sweep has finished, so a
+    stopped `make pinsweep-baseline` cannot truncate the committed baseline,
+    and a partial file cannot be mistaken for a whole one.
 
 Every `go test` runs under the host's core cap, read from `hack/cpucap.sh`;
 the sweep is many module test runs and must not saturate a shared machine.
@@ -647,8 +670,13 @@ def audit(tree, inventory, baseline=""):
 # VERDICT <TAB> file <TAB> pattern. The note is deliberately NOT in it -- it
 # carries a test name and a duration, so a file that held it would differ on
 # every run and nothing could be compared.
-def write_results(path, results):
-    with open(path, "w") as f:
+def write_results(path, results, partial=""):
+    """Write the verdicts, through a second file so that no reader and no
+    interruption sees half of one. partial says how much of a sweep they are."""
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        if partial:
+            f.write(f"# PARTIAL: {partial}. Not a baseline.\n")
         f.write(
             "# hack/pinsweep.py verdicts, one per ambiguous construction.\n"
             "# VERDICT <TAB> file <TAB> pattern. Regenerate with:\n"
@@ -660,6 +688,7 @@ def write_results(path, results):
         )
         for verdict, path_, pattern in sorted(results, key=lambda r: (r[1], r[2])):
             f.write(f"{verdict}\t{path_}\t{pattern}\n")
+    os.replace(tmp, path)
 
 
 def read_results(path):
@@ -674,6 +703,32 @@ def read_results(path):
                 sys.exit(f"pinsweep: malformed verdict line in {path}: {ln!r}")
             out[(parts[1], parts[2])] = parts[0]
     return out
+
+
+def shard(rows, spec):
+    """The K-th of N runs of neighbouring rows, for spec "K/N".
+
+    A row goes to the shard its middle falls in when the rows are laid end to
+    end, each as long as the number of modules it runs. That puts every row in
+    exactly one shard whatever N is.
+    """
+    m = re.fullmatch(r"([1-9][0-9]*)/([1-9][0-9]*)", spec)
+    if not m or int(m[1]) > int(m[2]):
+        sys.exit(f"pinsweep: --shard takes K/N with K from 1 to N, not {spec!r}")
+    k, n = int(m[1]), int(m[2])
+    total = sum(len(mods) for _, _, mods in rows)
+    out, at = [], 0
+    for row in rows:
+        middle = 2 * at + len(row[2])
+        at += len(row[2])
+        if middle * n // (2 * total) == k - 1:
+            out.append(row)
+    return out
+
+
+def worse(was, now):
+    """Is verdict now a regression from the baseline's was?"""
+    return was != now and (now not in ("PINNED", "UNPINNED") or was == "PINNED")
 
 
 # no_baseline is what a sweep says when there is no stored baseline to compare
@@ -696,8 +751,11 @@ def no_baseline(baseline_path, results_path):
 # first and decides the exit status, because a run that is both a regression and
 # stale is a regression. Everything is printed either way -- a comparison that
 # stopped at the first difference would need one run per difference to clear.
-def compare(baseline_path, results_path):
-    base = read_results(baseline_path)
+#
+# unswept is what the inventory names and this sweep was told to leave out
+# (--filter, --shard). The baseline's verdicts for those are not compared.
+def compare(baseline_path, results_path, unswept=frozenset()):
+    base = {k: v for k, v in read_results(baseline_path).items() if k not in unswept}
     got = read_results(results_path)
     regressions, improvements, added, removed, refusals = [], [], [], [], []
     for key, verdict in sorted(got.items()):
@@ -758,6 +816,7 @@ def main():
     ap.add_argument("--tree", default=here)
     ap.add_argument("--inventory", default=os.path.join(here, "hack/pinsweep.tsv"))
     ap.add_argument("--filter", default="")
+    ap.add_argument("--shard", default="", help="K/N: sweep the K-th of N parts of the inventory")
     ap.add_argument("--out", default="", help="write the verdicts here, for a stored baseline")
     ap.add_argument(
         "--baseline",
@@ -790,26 +849,47 @@ def main():
             return 3
         return compare(a.args[0], a.args[1])
 
-    rows = [r for r in read_inventory(a.inventory)[0] if a.filter in r[0] + r[1]]
-    bad = 0
-    results = []
-    print(f"pinsweep: {len(rows)} construction(s), tree {a.tree}")
-    for path, pattern, mods in rows:
-        v, note = one(a.tree, path, pattern, mods, a.verbose)
-        print(f"  {v:<13} {path:<38} {pattern[:44]:<44} {note[:60]}")
-        results.append((v, path, pattern))
-        if v not in ("PINNED", "UNPINNED"):
-            bad += 1
-    # The results are written even when a construction refused a verdict, and
-    # the refusal is written WITH them: a baseline comparison has to be able to
-    # see BUILD-ERR where it expected PINNED, which is exactly the move a
-    # rename makes and is a regression rather than a gap.
+    named = read_inventory(a.inventory)[0]
+    rows = [r for r in named if a.filter in r[0] + r[1]]
+    if a.shard:
+        rows = shard(rows, a.shard)
+        if not rows:
+            sys.exit(f"pinsweep: shard {a.shard} of this inventory is empty; use fewer shards")
+    swept = {(r[0], r[1]) for r in rows}
+    unswept = {(r[0], r[1]) for r in named} - swept
+    base = read_results(a.baseline) if a.baseline and os.path.exists(a.baseline) else {}
     out = a.out
     if a.baseline and not out:
         out = os.path.join(a.tree, "reports", "pinsweep", "verdicts.tsv")
     if out:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        if os.path.exists(out + ".partial"):
+            os.remove(out + ".partial")  # an earlier sweep's
+    bad = 0
+    results = []
+    part = f", shard {a.shard}" if a.shard else ""
+    # Every line is flushed: into a pipe, which is what a CI log is, Python
+    # holds them back until the sweep ends, and a cancelled sweep printed
+    # nothing.
+    print(f"pinsweep: {len(rows)} construction(s){part}, tree {a.tree}", flush=True)
+    for path, pattern, mods in rows:
+        v, note = one(a.tree, path, pattern, mods, a.verbose)
+        was = base.get((path, pattern), v)
+        mark = f"  REGRESSION: the baseline records {was}" if worse(was, v) else ""
+        print(f"  {v:<13} {path:<38} {pattern[:44]:<44} {note[:60]}{mark}", flush=True)
+        results.append((v, path, pattern))
+        if v not in ("PINNED", "UNPINNED"):
+            bad += 1
+        if out:
+            write_results(out + ".partial", results, f"{len(results)} of {len(rows)} construction(s){part}")
+    # The results are written even when a construction refused a verdict, and
+    # the refusal is written WITH them: a baseline comparison has to be able to
+    # see BUILD-ERR where it expected PINNED, which is exactly the move a
+    # rename makes and is a regression rather than a gap.
+    if out:
         write_results(out, results)
+        if os.path.exists(out + ".partial"):
+            os.remove(out + ".partial")
         print(f"pinsweep: verdicts written to {out}")
     if a.baseline and not os.path.exists(a.baseline):
         print(no_baseline(a.baseline, out))
@@ -819,7 +899,7 @@ def main():
         # verdict that is not PINNED or UNPINNED -- so `bad` does not also get
         # to fail the run, or a refused construction the baseline already
         # records would be reported twice with two different reasons.
-        return compare(a.baseline, out)
+        return compare(a.baseline, out, unswept)
     return 1 if bad else 0
 
 

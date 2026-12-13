@@ -191,11 +191,18 @@ jobs:
   # hack/pinsweep-baseline.tsv.
   #
   # It is HERE and not in ci.yml because it is a module test run per
-  # construction -- thirty-two of them, minutes even on a quiet host -- and
+  # construction -- fifty-five of them, about two hours end to end -- and
   # `make ci` runs several times per increment. What IS in `make ci` is
   # `make pinsweep-test`, which audits the inventory and the baseline against
   # the tree and watches the instrument produce each of its verdicts, in about
   # thirteen seconds.
+  #
+  # It is sharded because one job of it no longer fitted 90 minutes: the
+  # 2026-12-01 run (46567747359) was cancelled there and left no verdict. The
+  # six shards take between a few minutes and forty. Each compares only its own
+  # part of the baseline, prints each verdict as it is made, and leaves a
+  # cancelled run's verdicts in verdicts.tsv.partial. When the slowest shard
+  # nears the timeout, raise the number in both `shard` and SHARDS.
   #
   # It is NOT continue-on-error, unlike `upcoming-compat` above. The two
   # failures it can report are both facts about this tree and both actionable:
@@ -210,15 +217,24 @@ jobs:
   # the contributor notes already gives for hack/benchgate.sh: make flattens every
   # failure to its own exit status 2, and 1 and 3 are different answers.
   pinsweep:
-    name: ambiguous-Retryable sweep against the stored baseline
+    name: ambiguous-Retryable sweep against the stored baseline (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # ratchet:actions/setup-go@v7.0.0
         with:
           go-version-file: go.mod
       - name: sweep
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: 6
         run: |
           set -uo pipefail
           eval "$(./hack/cpucap.sh env)"
@@ -227,7 +243,7 @@ jobs:
           # before anything could read the status -- and the whole point here is
           # that 1 and 3 are different answers.
           rc=0
-          python3 ./hack/pinsweep.py all \
+          python3 ./hack/pinsweep.py all --shard "$SHARD/$SHARDS" \
             --baseline hack/pinsweep-baseline.tsv \
             --out reports/pinsweep/verdicts.tsv || rc=$?
           echo "pinsweep: exit=$rc (0 match, 1 regression, 3 the baseline is out of date or missing)"
@@ -235,6 +251,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # ratchet:actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: pinsweep
+          name: pinsweep-${{ matrix.shard }}
           path: reports/pinsweep/
           if-no-files-found: error

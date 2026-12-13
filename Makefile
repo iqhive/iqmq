@@ -492,16 +492,17 @@ benchgate-test: ## Test that the gate's exit statuses reach its callers (measure
 pinsweep-test: ## Self-test hack/pinsweep.py: the inventory covers the tree, matches the stored baseline, and PINNED/UNPINNED/refusal each reachable
 	@./hack/pinsweep_test.sh
 
-# The FULL thirty-three-construction sweep, which is a module test run per
-# construction and minutes even on a quiet host -- so it is a nightly job and not
-# a gate. It compares against the committed baseline and the
+# The FULL sweep, which is a module test run per construction and about two
+# hours end to end -- so it is a monthly job, in shards, and not a gate. The
+# verdicts so far are in $(PINSWEEP_OUT).partial until it finishes, and SHARD=K/N
+# sweeps one part. It compares against the committed baseline and the
 # exit status is the answer: 1 a regression (something stopped pinning an
 # ambiguous rule's Retryable flag), 3 drift (the baseline is out of date or
 # missing, so nothing could be compared), 2 make
 # flattening either. Call the script directly when you need to tell them apart,
 # for the reason this Makefile already gives for hack/benchgate.sh.
-pinsweep-nightly: ## Full ambiguous-Retryable sweep against hack/pinsweep-baseline.tsv (minutes; nightly, not a gate)
-	@python3 ./hack/pinsweep.py all --baseline hack/pinsweep-baseline.tsv --out $(PINSWEEP_OUT)
+pinsweep-nightly: ## Full ambiguous-Retryable sweep against hack/pinsweep-baseline.tsv, or SHARD=K/N of it (hours; not a gate)
+	@python3 ./hack/pinsweep.py all $(if $(SHARD),--shard $(SHARD)) --baseline hack/pinsweep-baseline.tsv --out $(PINSWEEP_OUT)
 
 pinsweep-baseline: ## Re-run the full sweep and rewrite hack/pinsweep-baseline.tsv (commit the result)
 	@python3 ./hack/pinsweep.py all --out hack/pinsweep-baseline.tsv
