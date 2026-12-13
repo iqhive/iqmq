@@ -42,6 +42,8 @@ import (
 // hundred proves nothing, so this is two thousand settlements over twenty
 // consumers, each consumer's Close racing a hundred settlements of its own.
 func TestCloseRacesSettlement(t *testing.T) {
+	// Serial: it keeps a CPU busy rather than waiting, which would slow the
+	// parallel tests' timing.
 	const (
 		consumers        = 20
 		perConsumer      = 100

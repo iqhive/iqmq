@@ -260,6 +260,7 @@ func TestHealthIsReadyOnceTheFailingPublisherCloses(t *testing.T) {
 // cleared it, with the consumer still failing. A readiness probe read a
 // third of its samples Ready. Every failing path is kept until it recovers.
 func TestHealthStaysDegradedWhileAPathKeepsFailing(t *testing.T) {
+	t.Parallel()
 	topic, other := newTopic("health-mask"), newTopic("health-mask-pub")
 	cl := cluster(t, 1, []string{topic, other})
 	c, b := openPair(t, cl)
@@ -493,6 +494,7 @@ func TestHealthIsReadyOnceASoftFailedSubscriptionIsDeleted(t *testing.T) {
 // record that came late on a loaded host left a round empty, and the
 // legitimate clear failed the test (Ready in 1 of 1850 samples).
 func TestHealthStaysDegradedWhileEveryRecordIsUndecodable(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("health-undecodable")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl, func(cfg *kq.Config) { cfg.FetchMaxWait = time.Second })
@@ -558,6 +560,7 @@ func TestHealthStaysDegradedWhileEveryRecordIsUndecodable(t *testing.T) {
 // consumer's next error-free fetch round once nothing fetched is waiting to
 // be delivered; it waited for a decodable record that never came.
 func TestHealthIsReadyAfterAnUndecodableRecordOnAQuietTopic(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("health-quietdecode")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)

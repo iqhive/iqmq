@@ -45,6 +45,7 @@ import (
 // keeping a handle whose generation the eager rebalance has already
 // invalidated.
 func TestCriticalRebalanceWithDeliveriesInFlight(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-rebalance")
 	cl := cluster(t, 2, []string{topic})
 	c, b := openPair(t, cl)
@@ -127,6 +128,7 @@ func TestCriticalRebalanceWithDeliveriesInFlight(t *testing.T) {
 // UNKNOWN_MEMBER_ID, which is exactly what a member that missed its session
 // timeout sees.
 func TestCriticalRevokedDeliveryReportsLeaseLost(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-lost")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)
@@ -179,6 +181,7 @@ func TestCriticalRevokedDeliveryReportsLeaseLost(t *testing.T) {
 // every record still in flight below it, and those records would be lost with
 // nothing anywhere reporting a failure.
 func TestCriticalOutOfOrderCompletion(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-order")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)
@@ -258,6 +261,7 @@ func TestCriticalOutOfOrderCompletion(t *testing.T) {
 // failures to report. What must not happen is a record vanishing or an
 // acknowledgement landing on the wrong generation.
 func TestCriticalLeaderChange(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-leader")
 	cl := cluster(t, 4, []string{topic}, kfake.NumBrokers(3))
 	c, b := openPair(t, cl)
@@ -311,6 +315,7 @@ func TestCriticalLeaderChange(t *testing.T) {
 // loss. The specification says it outright — "a failed or ambiguous DLQ publish never acks
 // the original" — and this is the test that says the driver means it.
 func TestCriticalRetryTopicPublicationFails(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("crit-retryfail")
 	retry1 := topic + ".retry.1"
 	cl := cluster(t, 1, []string{topic, retry1})

@@ -67,6 +67,7 @@ func awaitListed(t *testing.T, adm mq.Admin, topic string) {
 // published once the consumer had opened. EnsureTopic now returns once the
 // client's metadata holds the topic.
 func TestARecordPublishedAfterEnsureTopicAndTheOpenArrives(t *testing.T) {
+	t.Parallel()
 	for _, elsewhere := range []bool{false, true} {
 		name := "created by EnsureTopic"
 		if elsewhere {
@@ -109,6 +110,7 @@ func TestARecordPublishedAfterEnsureTopicAndTheOpenArrives(t *testing.T) {
 // can cure rather than reporting success. kafka-go's own wait for the topic
 // it created ends with the bound and says nothing.
 func TestEnsureTopicThatTheBrokerNeverReportsIsRetryable(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("never-reported")
 	cl := cluster(t, 1, nil)
 	c := openOn(t, cl)
@@ -131,6 +133,7 @@ func TestEnsureTopicThatTheBrokerNeverReportsIsRetryable(t *testing.T) {
 // between was skipped. EnsureSubscription now waits for the topic as
 // EnsureTopic does.
 func TestARecordPublishedAfterEnsureSubscriptionArrives(t *testing.T) {
+	t.Parallel()
 	const sub = "g-ensured-sub"
 	topic := newTopic("ensured-sub")
 	cl := cluster(t, 1, nil)
@@ -167,6 +170,7 @@ func TestARecordPublishedAfterEnsureSubscriptionArrives(t *testing.T) {
 // report within the bound has none to commit. EnsureSubscription returned nil
 // for it, reporting a subscription that did not exist.
 func TestEnsureSubscriptionOfATopicThatDoesNotExistIsNotFound(t *testing.T) {
+	t.Parallel()
 	c := openOn(t, cluster(t, 1, nil))
 	adm, err := c.Admin()
 	if err != nil {
@@ -191,6 +195,7 @@ func TestEnsureSubscriptionOfATopicThatDoesNotExistIsNotFound(t *testing.T) {
 // and a NotFound no retry cures from EnsureSubscription, for a topic that
 // exists.
 func TestATopicWaitTheCallerEndsReturnsTheContextError(t *testing.T) {
+	t.Parallel()
 	for _, call := range []string{"EnsureTopic", "EnsureSubscription"} {
 		for _, want := range []error{context.Canceled, context.DeadlineExceeded} {
 			t.Run(call+" "+want.Error(), func(t *testing.T) {
@@ -245,6 +250,7 @@ func TestATopicWaitTheCallerEndsReturnsTheContextError(t *testing.T) {
 // driver's own 30 s answer arrives first, waited the whole 60 s for a
 // subscription on a topic that does not exist.
 func TestATopicWaitEndsAtTheDriversBoundUnderALongerDeadline(t *testing.T) {
+	t.Parallel()
 	for _, call := range []string{"EnsureTopic", "EnsureSubscription"} {
 		t.Run(call, func(t *testing.T) {
 			topic := newTopic("longer-deadline")

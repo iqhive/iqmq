@@ -106,6 +106,7 @@ func TestACallersReservedHeaderIsStillRefused(t *testing.T) {
 // copy, because the defect's signature was a SILENT failure: the runner counts
 // and requeues rather than returning the error.
 func TestTheCoreDeadLetterRouteReachesTheDeadLetterTopic(t *testing.T) {
+	t.Parallel()
 	const topic, dlqTopic, group = "dl-orders", "dl-orders-dlq", "dl-billing"
 	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic, dlqTopic))
 	if err != nil {

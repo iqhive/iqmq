@@ -196,6 +196,7 @@ func TestBatchReceiveFillsMoreThanOneSlot(t *testing.T) {
 // kafka-go's group start offset is FirstOffset or LastOffset and nothing else,
 // so the driver commits the resolved position for the group before it joins.
 func TestStartPositions(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("start")
 	cl := cluster(t, 1, []string{topic})
 	c := openOn(t, cl)
@@ -601,6 +602,7 @@ func keysOf(m map[string]bool) []string {
 // THIS client a wrongly retried message is a duplicate the broker does not
 // de-duplicate.
 func TestBatchPublishResultsAreIndexAligned(t *testing.T) {
+	t.Parallel()
 	c, topic := openClient(t)
 	pub, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: topic})
 	if err != nil {
@@ -657,6 +659,7 @@ func TestBatchPublishResultsAreIndexAligned(t *testing.T) {
 // holds a body to the writer's BatchBytes, so a body over it is refused before
 // it reaches kafka-go, and a key counts on top.
 func TestBatchPublishRefusesOnlyTheMessageTooLargeForABatch(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("batch-toolarge")
 	cl := cluster(t, 1, []string{topic})
 	c := openOn(t, cl, func(cfg *kq.Config) { cfg.BatchMaxBytes = 1024 })
@@ -900,6 +903,7 @@ func TestRejectWithoutADeadLetterTopicIsRefused(t *testing.T) {
 // TestDeadLetterCarriesProvenance is a moved record says where it came
 // from, so an operator reading the dead-letter topic can find the original.
 func TestDeadLetterCarriesProvenance(t *testing.T) {
+	t.Parallel()
 	topic, dlq := newTopic("dl"), newTopic("dl-dead")
 	cl := cluster(t, 1, []string{topic, dlq})
 	c := openOn(t, cl, func(cfg *kq.Config) { cfg.NackConfig.DeadLetterTopic = dlq })
@@ -940,6 +944,7 @@ func TestDeadLetterCarriesProvenance(t *testing.T) {
 
 // TestAdminSurface is end to end.
 func TestAdminSurface(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("adm")
 	cl := cluster(t, 1, nil)
 	c := openOn(t, cl, func(cfg *kq.Config) { cfg.Partitions = 2; cfg.ReplicationFactor = 1 })
@@ -1064,6 +1069,7 @@ func TestPingAndNative(t *testing.T) {
 // clients with different prefixes do not see each other's topics, and each
 // one's deliveries name the unprefixed topic.
 func TestTopicPrefixIsolatesTwoDeployments(t *testing.T) {
+	t.Parallel()
 	cl := cluster(t, 1, nil)
 	a := openOn(t, cl, func(cfg *kq.Config) { cfg.TopicPrefix = "a."; cfg.AutoCreateTopics = true })
 	b := openOn(t, cl, func(cfg *kq.Config) { cfg.TopicPrefix = "b."; cfg.AutoCreateTopics = true })
@@ -1221,6 +1227,7 @@ func TestSettlementWakesAWaitingReceive(t *testing.T) {
 // millisecond of the nack: the source held a partition's later records back
 // for the tracker's pause and not for a nack's.
 func TestNackHoldsBackTheRestOfThePartition(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("hold")
 	cl := cluster(t, 2, []string{topic})
 	c := openOn(t, cl)

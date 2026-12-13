@@ -51,6 +51,7 @@ func silentBroker(t *testing.T) string {
 // behind. kafka-go's metadata request looks at its context while it waits; the
 // franz-go driver needed its Open to close its own client to get the same.
 func TestOpenOnASilentBrokerEndsAtTheCallersDeadline(t *testing.T) {
+	// Serial: the leak check counts every goroutine of the process.
 	// Registered first, so it runs after the listener's own cleanup.
 	before := goleak.IgnoreCurrent()
 	t.Cleanup(func() { goleak.VerifyNone(t, before) })

@@ -18,6 +18,7 @@ import (
 // of the partition into memory. The fetch loop now waits while the backlog is
 // full, and resumes once the window has room.
 func TestAPausedPartitionsBacklogIsBounded(t *testing.T) {
+	t.Parallel()
 	const records = 300
 	topic := "backlog-bound"
 	c, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic),

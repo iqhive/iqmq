@@ -67,6 +67,7 @@ func readLog(t *testing.T, cl *kfake.Cluster, topic string, n int) []string {
 // ran the callback, and the owner reused its storage. The retry then sent the
 // owner's new bytes, so the log held a publication nobody made.
 func TestABorrowedWriterKeepsAnOwnedMessageUntilTheBrokerAnswers(t *testing.T) {
+	t.Parallel()
 	for _, surface := range []string{"PublishOwned", "PublishAsync"} {
 		t.Run(surface, func(t *testing.T) {
 			topic := newTopic("borrowed-owned")

@@ -83,6 +83,7 @@ func TestReadCommittedSkipsAbortedTransactions(t *testing.T) {
 // marker: the filter left the abort pending there, and the committed
 // transaction's batch then activated it and was dropped whole.
 func TestReadCommittedFromAnAbortMarker(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("rc")
 	c := cluster(t, 1, []string{topic})
 	p := transactionalProducer(t, c.ListenAddrs())

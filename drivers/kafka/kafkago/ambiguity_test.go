@@ -467,6 +467,7 @@ func holdLookup(t *testing.T, cl *kfake.Cluster, topic string) {
 // sent, and a caller whose deadline ended during the writer's metadata lookup
 // was told the record may be in the log, on every asynchronous surface.
 func TestARefusalBeforeTheWriterTookTheRecordIsDefinite(t *testing.T) {
+	t.Parallel()
 	for _, surface := range []string{"ConfirmNone Publish", "PublishOwned", "PublishAsync"} {
 		t.Run(surface, func(t *testing.T) {
 			cl := cluster(t, 1, nil)

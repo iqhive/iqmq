@@ -39,6 +39,7 @@ var synchronousPaths = []struct {
 // borrowed synchronous writer too. A synchronous publication now waits for the
 // asynchronous ones its publisher admitted before it.
 func TestAKeyPublishedAsynchronouslyThenSynchronouslyKeepsItsOrder(t *testing.T) {
+	t.Parallel()
 	for _, writer := range []string{"Open", "a borrowed writer"} {
 		for _, sync := range synchronousPaths {
 			t.Run(writer+"/"+sync.name, func(t *testing.T) {
@@ -108,6 +109,7 @@ func TestAKeyPublishedAsynchronouslyThenSynchronouslyKeepsItsOrder(t *testing.T)
 // ones has sent nothing, so one whose context ends there fails definitely,
 // and one whose publisher closes there fails with ErrClosed.
 func TestASynchronousPublicationThatEndsBehindTheBarrierWasNotSent(t *testing.T) {
+	t.Parallel()
 	for _, end := range []string{"its context", "its publisher"} {
 		t.Run(end, func(t *testing.T) {
 			topic := newTopic("barrier-end")

@@ -99,6 +99,7 @@ func TestStatsOfASubscriptionTheBrokerDoesNotKnowIsNotFound(t *testing.T) {
 // moved only the partitions with one: Purge returned nil, and a consumer
 // opened from the earliest record received the new partition's records.
 func TestPurgeDiscardsAPartitionAddedWhileNoConsumerRan(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("purge-grown")
 	cl := cluster(t, 1, []string{topic})
 	const sub = "g-purge-grown"

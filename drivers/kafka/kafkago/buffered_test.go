@@ -40,6 +40,8 @@ var unconfirmedPaths = []struct {
 // publication waits for room, and one whose context ends first fails
 // definitely, because nothing reached the writer.
 func TestTheUnconfirmedPathsWaitForRoomInTheBuffer(t *testing.T) {
+	// Serial: it keeps a CPU busy rather than waiting, which would slow the
+	// parallel tests' timing.
 	for _, path := range unconfirmedPaths {
 		t.Run(path.name, func(t *testing.T) {
 			topic := newTopic("buffered")

@@ -16,6 +16,7 @@ import (
 // looked up again until it does, rather than left assigned to this member and
 // read by nobody until the next rebalance.
 func TestAPartitionWhoseStartCannotBeResolvedIsRetried(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("resolve")
 	cl := cluster(t, 1, []string{topic})
 	c := openOn(t, cl)

@@ -147,6 +147,7 @@ func TestAQuietRoundClearsNoDecodeFailureThatLandedDuringIt(t *testing.T) {
 // kept only while its start position is failing, and forgotten once the
 // subscription works.
 func TestEnsureSubscriptionKeepsAPathOnlyWhileTheSubscriptionFails(t *testing.T) {
+	t.Parallel()
 	const topic = "subpaths"
 	c, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
 	if err != nil {
