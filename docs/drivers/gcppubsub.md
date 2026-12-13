@@ -238,10 +238,12 @@ and the library's flush is still started, so an ended `Flush` still sends.
 A publication made beside `Close` is published or refused with `ErrClosed`.
 `Close` waits for a publication being handed to the library, one held by
 publish flow control included, before it stops the publisher, whose `Stop`
-then publishes it; one that starts after is refused before the library sees
-it. Earlier versions could hand a publication that passed the closed check to
+then publishes it; one that starts after is refused at once, before the
+library sees it, and so is a `Flush`. Earlier versions could hand a publication that passed the closed check to
 the stopped publisher, whose "Stop has been called" answer was reported as
-`CodeUnknown`, not retryable, though nothing was sent. Both arms had it.
+`CodeUnknown`, not retryable, though nothing was sent. Both arms had it. They
+also held a `Publish` or a `Flush` that arrived while `Close` waited until it
+had finished waiting, whatever the call's context said.
 
 **A refusal after a retried attempt is ambiguous.** The client library repeats
 a publish RPC on `DEADLINE_EXCEEDED`, `UNAVAILABLE`, `INTERNAL`,

@@ -44,12 +44,12 @@ type sink struct {
 	handed atomic.Bool
 
 	// mu orders a Flush that starts the library's flush, and a hand-over to
-	// the library, against Close, which takes it for writing to set closed:
-	// either the Flush registers its goroutine in flushes before that, and
+	// the library, against Close, which sets closed and then takes it for
+	// writing: either the Flush registers its goroutine in flushes first, and
 	// Close waits for it, or it sees closed and starts nothing; either the
 	// hand-over reaches the library before Close stops the publisher, whose
 	// Stop then publishes it, or it sees closed and is refused with
-	// ErrClosed ([sink.handOver]).
+	// ErrClosed. Readers take it through [sink.enter], which never waits.
 	mu      sync.RWMutex
 	flushes sync.WaitGroup
 	once    sync.Once
@@ -320,9 +320,7 @@ func (s *sink) PublishOwned(ctx context.Context, om mq.OwnedMessage, o *mq.Publi
 // on the first Publish, under its lock, and its Flush reads the bundler
 // without that lock.
 func (s *sink) Flush(ctx context.Context) error {
-	s.mu.RLock()
-	if s.closed.Load() {
-		s.mu.RUnlock()
+	if !s.enter() {
 		return mq.ErrClosed
 	}
 	var done chan struct{}
@@ -352,10 +350,12 @@ func (s *sink) Flush(ctx context.Context) error {
 func (s *sink) Close() error {
 	s.once.Do(func() {
 		// The write lock waits for every hand-over under way, so Stop
-		// below publishes each of them ([sink.handOver]).
-		s.mu.Lock()
+		// below publishes each of them ([sink.handOver]). closed is set
+		// first, so that a call arriving meanwhile is refused at once and
+		// does not wait behind this one ([sink.enter]).
 		s.closed.Store(true)
-		s.mu.Unlock()
+		s.mu.Lock()
+		s.mu.Unlock() //nolint:staticcheck,gocritic // an empty critical section is the wait
 		// A Flush that returned on its context left its goroutine in the
 		// library's Flush, and Stop beside it is a data race inside the
 		// library. Stop flushes anyway, so waiting for those flushes first
@@ -406,6 +406,24 @@ func (s *sink) holdPlace(ctx context.Context, key string) (bool, error) {
 	return true, nil
 }
 
+// enter takes mu for reading, or reports that Close has begun.
+//
+// It never waits. Close is the only writer and sets closed before it asks for
+// the lock, so a read lock that cannot be had is a sink that is closing.
+// Waiting for it held a Publish or a Flush, whatever its context said, for as
+// long as Close waited for a hand-over the library's flow control was holding
+// (up to [Config.PublishTimeout] while the service did not answer).
+func (s *sink) enter() bool {
+	if !s.mu.TryRLock() {
+		return false
+	}
+	if s.closed.Load() {
+		s.mu.RUnlock()
+		return false
+	}
+	return true
+}
+
 // handOver gives one publication to the library, counting it against its
 // ordering key first, and refuses it with ErrClosed, before the library sees
 // it, once Close has begun.
@@ -418,11 +436,10 @@ func (s *sink) holdPlace(ctx context.Context, key string) (bool, error) {
 // called" error no rule maps, and was answered CodeUnknown though nothing was
 // sent.
 func (s *sink) handOver(ctx context.Context, out *psapi.Outgoing) (psapi.Result, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.closed.Load() {
+	if !s.enter() {
 		return nil, mq.ErrClosed
 	}
+	defer s.mu.RUnlock()
 	s.keys.admit(out.OrderingKey)
 	res := s.pub.Publish(ctx, out)
 	if !s.handed.Load() {
