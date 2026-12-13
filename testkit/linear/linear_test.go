@@ -194,3 +194,78 @@ func TestEmptyHistory(t *testing.T) {
 		t.Fatalf("empty history rejected: %+v", r)
 	}
 }
+
+// TestCheckALongPartitionDecidesNothing: a partition holds more operations
+// than the search looks at, and the ones it leaves out change the answer. A
+// read of a value nobody wrote was a conclusive OK one operation past the
+// window, and a read that saw a concurrent write past the window refuted a
+// history that is linearizable. Both answers are Limited now, and the same
+// histories one operation shorter are still decided.
+func TestCheckALongPartitionDecidesNothing(t *testing.T) {
+	m := regModel()
+	m.Partition = nil
+	writes := func(n int) []Op {
+		h := make([]Op, n)
+		for i := range h {
+			at := int64(2*i + 1)
+			h[i] = op(0, "write", 1, nil, at, at+1)
+		}
+		return h
+	}
+	const late = 1000 // after every write
+	lost := op(0, "read", 0, 99, late, late+1)
+	seen := []Op{op(0, "read", 0, 7, late, late+3), op(1, "write", 7, nil, late+1, late+2)}
+	for _, tc := range []struct {
+		name        string
+		h           []Op
+		ok, limited bool
+	}{
+		{"a violation in the window", append(writes(maxOps-1), lost), false, false},
+		{"a violation past the window", append(writes(maxOps), lost), true, true},
+		{"a concurrent write in the window", append(writes(maxOps-2), seen...), true, false},
+		{"a concurrent write past the window", append(writes(maxOps-1), seen...), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if r := Check(m, tc.h, 0); r.OK != tc.ok || r.Limited != tc.limited {
+				t.Fatalf("%d operations: OK = %v and Limited = %v, want %v and %v", len(tc.h), r.OK, r.Limited, tc.ok, tc.limited)
+			}
+		})
+	}
+}
+
+// TestCheckAnUndecidedPartitionHidesNoViolation: one partition is too long to
+// decide and another holds a violation. The violation settles the history
+// whichever of the two is checked first, and a caller that reads Limited as
+// "no counterexample" must not be told so.
+func TestCheckAnUndecidedPartitionHidesNoViolation(t *testing.T) {
+	m := regModel()
+	m.Partition = func(o Op) string { return strconv.Itoa(o.Client) }
+	long := func(client, lastRead int) []Op {
+		h := make([]Op, 0, maxOps+1)
+		for i := range maxOps + 1 {
+			at := int64(2*i + 1)
+			h = append(h, op(client, "write", 1, nil, at, at+1))
+		}
+		h[0] = op(client, "read", 0, lastRead, 1, 2)
+		return h
+	}
+	bad := op(1, "read", 0, 99, 1, 2)
+	for _, tc := range []struct {
+		name string
+		h    []Op
+	}{
+		{"behind one that passed as far as it was checked", append(long(0, 0), bad)},
+		{"behind one that failed as far as it was checked", append(long(0, 5), bad)},
+		{"ahead of one", append(long(2, 0), bad)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Check(m, tc.h, 0)
+			if r.OK || r.Limited || r.Partition != "1" {
+				t.Fatalf("OK = %v, Limited = %v, Partition = %q, want a conclusive violation in partition 1", r.OK, r.Limited, r.Partition)
+			}
+		})
+	}
+	if r := Check(m, long(0, 5), 0); r.OK || !r.Limited || r.Partition != "0" {
+		t.Fatalf("a failure of a history too long to decide: %+v, want it Limited", r)
+	}
+}

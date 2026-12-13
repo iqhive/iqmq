@@ -72,7 +72,8 @@ type Model[S any] struct {
 
 // Result is the outcome of a check.
 type Result struct {
-	// OK reports whether a linearization was found for every partition.
+	// OK reports whether a linearization was found for every partition. It
+	// proves nothing either way when Limited is set.
 	OK bool
 	// Witness is the linearization found for the first partition that has
 	// one when OK, and the longest prefix explored otherwise. It is a
@@ -80,8 +81,12 @@ type Result struct {
 	Witness []Op
 	// Explored counts the model steps the search took.
 	Explored int
-	// Limited reports that the search hit the step limit before it could
-	// decide, which makes OK inconclusive rather than a proof.
+	// Limited reports that OK is inconclusive either way, rather than a
+	// proof. A partition's search reached the step limit before it could
+	// decide, or the partition has more than 62 operations, of which Check
+	// looks at the first 62 recorded. A partition that was decided and is not
+	// linearizable settles the whole history, so Limited is false then,
+	// whatever happened to the others.
 	Limited bool
 	// Partition names the partition the witness or the failure belongs to.
 	Partition string
@@ -89,26 +94,42 @@ type Result struct {
 
 // Check reports whether h is linearizable with respect to m. limit bounds the
 // number of model steps per partition; a non-positive limit means 1e6.
+//
+// A partition of more than 62 operations is only checked in part, and the
+// Result is then Limited. Split the history with Model.Partition, or record a
+// shorter one, to have it decided.
 func Check[S any](m Model[S], h []Op, limit int) Result {
 	if limit <= 0 {
 		limit = 1 << 20
 	}
 	parts := partition(m, h)
 	out := Result{OK: true}
+	// undecided is the first partition the search found no linearization for
+	// and could not refute either. A later partition may still be refuted.
+	var undecided *Result
 	for _, name := range sortedKeys(parts) {
 		ops := parts[name]
 		r := checkOne(m, name, ops, limit)
 		out.Explored += r.Explored
 		out.Limited = out.Limited || r.Limited
-		if !r.OK {
+		if !r.OK && !r.Limited {
 			r.Explored = out.Explored
-			r.Limited = out.Limited
 			return r
+		}
+		if !r.OK {
+			if undecided == nil {
+				undecided = &r
+			}
+			continue
 		}
 		if len(r.Witness) > len(out.Witness) {
 			out.Witness = r.Witness
 			out.Partition = name
 		}
+	}
+	if undecided != nil {
+		undecided.Explored = out.Explored
+		return *undecided
 	}
 	return out
 }
@@ -152,9 +173,12 @@ func checkOne[S any](m Model[S], name string, ops []Op, limit int) Result {
 	if len(ops) == 0 {
 		return Result{OK: true, Partition: name}
 	}
-	if len(ops) > maxOps {
-		// The bitmask memo needs one bit per operation; a longer history is
-		// checked in prefix, which is still a sound refutation.
+	cut := len(ops) > maxOps
+	if cut {
+		// The bitmask memo needs one bit per operation, so a longer history
+		// is checked in prefix. That decides nothing: a violation may follow
+		// the prefix, and an operation in it may have seen the effect of a
+		// concurrent one that was cut.
 		ops = ops[:maxOps]
 	}
 	sorted := byStart(ops)
@@ -165,7 +189,7 @@ func checkOne[S any](m Model[S], name string, ops []Op, limit int) Result {
 		limit:   limit,
 	}
 	ok := search(m, head, m.Init(name), 0, sr)
-	res := Result{OK: ok, Explored: sr.steps, Partition: name, Limited: sr.steps >= limit}
+	res := Result{OK: ok, Explored: sr.steps, Partition: name, Limited: cut || sr.steps >= limit}
 	if ok {
 		res.Witness = append([]Op(nil), sr.witness...)
 	} else {
