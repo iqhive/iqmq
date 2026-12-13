@@ -11,6 +11,7 @@
 # first), but the script is the obvious thing to reach for when one module's
 # gate is red, and it answered a different question than the one asked.
 set -euo pipefail
+script="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lint.sh"
 if [ "$#" -gt 1 ]; then
   echo "usage: $0 [MODULE_DIR]" >&2
   exit 2
@@ -30,4 +31,17 @@ fi
 # agents run `make ci` at once, so that turned every concurrent lint into a
 # failed increment gate -- three modules of one run, with nothing wrong in any
 # of them. The flag makes the runners queue on the lock.
-exec golangci-lint run --allow-parallel-runners ./...
+st=0
+golangci-lint run --allow-parallel-runners ./... || st=$?
+# Another release of the linter reports other things, so a red module here can
+# be green in CI and the reverse: v2.16.0 reports five InsecureSkipVerify
+# assignments that v2.15.0 does not. ci.yml is the one place the version CI
+# uses is written.
+if [ "$st" -ne 0 ]; then
+  want="$(sed -n 's/^ *version: \(v2\.[0-9.]*\)$/\1/p' "$(dirname "$script")/../.github/workflows/ci.yml")"
+  have="v$(golangci-lint version --short 2>/dev/null || true)"
+  if [ -n "$want" ] && [ "$have" != "$want" ]; then
+    echo "$0: this is golangci-lint $have and CI runs $want, so CI may not report the same" >&2
+  fi
+fi
+exit "$st"
