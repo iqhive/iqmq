@@ -2,6 +2,7 @@ package snssqs_test
 
 import (
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -37,6 +38,47 @@ func readFailed(status int, cause error) error {
 			Err:      &smithy.DeserializationError{Err: fmt.Errorf("failed to decode response body, %w", cause)},
 		},
 	}}
+}
+
+// undecodedUnmarked is undecoded as service/sns v1.48.2 and later return it for
+// a success: the decoder's error as it is, with no smithy.DeserializationError
+// around it.
+func undecodedUnmarked(op string, cause error) error {
+	return &smithy.OperationError{ServiceID: "SNS", OperationName: op, Err: &awshttp.ResponseError{
+		ResponseError: &smithyhttp.ResponseError{
+			Response: &smithyhttp.Response{Response: &http.Response{StatusCode: http.StatusOK}},
+			Err:      cause,
+		},
+	}}
+}
+
+// TestASuccessTheSDKCannotDecodeIsAmbiguousWhateverTheSDKCallsIt: the rule for
+// an undecodable answer looked for smithy.DeserializationError, which the SDK
+// stopped putting around a success it could not decode, so with a newer SDK a
+// publication SNS had accepted and fanned out was a definite failure again,
+// and a caller that repeated it sent every subscribed queue a second copy. A
+// success that carries an error the service wrote was decoded, and keeps the
+// answer it had.
+func TestASuccessTheSDKCannotDecodeIsAmbiguousWhateverTheSDKCallsIt(t *testing.T) {
+	h := open(t)
+	tp := topic(t, "unmarked")
+	h.provision(tp, "a")
+	cutShort := &xml.SyntaxError{Msg: "unexpected EOF", Line: 1}
+	h.sns.Fault(snsfake.Fault{Op: "Publish", Err: undecodedUnmarked("Publish", cutShort), Count: 1})
+	err := h.client.Publish(t.Context(), tp, &mq.Message{Body: []byte("once")})
+	if !mq.IsAmbiguous(err) || mq.CodeOf(err) != mq.CodeUnavailable {
+		t.Errorf("Publish answered with a success the SDK could not decode = %v (code %v, ambiguous %v), want an "+
+			"ambiguous CodeUnavailable: SNS accepted it", err, mq.CodeOf(err), mq.IsAmbiguous(err))
+	}
+	if err := sns.MapForTest(h.back, mq.OpAdmin, undecodedUnmarked("CreateTopic", cutShort)); mq.CodeOf(err) != mq.CodeUnavailable || !mq.IsRetryable(err) {
+		t.Errorf("CreateTopic answered the same way = %v (code %v, retryable %v), want a retryable CodeUnavailable",
+			err, mq.CodeOf(err), mq.IsRetryable(err))
+	}
+	written := undecodedUnmarked("Publish", &smithy.GenericAPIError{Code: "SomethingNew", Message: "synthetic"})
+	if err := sns.MapNetForTest(h.back, mq.OpPublish, written, true); mq.CodeOf(err) != mq.CodeUnknown || mq.IsAmbiguous(err) {
+		t.Errorf("a success carrying an error the service wrote = %v (code %v, ambiguous %v), want the definite CodeUnknown it was",
+			err, mq.CodeOf(err), mq.IsAmbiguous(err))
+	}
 }
 
 // readTimedOut is a read deadline passing on the connection, a timeout that

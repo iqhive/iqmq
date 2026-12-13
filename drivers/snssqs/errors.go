@@ -279,8 +279,14 @@ func throttled(err error) bool {
 // because a repeat can get past them; a 501 or a 505 is a refusal of the
 // request's form, and an undecodable 4xx page is the refusal of something in
 // front of SNS, so both are left as they were. It is the last rule of each
-// set, so it decides only an answer no code rule recognised. It is
-// drivers/sqs's, copied.
+// set, so it decides only an answer no code rule recognised.
+//
+// A success is told by what it is not: an error the service wrote. The SDK
+// marked one it could not decode with smithy.DeserializationError until
+// service/sns v1.48.2, whose query protocol returns the XML error as it is, so
+// a rule that looked for the mark reported a publication SNS had accepted as a
+// definite failure. drivers/sqs has the same rule and looks for the mark,
+// which the JSON protocol SQS uses still sets.
 //
 // A body read that a transport failure ended is left to
 // driverkit.ClassifyNet, which owned it before this rule: the caller's
@@ -301,8 +307,8 @@ func undecodedReply(err error) bool {
 		status == http.StatusServiceUnavailable, status == http.StatusGatewayTimeout:
 		return true
 	case status >= 200 && status < 300:
-		_, undecodable := errors.AsType[*smithy.DeserializationError](err)
-		return undecodable
+		_, decoded := errors.AsType[smithy.APIError](err)
+		return !decoded
 	}
 	return false
 }
