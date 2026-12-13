@@ -184,7 +184,10 @@ type sink struct {
 	// distinction is the whole design.
 	repairCause atomic.Pointer[repairFailure]
 
-	closed    chan struct{}
+	closed chan struct{}
+	// dropped is closed once [sink.Close] has given its channel up, which is
+	// when the loop stops reading it ([sink.readOut]).
+	dropped   chan struct{}
 	closeOnce sync.Once
 	wg        sync.WaitGroup
 }
@@ -286,6 +289,7 @@ func (b *Backend) newSink(ctx context.Context, cfg mq.SinkConfig, n rabbit.Names
 		waiting:    make(map[uint64]*pending, strategy.Window()),
 		progress:   make(chan struct{}),
 		closed:     make(chan struct{}),
+		dropped:    make(chan struct{}),
 	}
 	if err := s.attach(ctx); err != nil {
 		return nil, err
@@ -483,6 +487,38 @@ func (s *sink) loop(gen uint64, confirms <-chan amqp.Confirmation, returns <-cha
 			s.onChannelLost(gen, reasonOf(aerr))
 			return
 		case <-s.closed:
+			s.readOut(gen, confirms, returns)
+			return
+		}
+	}
+}
+
+// readOut goes on reading a closing sink's confirms and returns until its
+// channel has closed. It applies them as the loop does: [sink.Close] resolves
+// what is left as ambiguous a moment after it wakes the loop, and a publication
+// whose confirm came before that is stored. After that they name nothing.
+//
+// The library hands each one over from the connection's reader goroutine and
+// waits five seconds for somebody to take it. With the loop gone, a publisher
+// closed while other goroutines published on it held that reader for five
+// seconds per confirm past the buffer, and every channel of the client and the
+// close itself waited behind it.
+func (s *sink) readOut(gen uint64, confirms <-chan amqp.Confirmation, returns <-chan amqp.Return) {
+	for {
+		select {
+		case c, ok := <-confirms:
+			if !ok {
+				confirms = nil
+				continue
+			}
+			s.confirmTag(gen, c.DeliveryTag, c.Ack)
+		case r, ok := <-returns:
+			if !ok {
+				returns = nil
+				continue
+			}
+			s.onReturn(gen, &r)
+		case <-s.dropped:
 			return
 		}
 	}
@@ -1729,6 +1765,7 @@ func (s *sink) Close() error {
 				first = s.b.errs.Map(mq.OpClose, s.topic, "", err)
 			}
 		}
+		close(s.dropped)
 		s.wg.Wait()
 		s.b.forget(s, nil)
 	})

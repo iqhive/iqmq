@@ -118,9 +118,52 @@ func receiveWithinBound(t *testing.T, c <-chan error) error {
 	}
 }
 
-// TestClosingAHandleUnderWritesKeepsTheConnectionOnABroker closes consumers
-// while other goroutines write on their channels: moves of undecodable
-// deliveries, delayed nacks and acknowledgements. The
+// TestAPublisherClosedWithConfirmsToComeReadsThem: the library hands each confirm
+// over from the connection's reader, and waits for somebody to take it. A
+// publisher's loop stopped reading as its close began, so confirms arriving
+// before the channel had closed held the reader, and every channel of the client
+// and the close itself waited five seconds for each one past the buffer.
+func TestAPublisherClosedWithConfirmsToComeReadsThem(t *testing.T) {
+	// The library gives a notification nobody takes up after 5 s.
+	broker, cl := openFakeWith(t, rabbitfake.Config{NotifyTimeout: time.Second}, declaring)
+	_, pub := startedEnvelopeConsumer(t, cl)
+	ch := publisherChannel(t, broker)
+	before := ch.Published()
+	ch.SetConfirmScript(rabbitfake.ConfirmScript{Style: rabbitfake.ConfirmManual})
+	const n = 16
+	for range n {
+		go func() { _ = pub.Publish(context.Background(), &mq.Message{Body: []byte("unconfirmed")}) }()
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(ch.PendingConfirms()) == n })
+	// One more publish, stopped between its frames, keeps the close from
+	// closing the channel until the confirms are on their way.
+	reached, release := ch.SplitNextPublish()
+	defer release()
+	go func() { _ = pub.Publish(context.Background(), &mq.Message{Body: []byte("last")}) }()
+	<-reached
+	closed := make(chan error, 1)
+	go func() { closed <- pub.Close() }()
+	waitFor(t, 5*time.Second, func() bool { return rq.ClosingSinksForTest(backendOf(t, cl)) == 1 })
+	acked := make(chan struct{})
+	go func() {
+		defer close(acked)
+		ch.AckPublicationsThrough(before + n)
+	}()
+	// The reader is at the confirms, or through them.
+	select {
+	case <-acked:
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	if err := receiveWithinBound(t, closed); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	<-acked
+}
+
+// TestClosingAHandleUnderWritesKeepsTheConnectionOnABroker closes consumers and
+// publishers while other goroutines write on their channels: moves of
+// undecodable deliveries, delayed nacks, acknowledgements and publications. The
 // client library writes a publish as several frames, and a cancel or a close
 // between them, or a frame after the close, is a connection exception, 505 or
 // 504, that took every publisher and consumer of the client down. On RabbitMQ
@@ -184,6 +227,24 @@ func TestClosingAHandleUnderWritesKeepsTheConnectionOnABroker(t *testing.T) {
 		}},
 		{"delayed nacks", good(prefetch), received(func(d *mq.Delivery) { _ = d.Nack(mq.NackDelay(time.Second)) })},
 		{"acknowledgements", good(prefetch), received(func(d *mq.Delivery) { _ = d.Ack() })},
+		{"publications", good(0), func(t *testing.T, cl *mq.Client) {
+			pub, err := cl.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders", Metadata: mq.MetadataPortableEnvelope})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			var wg sync.WaitGroup
+			for range 16 {
+				wg.Go(func() {
+					for ctx.Err() == nil && pub.Publish(ctx, &mq.Message{Body: []byte("good")}) == nil {
+					}
+				})
+			}
+			time.Sleep(10 * time.Millisecond)
+			_ = pub.Close()
+			cancel()
+			wg.Wait()
+		}},
 	} {
 		for _, kind := range []rq.QueueType{rq.QueueClassic, rq.QueueQuorum} {
 			t.Run(tc.name+"/"+kind.String(), func(t *testing.T) {
