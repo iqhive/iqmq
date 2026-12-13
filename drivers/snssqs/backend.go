@@ -75,9 +75,12 @@ type Backend struct {
 	arns map[string]string
 	subs map[string]resolvedSub
 	// owed maps the name of each queue this backend created and has not
-	// yet seen carry an access policy to that queue's CreatedTimestamp
-	// ([Backend.locate]). The creation and the policy write are two calls,
-	// and a retry after a failed write finds the queue there.
+	// yet seen carry an access policy to that queue's CreatedTimestamp, or
+	// to unsureQueue when it cannot tell whether the queue of that name is
+	// its own ([Backend.locate]). The creation and the policy write are two
+	// calls, and a retry after a failure finds the queue there. An entry
+	// ends when its queue has a policy or is seen to have been replaced, or
+	// when the subscription is deleted here.
 	owed   map[string]string
 	srcs   map[*source]struct{}
 	sinks  map[*sink]struct{}

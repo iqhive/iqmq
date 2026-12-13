@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	snstypes "github.com/aws/aws-sdk-go-v2/service/sns/types"
 	awssqs "github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/aws/smithy-go"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/drivers/sqs"
@@ -100,8 +102,19 @@ func (b *Backend) subscription(ctx context.Context, topic, sub string, create bo
 		return resolvedSub{}, err
 	}
 	if !out.subCreated && !out.queueCreated && !out.policyChecked && !b.cfg.NoQueuePolicy {
-		if err := b.allowTopic(ctx, out.QueueURL, out.QueueARN, out.TopicARN, false); err != nil {
+		owed := b.owedPolicy(out.QueueName)
+		has, err := b.allowTopic(ctx, out.QueueURL, out.QueueARN, out.TopicARN, false)
+		switch {
+		case err != nil:
 			return resolvedSub{}, err
+		case has:
+			b.forgivePolicy(out.QueueName, owed)
+		case owed == unsureQueue:
+			return resolvedSub{}, errQueueUnsure
+		case owed != "":
+			// The queue this backend created, whose policy write failed. A
+			// call that may create has written it by now ([Backend.locate]).
+			return resolvedSub{}, errQueuePolicyOwed
 		}
 	}
 	b.mu.Lock()
@@ -138,25 +151,37 @@ func (b *Backend) locate(ctx context.Context, topic, sub string, create bool) (r
 	if err != nil {
 		return resolvedSub{}, err
 	}
-	if queueCreated && !b.cfg.NoQueuePolicy {
-		b.owePolicy(name, unknownCreation)
+	owed := b.owedPolicy(name)
+	var arn, createdAt string
+	if queueCreated {
+		arn, createdAt, err = b.newQueueARN(ctx, url)
+	} else {
+		arn, createdAt, err = b.queueARN(ctx, url)
 	}
-	arn, createdAt, err := b.queueARN(ctx, url)
 	if missingQueue(err) {
 		// The queue has gone since the lookup, deleted by hand. It is the
 		// same answer as a lookup that finds no queue, and not a
 		// CodeUnknown. A queue this call created and that is gone is owed
 		// nothing.
 		if queueCreated {
-			b.forgivePolicy(name)
+			b.forgivePolicy(name, owed)
 		}
 		return resolvedSub{}, errNoQueue
+	}
+	if queueCreated && !b.cfg.NoQueuePolicy {
+		owed = createdAt
+		if err != nil || createdAt == "" {
+			owed = unsureQueue
+		}
+		b.owePolicy(name, owed)
 	}
 	if err != nil {
 		return resolvedSub{}, err
 	}
-	if queueCreated && !b.cfg.NoQueuePolicy {
-		b.owePolicy(name, createdAt)
+	if owed != "" && owed != unsureQueue && owed != createdAt {
+		// The queue this backend created has been replaced by another.
+		b.forgivePolicy(name, owed)
+		owed = ""
 	}
 	topicARN, err := b.topicARN(ctx, topic, create, !create)
 	if err != nil {
@@ -176,14 +201,14 @@ func (b *Backend) locate(ctx context.Context, topic, sub string, create bool) (r
 		// subscription, because every resolution that may create can
 		// recreate the queue, TypedAdmin's under AutoCreate among them, and
 		// the next one finds the queue there and writes nothing. A call that
-		// may not create writes nothing, and the queue must still be the
-		// one this backend created: one deleted and created again by hand
-		// since has another CreatedTimestamp, and is left as it is.
-		if create && !b.cfg.NoQueuePolicy && b.owesPolicy(name, createdAt) {
-			if err := b.allowTopic(ctx, url, arn, topicARN, true); err != nil {
+		// may not create writes nothing, and nothing is written on a queue
+		// found by a later call unless its CreatedTimestamp is the one this
+		// backend read from the queue it created.
+		if create && !b.cfg.NoQueuePolicy && (queueCreated || owed != "" && owed == createdAt) {
+			if _, err := b.allowTopic(ctx, url, arn, topicARN, true); err != nil {
 				return resolvedSub{}, err
 			}
-			b.forgivePolicy(name)
+			b.forgivePolicy(name, owed)
 			out.policyChecked = true
 		}
 	case !create:
@@ -193,41 +218,48 @@ func (b *Backend) locate(ctx context.Context, topic, sub string, create bool) (r
 		if err != nil {
 			return resolvedSub{}, err
 		}
-		b.forgivePolicy(name)
+		b.forgivePolicy(name, owed)
 		out.ARN, out.subCreated = created, true
 	}
 	return out, nil
 }
 
-// unknownCreation is the CreatedTimestamp of a queue this backend has created
-// and not yet read the attributes of. It matches any queue of that name: when
-// that read fails (a throttle, say), a queue deleted and created again by hand
-// before the retry cannot be told from the one this backend created.
-const unknownCreation = "\x00"
+// unsureQueue stands in [Backend.owed] for the CreatedTimestamp of a queue this
+// backend asked for and did not read one from: its creation failed in a way
+// that may have created it, or the read of its attributes failed or reported
+// none. The queue a later call finds under the name may be that one or
+// somebody else's, so while its SNS subscription exists no policy is written
+// on it. (Creating the subscription writes one on any queue that has none.) A
+// subscription whose queue is in that state and has no policy is refused with
+// errQueueUnsure rather than answered nil, because on a real account it
+// receives nothing.
+const unsureQueue = "\x00"
+
+// owedPolicy is what is owed to the queue named name: the CreatedTimestamp of
+// the queue this backend created, unsureQueue, or "" for nothing.
+func (b *Backend) owedPolicy(name string) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.owed[name]
+}
 
 // owePolicy records that this backend created the queue named name, whose
-// CreatedTimestamp is created, and still owes it the access policy.
+// CreatedTimestamp is created, and still owes it the access policy, or with
+// unsureQueue that it may have.
 func (b *Backend) owePolicy(name, created string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.owed[name] = created
 }
 
-// forgivePolicy records that the queue named name is owed no policy.
-func (b *Backend) forgivePolicy(name string) {
+// forgivePolicy ends what was owed to the queue named name, as its caller read
+// it ([Backend.owedPolicy]). What another call has recorded since stays.
+func (b *Backend) forgivePolicy(name, owed string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	delete(b.owed, name)
-}
-
-// owesPolicy reports whether this backend created the queue named name, whose
-// CreatedTimestamp is now created, and has not yet seen it carry an access
-// policy.
-func (b *Backend) owesPolicy(name, created string) bool {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	owed, ok := b.owed[name]
-	return ok && (owed == created || owed == unknownCreation)
+	if b.owed[name] == owed {
+		delete(b.owed, name)
+	}
 }
 
 // queueName is the queue a (topic, subscription) pair names, without any I/O.
@@ -270,10 +302,36 @@ func (b *Backend) queueURL(ctx context.Context, name string, create bool) (strin
 		return "", false, err
 	}
 	if err := inner.EnsureTopic(ctx, mq.TopicSpec{Name: name}); err != nil {
+		if !b.cfg.NoQueuePolicy && mayHaveCreated(err) {
+			b.owePolicy(name, unsureQueue)
+		}
 		return "", false, err
 	}
 	url, err = b.inner.QueueURL(ctx, name)
 	return url, err == nil, err
+}
+
+// mayHaveCreated reports whether a creation that failed with err, as the inner
+// driver maps it, may have created the queue. It is every failure but a
+// refusal, a throttle and a dial that failed included, because the SDK repeats
+// the request and returns the last attempt's failure alone. A refusal on a
+// repeat can therefore hide an attempt that was applied, and is taken for a
+// refusal all the same: docs/drivers/snssqs.md lists what follows. Nothing is
+// written on the strength of any of it ([unsureQueue]).
+//
+// A failure of another operation is the inner driver looking for the
+// dead-letter queue, before it has asked for this one. (Creating that queue is
+// a CreateQueue too, and one that fails is taken for this queue's.)
+func mayHaveCreated(err error) bool {
+	if op, ok := errors.AsType[*smithy.OperationError](err); ok && op.Operation() != "CreateQueue" {
+		return false
+	}
+	switch mq.CodeOf(err) {
+	case mq.CodeUnknown, mq.CodeUnavailable, mq.CodeThrottled, mq.CodeCanceled, mq.CodeDeadlineExceeded:
+		return true
+	default:
+		return false
+	}
 }
 
 // lookupQueue is the queue's URL, and errNoQueue for a queue that does not
@@ -371,6 +429,35 @@ func (b *Backend) findSubscription(ctx context.Context, topicARN, queueARN strin
 	}
 }
 
+// newQueueARN is [Backend.queueARN] for a queue this call has just created.
+//
+// The service asks a caller to wait at least a second after CreateQueue before
+// it uses the queue, and answers QueueDoesNotExist meanwhile. Taken for a
+// queue deleted by hand, that answer failed the call as NotFound and ended the
+// policy owed to the queue, so the retry found it there and left it without
+// one. This read is also the one that tells the queue from another of its name
+// later. So a read that says the queue does not exist, or that fails in a way
+// a repeat can mend, is repeated for newQueueWait before its answer stands.
+func (b *Backend) newQueueARN(ctx context.Context, url string) (arn, created string, err error) {
+	end := time.Now().Add(newQueueWait)
+	for {
+		arn, created, err = b.queueARN(ctx, url)
+		again := missingQueue(err) || mq.IsRetryable(b.errs.Map(mq.OpAdmin, "", "", err))
+		if err == nil || !again || time.Now().After(end) {
+			return arn, created, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", "", ctx.Err()
+		case <-time.After(newQueueWait / 10):
+		}
+	}
+}
+
+// newQueueWait is how long a queue just created is given to appear: twice the
+// second the service asks for.
+const newQueueWait = 2 * time.Second
+
 // subscriptionARN reports whether a SubscriptionArn field holds an ARN.
 //
 // For a subscription the endpoint has not confirmed the service puts a
@@ -394,7 +481,7 @@ func subscriptionARN(s string) bool { return strings.HasPrefix(s, arnPrefix) }
 // the narrow version.
 func (b *Backend) createSubscription(ctx context.Context, topicARN, queueARN, queueURL, sub string) (string, error) {
 	if !b.cfg.NoQueuePolicy {
-		if err := b.allowTopic(ctx, queueURL, queueARN, topicARN, true); err != nil {
+		if _, err := b.allowTopic(ctx, queueURL, queueARN, topicARN, true); err != nil {
 			return "", err
 		}
 	}
@@ -471,18 +558,18 @@ func (b *Backend) checkRawDelivery(ctx context.Context, subARN, queueARN string)
 // write failed. A queue that has a policy is refused when the policy has no
 // grant for the topic, whatever write says (one this driver cannot read is not
 // refused), and a queue without one that this backend did not create is left
-// as it is.
+// as it is. has reports whether the queue has a policy on return.
 //
 // The policy is built with encoding/json rather than by string concatenation:
 // both ARNs come from outside this process, and a quote in one of them would
 // otherwise produce a policy document that means something else.
-func (b *Backend) allowTopic(ctx context.Context, queueURL, queueARN, topicARN string, write bool) error {
+func (b *Backend) allowTopic(ctx context.Context, queueURL, queueARN, topicARN string, write bool) (has bool, err error) {
 	out, err := b.queues.GetQueueAttributes(ctx, &awssqs.GetQueueAttributesInput{
 		QueueUrl:       aws.String(queueURL),
 		AttributeNames: []sqstypes.QueueAttributeName{sqstypes.QueueAttributeNamePolicy},
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if existing := strings.TrimSpace(out.Attributes[string(sqstypes.QueueAttributeNamePolicy)]); existing != "" {
 		// A queue that already carries a policy is a queue somebody
@@ -491,12 +578,12 @@ func (b *Backend) allowTopic(ctx context.Context, queueURL, queueARN, topicARN s
 		// alone and the subscription made anyway, which is a subscription
 		// that silently receives nothing.
 		if allows, read := policyAllows(existing, queueARN, topicARN); read && !allows {
-			return errQueuePolicyDenies
+			return true, errQueuePolicyDenies
 		}
-		return nil
+		return true, nil
 	}
 	if !write {
-		return nil
+		return false, nil
 	}
 	doc, err := json.Marshal(queuePolicy{
 		Version: "2012-10-17",
@@ -510,13 +597,13 @@ func (b *Backend) allowTopic(ctx context.Context, queueURL, queueARN, topicARN s
 		}},
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = b.queues.SetQueueAttributes(ctx, &awssqs.SetQueueAttributesInput{
 		QueueUrl:   aws.String(queueURL),
 		Attributes: map[string]string{string(sqstypes.QueueAttributeNamePolicy): string(doc)},
 	})
-	return err
+	return err == nil, err
 }
 
 // The shape of the SQS access policy this driver writes.
@@ -920,6 +1007,10 @@ var (
 		"iqmq/snssqs: the SNS subscription delivers to a different queue from the one this subscription maps to")
 	errPendingSubscription = errcode.New(errcode.Conflict,
 		"iqmq/snssqs: the SNS subscription is pending confirmation, so nothing is delivered through it yet")
+	errQueueUnsure = errcode.New(errcode.InvalidConfig,
+		"iqmq/snssqs: the queue has no access policy, so on a real account the subscription receives nothing, and the driver will not write one: an earlier call that may have asked SQS to create this queue failed before it could tell whether this queue is the one it asked for; give the queue a policy that lets sns.amazonaws.com sqs:SendMessage from this topic, or delete the queue, wait the 60 seconds SQS takes to release its name and call Admin().EnsureSubscription, or set Config.NoQueuePolicy if the deployment manages the policy itself")
+	errQueuePolicyOwed = errcode.New(errcode.InvalidConfig,
+		"iqmq/snssqs: the queue has no access policy, so on a real account the subscription receives nothing: this backend created the queue, its policy write failed, and an open with Config.AutoCreate off writes nothing; call Admin().EnsureSubscription, which writes the policy")
 	errQueuePolicyDenies = errcode.New(errcode.InvalidConfig,
 		"iqmq/snssqs: the queue already has an access policy and it has no statement allowing sns.amazonaws.com to sqs:SendMessage from this topic, so the subscription would receive nothing; the driver does not rewrite a policy it did not write, so add a statement conditioned on the topic ARN, or set Config.NoQueuePolicy if the deployment manages the policy itself")
 )

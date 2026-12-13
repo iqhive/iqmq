@@ -176,6 +176,8 @@ func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error
 		return a.b.errs.Map(mq.OpAdmin, topic, sub, err)
 	}
 	a.b.forgetSubscription(topic, sub)
+	// The queue stays, and creating the subscription again writes its policy.
+	a.b.forgivePolicy(resolved.QueueName, a.b.owedPolicy(resolved.QueueName))
 	return nil
 }
 

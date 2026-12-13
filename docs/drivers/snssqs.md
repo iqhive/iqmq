@@ -685,18 +685,52 @@ not refused; a condition value written unquoted, such as
 `"aws:SecureTransport": false`, is read as its text. The policy is written
 when the driver creates the subscription, or creates the queue of one that
 was already there (after a hand deletion), whichever call does it, a
-`TypedAdmin` call under `AutoCreate` included. When that write fails, the
-queue stays, and the next call on the same backend that may create writes the
-policy, as long as the queue's `CreatedTimestamp` shows it is the one the
-backend created (a service that reports none always matches). A new process
-does not, so retry the call that failed before a restart. A queue with no
-policy that the driver did not create is left as it is, so an emulator set up
-by hand keeps working, and on a real account such a subscription receives
-nothing. Earlier versions looked at the policy only when
-they created the subscription, so a policy replaced later was opened without a
-word and a recreated queue was left with none. `Config.NoQueuePolicy` turns the
-whole step off. Neither emulator enforces the policy, so **no test in this
-repository proves this step works.**
+`TypedAdmin` call under `AutoCreate` included. SQS asks a caller to wait a
+second before it uses a new queue, so the driver asks for one it has just
+created again for up to two seconds when SQS says it does not exist.
+
+Once the driver has read the `CreatedTimestamp` of the queue it created, it can
+tell that queue from another of the same name. If the policy write then fails,
+the next call on the same backend that may create writes it, on that queue
+only. Until then an open with `AutoCreate` off, which writes nothing, is
+refused with `CodeInvalidConfig`: call `Admin().EnsureSubscription`.
+
+If the call fails before that (no answer to `CreateQueue`, or none to the
+read), the backend cannot tell whether the queue it finds next time is the one
+it asked for or one you made. While the SNS subscription exists, it writes no
+policy on that queue, and it refuses the subscription with `CodeInvalidConfig`,
+at `EnsureSubscription` and at open, for as long as the queue has none. You
+have three ways out: give the queue a policy, set `Config.NoQueuePolicy`, or
+delete the queue, wait the 60 seconds SQS takes to release its name, and call
+`Admin().EnsureSubscription`. A service that reports no `CreatedTimestamp`
+leaves the backend in the same position after a failed write.
+
+Four cases stay silent, and on a real account the subscription then receives
+nothing:
+
+- A new process remembers none of this, so repeat a call that failed before
+  you restart.
+- A new queue that stays invisible for longer than the two seconds is taken
+  for one that was deleted.
+- The AWS SDK repeats a `CreateQueue` that was not answered, and the driver
+  sees only the last answer. If the first was applied and the repeat refused
+  (expired credentials, say), the driver takes the queue for one it did not
+  create.
+- A queue with no policy that the driver did not create is left as it is, so
+  an emulator set up by hand keeps working.
+
+The driver can write a policy on a queue you made in two cases, and only if the
+queue has none. Creating the SNS subscription writes one on whatever queue has
+the name. For a subscription that was already there, SQS can answer the driver's
+`CreateQueue` as if it had created a queue that is yours: you made it, with the
+same name and attributes, after the driver's lookup, or shortly enough before
+that the lookup did not show it yet.
+
+Earlier versions looked at the policy only when they created the subscription,
+so a policy replaced later was opened without a word and a recreated queue was
+left with none. `Config.NoQueuePolicy` turns the whole step off. Neither
+emulator enforces the policy, so **no test in this repository proves this step
+works.**
 
 **The publisher's message identifier and the consumer's are different numbers.**
 SNS's `MessageId` identifies the publication; each queue mints its own for its
