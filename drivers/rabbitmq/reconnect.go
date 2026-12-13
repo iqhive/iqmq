@@ -221,6 +221,7 @@ func (b *Backend) redial(ctx context.Context) (err error) {
 		}
 		return err
 	}
+	cn = client.Guard(cn)
 
 	// The connection's own close and its `connection.blocked` are registered
 	// as it is installed, before anything can publish on it. The supervision

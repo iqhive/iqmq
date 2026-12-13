@@ -89,6 +89,10 @@ type fakeChan struct {
 	failPublish   []error
 	failDeclare   *amqp.Error
 	hold          chan struct{}
+	// split parks the next publish between its frames, and partWritten says
+	// one is there ([ChannelHandle.SplitNextPublish]).
+	split       *splitPublish
+	partWritten bool
 	// replyAddr is the direct reply-to address the broker minted for this
 	// channel's consumer on [ReplyPseudoQueue], or "" when it has none. A
 	// request published on this channel with that name in `reply_to` carries
@@ -133,6 +137,9 @@ func (ch *fakeChan) IsClosed() bool { return ch.closed.Load() }
 // [ConnHandle.Alarm]). A channel that has already closed is answered at once,
 // as the library answers it.
 func (ch *fakeChan) Close() error {
+	if err := ch.refuseInsideSplit(); err != nil {
+		return err
+	}
 	if !ch.closed.Load() {
 		if err := ch.conn.await(nil); err != nil {
 			return err
@@ -547,6 +554,7 @@ func (ch *fakeChan) PublishWithContext(
 		return err
 	}
 	defer release()
+	ch.waitInSplit()
 	b := ch.broker()
 	b.mu.Lock()
 	if err := ch.begin(); err != nil {
@@ -875,6 +883,46 @@ func (ch *fakeChan) waitForHold(ctx context.Context) error {
 	}
 }
 
+// splitPublish is one publish a test has stopped between its frames.
+type splitPublish struct{ reached, release chan struct{} }
+
+// waitInSplit parks a publish whose method frame is written and whose header
+// and body are not, when a test asked for it.
+func (ch *fakeChan) waitInSplit() {
+	b := ch.broker()
+	b.mu.Lock()
+	split := ch.split
+	ch.split, ch.partWritten = nil, split != nil
+	b.mu.Unlock()
+	if split == nil {
+		return
+	}
+	close(split.reached)
+	select {
+	case <-split.release:
+	case <-ch.gone:
+	}
+	b.mu.Lock()
+	ch.partWritten = false
+	b.mu.Unlock()
+}
+
+// refuseInsideSplit is the broker reading a cancel or a close in the middle of a
+// publish, which ends the CONNECTION. amqp091 writes a publish's frames under a
+// lock its Cancel and its Close do not take, so nothing in it prevents that.
+func (ch *fakeChan) refuseInsideSplit() error {
+	b := ch.broker()
+	b.mu.Lock()
+	inside := ch.partWritten
+	b.mu.Unlock()
+	if !inside {
+		return nil
+	}
+	e := newError(amqp.UnexpectedFrame, "UNEXPECTED_FRAME - expected content header for class 60, got non content header frame instead")
+	ch.conn.close(e, false)
+	return e
+}
+
 // inExclusiveUse reports whether a new consumer, exclusive or not, is refused
 // by the queue's current consumers.
 func inExclusiveUse(q *queue, exclusive bool) bool {
@@ -1066,6 +1114,9 @@ func (ch *fakeChan) Cancel(consumerTag string, noWait bool) error {
 		return err
 	}
 	release()
+	if err := ch.refuseInsideSplit(); err != nil {
+		return err
+	}
 	if !noWait {
 		if err := ch.conn.await(nil); err != nil {
 			return err

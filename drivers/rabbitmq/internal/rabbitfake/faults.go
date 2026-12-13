@@ -1,6 +1,8 @@
 package rabbitfake
 
 import (
+	"sync"
+
 	amqp "github.com/rabbitmq/amqp091-go"
 )
 
@@ -296,6 +298,20 @@ func (h *ChannelHandle) HoldNextPublish() (release func()) {
 		once = true
 		close(hold)
 	}
+}
+
+// SplitNextPublish stops the next publish on this channel after its method
+// frame, with the header and the body still to write. reached is closed once one
+// is there, and release, which is idempotent, lets it go on. A cancel or a close
+// written meanwhile ends the connection with a 505, as RabbitMQ ends it.
+func (h *ChannelHandle) SplitNextPublish() (reached <-chan struct{}, release func()) {
+	s := &splitPublish{reached: make(chan struct{}), release: make(chan struct{})}
+	b := h.ch.broker()
+	b.mu.Lock()
+	h.ch.split = s
+	b.mu.Unlock()
+	var once sync.Once
+	return s.reached, func() { once.Do(func() { close(s.release) }) }
 }
 
 // CloseWith closes the channel as the BROKER would: err reaches every
