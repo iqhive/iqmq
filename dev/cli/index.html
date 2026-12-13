@@ -4608,7 +4608,9 @@ first fetch with "does not exist". Creating the subscription creates the topic's
 address too when the broker has none, so a <code>tail</code> of a misspelt topic leaves
 that address behind: <code>tail</code> removes subscriptions, not addresses. Its "created
 the subscription" line says so whenever the topic had no subscription to show
-the address was already there. A subscription you name there has to exist already. On
+the address was already there. A create that fails without the broker refusing
+it, such as one whose reply is lost or that <code>--timeout</code> cuts off, may have
+taken effect, so <code>tail</code> removes the subscription before it exits. A subscription you name there has to exist already. On
 RabbitMQ, Pub/Sub and SNS/SQS a consumer creates its subscription only when
 the DSN turns creation on (<code>declare=true</code> on RabbitMQ, <code>autocreate=true</code> on
 the others), so without it a generated subscription is refused when the

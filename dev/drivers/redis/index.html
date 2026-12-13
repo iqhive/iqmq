@@ -4765,6 +4765,20 @@ entries, and cannot expire one message out of the middle.</p>
   <code>Fetch</code> under it is ended at once by a cancellation or a close as well, and
   the read still ends when the deadline passes. The first Ctrl-C of a bounded
   <code>iqmq sub redis://...</code> (<code>--timeout</code>, <code>--idle</code>) used to wait out the block.</li>
+<li><strong>A read that is never answered is given up.</strong> Redis answers a read by the
+  end of its block, give or take a timer tick, so one still unanswered
+  <code>Config.DialTimeout</code> after that (5 s by default, and never less than 1 s) is on a connection whose far side is gone and whose near
+  side something keeps open, such as a proxy or a load balancer. <code>Fetch</code>
+  returns a retryable <code>Unavailable</code>, <code>Health</code> goes <code>Degraded</code>, and the next
+  <code>Fetch</code> reads on another connection. On go-redis the client's <code>ReadTimeout</code>
+  ends the read and the failure is reported the same way. Until then, from a
+  second after the block, the source's sweep claims nothing, so expired
+  messages go to the consumers that are fetching. Earlier versions waited for
+  the answer for good on rueidis when the <code>Fetch</code> had no deadline, with
+  <code>Health</code> <code>Ready</code> and the sweep still claiming other consumers' messages. A
+  server that stalls for longer than that bound and then goes on leaves what
+  it handed to the abandoned read pending, and the sweep brings it back an
+  <code>AckDeadline</code> later with one more attempt counted.</li>
 <li><strong>A read blocks no longer than the sweep interval.</strong> What a sweep round
   claims waits in the source's buffer until the read a <code>Fetch</code> is parked in
   returns, and nothing can wake that read short of closing its connection.
@@ -4801,7 +4815,8 @@ entries, and cannot expire one message out of the middle.</p>
   deadline, which can be shorter than the backend's (see <em>Delays</em>), though
   never more often than every 10ms on that account.</li>
 <li><strong>A round claims only for a caller that is fetching</strong>: one with a <code>Fetch</code>
-  in progress, or one that has started a <code>Fetch</code> since the previous round. On
+  in progress, or one that has started a <code>Fetch</code> since the previous round, and
+  whose read is not overdue. On
   each shard it claims no more than <code>Prefetch</code> less that shard's share of
   what the source already holds (what it holds divided by the shards, rounded
   down), since a read takes up to <code>Prefetch</code> from each shard, and never more
@@ -5395,7 +5410,7 @@ node that answered <code>NOSCRIPT</code> could stay empty. In a pipeline only th
 commands that met <code>NOSCRIPT</code> are retried: the others succeeded, and re-sending
 an <code>XADD</code> is a second copy of the message.</p>
 <p><code>Health</code> (the specification) reports <code>Connecting</code>, then <code>Ready</code>, and goes <code>Degraded</code> on
-three background failures, each of which is invisible from the caller's side:</p>
+four failures:</p>
 <ul>
 <li><strong>a reclaim sweep that failed.</strong> The sweep is the only thing that
   redelivers, so a sweep that keeps failing is a subscription that has
@@ -5406,8 +5421,12 @@ three background failures, each of which is invisible from the caller's side:</p
   a failed sweep until the source's next good one.</li>
 <li><strong>a delayed mover that failed.</strong> It is a parked redelivery that is not
   happening.</li>
+<li><strong>a <code>Fetch</code>'s read that was never answered</strong> and was given up (see
+  <a href="#consume-path">Consume path</a>). The sweep runs on another connection and
+  does not see it. It lasts until a read of that source returns, so a source
+  nobody fetches from again keeps it until it closes.</li>
 </ul>
-<p>It is <code>Ready</code> again once no open source's sweep or mover is failing: each one
+<p>It is <code>Ready</code> again once no open source's sweep, mover or read is failing: each one
 that failed has had a good round since, or its source has closed. A good round
 of one source says nothing about another's, so a source that keeps failing
 beside a healthy one keeps the backend <code>Degraded</code>, naming the latest failure
@@ -5417,11 +5436,11 @@ backend's life after a single failed round, and <code>OnReconnect</code> never f
 again. The <code>Ready</code> an open ends in is not a return and calls nothing, nor is
 the one after the <code>Degraded</code> a refused <code>SCRIPT LOAD</code> reports during the open;
 both called <code>OnReconnect</code>, once for every backend opened.</p>
-<p><code>OnReconnect</code> runs on the goroutine that brought the health back: the sweep or
-mover of the source that recovered, or the <code>Source.Close</code> that removed the
+<p><code>OnReconnect</code> runs on the goroutine that brought the health back: the sweep,
+mover or <code>Fetch</code> of the source that recovered, or the <code>Source.Close</code> that removed the
 last failing source (then nothing reconnected). Like every hook it must not
 block, and it must not close the consumer or the client: their <code>Close</code> waits
-for that sweep or mover, which is running the hook.</p>
+for what is running the hook.</p>
 <h2 id="at-least-once-window">At-least-once window<a class="headerlink" href="#at-least-once-window" title="Permanent link">&para;</a></h2>
 <p>A delivery is at-least-once between <code>XREADGROUP</code> and the guarded <code>XACK</code>.
 Inside that window:</p>
@@ -5949,6 +5968,10 @@ which is a latency spike on the publish path.</p>
   <strong><code>TestHealthStaysDegradedWhileAnySourceIsFailing</code></strong>: a sweep, a mover or an
   undecodable entry degrades health until a good round, and one failing source
   keeps it degraded beside a healthy one.</li>
+<li><strong><code>TestAReadTheServerNeverAnswersIsGivenUp</code></strong> and
+  <strong><code>TestASourceWhoseReadIsOverdueClaimsNothing</code></strong>: a <code>Fetch</code> whose connection
+  went silent returns a retryable failure that <code>Health</code> shows, and its source
+  leaves expired messages to the consumers that are fetching.</li>
 <li><strong><code>TestAdaptiveNeverDecidesFromTheBody</code></strong> (both clients) and
   <strong><code>TestTheEnvelopeMarkerTravelsWithADeadLetter</code></strong>: a native body that is a
   valid envelope is delivered as published under every pairing of strict and

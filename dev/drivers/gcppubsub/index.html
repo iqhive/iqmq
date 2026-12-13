@@ -4614,8 +4614,9 @@ Earlier versions reported the topic ID as it stands, so under a prefix
 nil, and <code>iqmq topology apply</code> reported every topic it had ensured as not
 visible. <code>Config.APITimeout</code> bounds each page of the listing, counted from
 when your loop asks for the next topic, not the whole iteration; a deadline
-on your own context still bounds the whole of it. Earlier versions gave the
-whole iteration one <code>APITimeout</code>, your loop's own work included, so a loop
+on your own context still bounds the whole of it. A page that holds only
+topics the listing leaves out has a bound of its own too. Earlier versions gave
+the whole iteration one <code>APITimeout</code>, your loop's own work included, so a loop
 that made a call per listed topic failed part-way through a large project.</p>
 <p>An identifier the service's grammar would refuse, or one over its 255
 characters, is a <strong>construction</strong> failure and not a surprise at the first
@@ -4736,10 +4737,12 @@ and the library's flush is still started, so an ended <code>Flush</code> still s
 <p>A publication made beside <code>Close</code> is published or refused with <code>ErrClosed</code>.
 <code>Close</code> waits for a publication being handed to the library, one held by
 publish flow control included, before it stops the publisher, whose <code>Stop</code>
-then publishes it; one that starts after is refused before the library sees
-it. Earlier versions could hand a publication that passed the closed check to
+then publishes it; one that starts after is refused at once, before the
+library sees it, and so is a <code>Flush</code>. Earlier versions could hand a publication that passed the closed check to
 the stopped publisher, whose "Stop has been called" answer was reported as
-<code>CodeUnknown</code>, not retryable, though nothing was sent. Both arms had it.</p>
+<code>CodeUnknown</code>, not retryable, though nothing was sent. Both arms had it. They
+also held a <code>Publish</code> or a <code>Flush</code> that arrived while <code>Close</code> waited until it
+had finished waiting, whatever the call's context said.</p>
 <p><strong>A refusal after a retried attempt is ambiguous.</strong> The client library repeats
 a publish RPC on <code>DEADLINE_EXCEEDED</code>, <code>UNAVAILABLE</code>, <code>INTERNAL</code>,
 <code>RESOURCE_EXHAUSTED</code>, <code>ABORTED</code>, <code>CANCELLED</code> and <code>UNKNOWN</code>, and the result

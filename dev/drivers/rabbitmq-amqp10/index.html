@@ -4639,6 +4639,13 @@ it goes round at broker round-trip speed, which costs CPU on both sides and,
 on a quorum queue, a replicated write per round (about 570 rounds a second,
 measured on 4.3.5). A consumer that closes while a move is on its way waits
 for it, and a client closed under one can leave one extra copy behind.</p>
+<p>The copy leaves out a <code>user-id</code> that is not the consumer's own user too, because
+RabbitMQ refuses a transfer that names anybody but the one logged in, and names
+the original producer in the <code>iqmq-amqp-origin-user-id</code> application property,
+which nothing verifies (see <a href="../amqp10/#dead-letter-queue">AMQP 1.0</a>). An
+early build of this move kept the property. One message from another user was
+then refused as unauthorised, and the consumer dropped it and every later
+message it could not decode.</p>
 <p><strong>Moving it takes publish access to the queue.</strong> A consumer whose user may
 read the queue and not write to it is refused the move. That refusal is final
 for the consumer: the delivery, and every later one it cannot decode, is
@@ -4726,6 +4733,19 @@ is withdrawn and a dead-letter <code>Nack</code> is refused.</p>
 Supplying one would make the core publish a copy itself and then reject the
 original — one more copy, one more window, and a second dead-letter mechanism
 for a broker that already has one.</p>
+<p><strong>A dead-lettered message can be dead-lettered again.</strong> RabbitMQ annotates every
+delivery with <code>x-exchange</code> and <code>x-routing-key</code>, and a message its queue
+dead-lettered with <code>x-first-death-*</code> and <code>x-last-death-*</code>. The driver hands them
+over as headers, so a copy that <code>Run</code> or a forwarder publishes carries them as
+application properties, and the next delivery has both. The header is then the
+annotation's, which is about this delivery. That holds for any application
+property with one of those names: a producer's own <code>x-exchange</code> or
+<code>x-routing-key</code> is replaced by RabbitMQ's on every delivery, and is not counted
+in <code>Stats.LossyFields</code>, so use another name. After a second dead-lettering by
+the broker the <code>x-first-death-*</code> headers are about that one. Up to v1.1.4 the delivery had each
+header twice and could not be published natively, so <code>Run</code> with
+<code>WithDeadLetter</code> over a dead-letter topic failed every time, and a quorum queue
+dropped the message at its delivery limit.</p>
 <h2 id="headers-limits">Headers &amp; limits<a class="headerlink" href="#headers-limits" title="Permanent link">&para;</a></h2>
 <p>A portable header is an <strong>AMQP application property</strong>, and that choice is
 interoperability rather than taste. RabbitMQ converts between its two protocols

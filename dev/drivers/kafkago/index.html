@@ -4506,7 +4506,8 @@ answers <code>GROUP_ID_NOT_FOUND</code> for is <code>CodeNotFound</code> naming 
 nobody made without that error, so there the figures stay unknown. This
 driver reads a group through its committed offsets alone, so a group of the
 consumer protocol (KIP-848) has its depth, and is purged and deleted, as a
-classic one is.</p>
+classic one is. A partition whose committed offset the broker could not read is
+that error from <code>Stats</code>; it used to count as a partition with no position.</p>
 <p><code>Admin.ListTopics</code> on a context that has already ended yields the context's
 error. kafka-go's transport answers from its cached metadata without asking
 the broker, and it used to list names on such a context.</p>
@@ -4759,8 +4760,12 @@ whole bound when the group has no position for a partition that stays without
 a leader. The start position is read once before the group's committed
 positions as well, so a failed read of those, a coordinator still loading when
 the bound ends among them, does not leave it unread: it is kept for the
-partitions that turn out to have no position, and not committed. A partition
-whose start position could not be read, or whose topic the client's metadata
+partitions that turn out to have no position, and not committed. An answer that
+carries an error for one partition's committed position is asked for once more,
+and one that still carries it is treated the same way for that partition alone,
+and reported through health. It used to be read as no
+position, so the consumer opened <code>Ready</code> and the start position was committed
+over the group's own. A partition whose start position could not be read, or whose topic the client's metadata
 did not hold when the consumer opened, starts at the group's start offset when
 its reader starts, which is <code>LastOffset</code> for every start but <code>StartEarliest</code>:
 a record published between the open and that moment is not delivered to it,
@@ -4925,7 +4930,11 @@ anything is written. A <em>redelivery</em> delay is the consumer's business and
 reaches it through the nack strategy: block-partition holds the record in this
 process and redelivers it after the delay, so the delay is volatile — it is
 lost if the process dies, and the record is redelivered immediately by whoever
-takes the partition. <code>FeatureDelayedRedelivery</code> is advertised only when
+takes the partition. Records of one partition held at the same time are
+redelivered as their delays end, but never ahead of an earlier record that is
+still held with the block. They used to come back in the order they were
+nacked, so a record nacked with no delay could wait out a longer delay given to
+a later one. <code>FeatureDelayedRedelivery</code> is advertised only when
 <code>Config.Nack</code> resolves to block-partition or custom.</p>
 <h2 id="dead-letter-queue">Dead-letter queue<a class="headerlink" href="#dead-letter-queue" title="Permanent link">&para;</a></h2>
 <p><code>Config.NackConfig.DeadLetterTopic</code>, and the route is iqmq's own: the driver

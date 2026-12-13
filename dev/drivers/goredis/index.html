@@ -4681,7 +4681,7 @@ driver's answer rather than guessing. Five fields in it are decisions:</p>
 </tr>
 <tr>
 <td><code>ReadTimeout</code></td>
-<td><code>max(Block, DurableTimeout) + DialTimeout</code></td>
+<td><code>max(Block, DurableTimeout) + DialTimeout</code>, and never less than <code>Block</code> + 1 s</td>
 <td>a blocking read legitimately takes the whole block, and a <code>ConfirmDurable</code> publication's <code>WAITAOF</code> up to <code>DurableTimeout</code>; with a <code>DurableTimeout</code> longer than <code>Block</code>, a call with no deadline on a connection that stopped answering waits that long too</td>
 </tr>
 <tr>
@@ -4769,6 +4769,9 @@ added with the cluster client's <code>AddHook</code> does not see them.</p>
   the server's answer up to the client's <code>ReadTimeout</code>, with no bound on a
   client you built with <code>ReadTimeout</code> -1 or -2, and a consumer's <code>Close</code>
   waits for it.</li>
+<li><strong>A cancelled open can end about half a second late.</strong> go-redis repeats a
+  dial that failed, its cancelled one included, five times 100 ms apart, and
+  the open waits for that. It used to wait for the open's timeouts.</li>
 <li><strong>A client you pass in without <code>ContextTimeoutEnabled</code> ignores deadlines.</strong>
   The driver cannot turn it on for you without changing your client.</li>
 <li><strong>A go-redis hook sees the driver's commands under a type of the driver's

@@ -4877,6 +4877,15 @@ already holding.</p>
   fetch is filling the driver's tables. <code>AllowRebalance</code> is deferred, because a
   member that forgot it would hold the group's rebalance until the
   coordinator's timeout and then be removed from the group.</li>
+<li><strong>A <code>Receive</code> ends with its context during a rebalance too.</strong> franz-go holds
+  every poll while a rebalance callback runs, whatever the poll's context does,
+  and a revocation waits up to <code>Config.RevokeWait</code> for deliveries to settle. So
+  each poll runs on a goroutine of its own, and a <code>Receive</code> whose context ends
+  leaves its poll behind. The next <code>Receive</code> waits for that poll before it
+  starts another, so a source never has more than one, and what the poll brings
+  is kept for that next <code>Receive</code>. A <code>Receive</code> used to return up to
+  <code>RevokeWait</code> late, and an application that settles on the goroutine it
+  receives on could not settle the deliveries the revocation was waiting for.</li>
 <li><strong><code>PollFetches</code>, not <code>PollRecords</code>.</strong> franz-go buffers each fetch <em>response</em>
   separately and <code>PollRecords</code> serves one at a time; a Kafka fetch returns as
   soon as one byte is available, so the first response of a burst routinely
@@ -4904,7 +4913,12 @@ no position for a partition that stays without a leader. The start position is
 read once before the group's committed positions as well, so a failed read of
 those, a coordinator still loading when the bound ends among them, does not
 leave it unread: it is kept for the partitions that turn out to have no
-position, and not committed. A partition whose start position could not be
+position, and not committed. An answer that carries an error for one
+partition's committed position is asked for once more, and one that still
+carries it is treated the same way for that partition alone, and reported
+through health. It used to be read as no position, so the
+consumer opened <code>Ready</code> and the start position was committed over the group's
+own. A partition whose start position could not be
 read, or whose topic the broker did not report when the consumer opened,
 starts at its start position as of the moment the group assigns it, which for
 <code>StartLatest</code> is the end of the log then, so a record published between the
@@ -5021,7 +5035,11 @@ redelivery. A record already handed out is not called back: one that was out
 before the nack, such as the rest of the same batch, can be handled before the
 redelivery, and one that arrived with the redelivery can be handled before the
 next attempt if the redelivery fails again. A custom plan that sets <code>Pause</code>
-gets the same block.</p>
+gets the same block. Records of one partition held at the same time are
+redelivered as their delays end, but never ahead of an earlier record that is
+still held with the block. They used to come back in the order they were
+nacked, so a record nacked with no delay could wait out a longer delay given to
+a later one.</p>
 <p>A stop ends a <code>Receive</code> that is already waiting on the broker, at once, with
 <code>CodePoisonMessage</code>, and nothing more is handed out after it: not a record a
 poll brings after the stop, not one the consumer already held. Records handed

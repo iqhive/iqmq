@@ -4532,6 +4532,12 @@ reason that is not valid UTF-8 has each invalid byte sequence replaced with
 U+FFFD first. Up to v1.1.4 it went to go-amqp as it was, which fails to encode
 the disposition inside the connection's writer: the connection closed, with
 every delivery and link on it.</p>
+<p>The condition's description carries at most 1,024 bytes of the reason, cut at a
+character boundary and ending in <code>...</code>. A disposition is a single frame, and one
+larger than the peer's max-frame-size (128 KiB by default on RabbitMQ 4 and
+Artemis) closed the connection the same way up to v1.1.4. The dead-letter copy's
+annotation carries the whole reason, because a message spans as many frames as
+it needs.</p>
 <h2 id="ordering">Ordering<a class="headerlink" href="#ordering" title="Permanent link">&para;</a></h2>
 <p>A link delivers in order. Beyond that the protocol promises nothing, and this
 core claims nothing: <code>FeatureOrderedByPartition</code> is the link's own order and
@@ -4567,7 +4573,26 @@ so a relative rule writes no delay for it at all; an absolute rule writes the
 instant as given. Naming both on one publication is refused with
 <code>CodeInvalidArgument</code> before any I/O.</p>
 <h2 id="dead-letter-queue">Dead-letter queue<a class="headerlink" href="#dead-letter-queue" title="Permanent link">&para;</a></h2>
-<p>Two shapes, and a profile picks one.</p>
+<p><code>Run</code> with <code>WithDeadLetter</code> publishes its copy through an ordinary publisher, as
+the consumer's user. On a broker that refuses another user's <code>user-id</code>
+(<code>Profile.ChecksUserID</code>, which RabbitMQ's profile sets), a copy whose <code>user-id</code>
+is not the consumer's own user names that user in the
+<code>iqmq-amqp-origin-user-id</code> header instead of the property. The driver knows its
+own user under SASL PLAIN, as <code>Config.Username</code>, which has to be the name the
+broker knows the user by. Under another mechanism, or on a connection you opened
+yourself, no copy keeps the property, because a property the broker refuses
+would cost the message. The same goes for a user with RabbitMQ's <code>impersonator</code>
+tag, who may send any <code>user-id</code>. An <code>iqmq-amqp-origin-user-id</code> that is already
+there stays as it is.</p>
+<p>Treat <code>iqmq-amqp-origin-user-id</code> as a hint. Any producer can set it and nothing
+verifies it, unlike a <code>user-id</code> RabbitMQ has accepted.</p>
+<p>Up to v1.1.4 RabbitMQ refused a copy with another user's <code>user-id</code> every time,
+and a quorum queue then dropped the message at its delivery limit, so it was in
+neither queue. A copy whose message-id or correlation-id is not UTF-8 met the
+same end. A consumer with an envelope <code>Metadata</code> mode that has to put such a
+copy in the envelope still refuses it, because the envelope has only a string
+for an ID.</p>
+<p>The driver's own dead-letter route has two shapes, and a profile picks one.</p>
 <ul>
 <li><strong><code>Profile.DeadLetterAddress</code> is nil.</strong> The broker's own policy routes a
   <code>rejected</code> delivery, which is what a queue argument or an address setting
@@ -4627,7 +4652,9 @@ that is not valid UTF-8 is refused in every mode before any I/O with
 reach go-amqp, which refuses to marshal it, and Publish failed with
 <code>CodeUnknown</code> (<code>CodeCorruptMessage</code> under <code>MetadataPortableEnvelope</code>). A
 delivery whose message-id or correlation-id is an AMQP binary is handed over
-as those bytes, so publishing it again is refused when they are not UTF-8.
+as those bytes, so publishing it again is refused when they are not UTF-8. A
+dead-letter copy <code>Run</code> publishes natively is the exception: its message-id and
+correlation-id go back to the AMQP binary they were.
 The reserved headers that stand for a string property (<code>iqmq-amqp-to</code>,
 <code>iqmq-amqp-subject</code>, <code>iqmq-amqp-reply-to-group-id</code> and <code>iqmq-causation-id</code>)
 follow the rule natively: <code>MetadataNativeStrict</code> and <code>MetadataLenientDrop</code>
@@ -4643,7 +4670,9 @@ refused. A non-iqmq consumer therefore reads such a body wrapped.</p>
 <code>iqmq-</code> prefix: <code>iqmq-amqp-to</code>, <code>-amqp-subject</code>, <code>-amqp-user-id</code>,
 <code>-amqp-absolute-expiry-time</code>, <code>-amqp-group-sequence</code>, <code>-amqp-reply-to-group-id</code>
 and <code>-amqp-first-acquirer</code>, plus <code>iqmq-causation-id</code> and <code>iqmq-key</code>, which
-the protocol has no home for. Every other name under the prefix is refused in
+the protocol has no home for, and <code>iqmq-amqp-origin-user-id</code>, the original
+producer's <code>user-id</code> on a copy another user published (see <strong>Dead-letter
+queue</strong>). Every other name under the prefix is refused in
 every metadata mode: a header the mapping does not consume would be published as
 an application property whose name claims to be iqmq's.</p>
 <p><code>Profile.AnnotationPrefix</code> decides whether a header may become a <strong>message
@@ -4692,7 +4721,10 @@ around it.</p>
 </ol>
 <p><code>Config.NoReconnect</code> leaves supervision to a caller who brought their own
 connection. A borrowed connection is never closed by the driver
-(<code>driverkit.Ownership</code>).</p>
+(<code>driverkit.Ownership</code>). Ownership is per connection: once the one you lent
+dies, the connection the driver dials in its place is the driver's own, and
+<code>Close</code> closes it. Up to v1.1.4 <code>Close</code> left that one open under
+<code>driverkit.ClientBorrowed</code>, with its goroutines and the broker's side of it.</p>
 <h2 id="at-least-once-window">At-least-once window<a class="headerlink" href="#at-least-once-window" title="Permanent link">&para;</a></h2>
 <p>A delivery is unsettled until the receiver disposes of it, and the window is the
 <strong>link's lifetime</strong> rather than a lease: there is no deadline, so
