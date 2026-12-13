@@ -1,6 +1,7 @@
 package driverkit
 
 import (
+	"reflect"
 	"sync"
 
 	mq "github.com/iqhive/iqmq"
@@ -59,25 +60,30 @@ func (h *Health) Close() { h.to(mq.HealthClosed, nil) }
 
 // to applies a transition unless the reporter is closed.
 func (h *Health) to(state mq.HealthState, err error) {
+	if h.apply(state, err) {
+		h.report()
+	}
+}
+
+// apply makes the transition and queues its report. It reports whether the
+// caller has to call report, which is when no other goroutine is reporting.
+func (h *Health) apply(state mq.HealthState, err error) bool {
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	if h.state == mq.HealthClosed {
-		h.mu.Unlock()
-		return
+		return false
 	}
 	changed := h.state != state || !sameErr(h.err, err)
 	h.state, h.err = state, err
 	if !changed || h.onChange == nil {
-		h.mu.Unlock()
-		return
+		return false
 	}
 	h.queued = append(h.queued, mq.HealthSnapshot{State: state, Err: err})
 	if h.reporting {
-		h.mu.Unlock()
-		return
+		return false
 	}
 	h.reporting = true
-	h.mu.Unlock()
-	h.report()
+	return true
 }
 
 // report calls onChange with each queued transition in turn until none is
@@ -128,4 +134,13 @@ func (h *Health) Closed() bool { return h.State() == mq.HealthClosed }
 
 // sameErr compares two errors by identity, which is all a transition needs: a
 // re-reported identical failure is not a change.
-func sameErr(a, b error) bool { return a == b } //nolint:errorlint // identity is the comparison a transition wants
+//
+// An error whose type has no identity to compare, a slice of errors for
+// example, is always a change: == panics on two of those, and did so with the
+// reporter locked.
+func sameErr(a, b error) bool {
+	if a != nil && !reflect.ValueOf(a).Comparable() {
+		return false
+	}
+	return a == b //nolint:errorlint // identity is the comparison a transition wants
+}

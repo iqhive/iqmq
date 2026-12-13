@@ -93,6 +93,64 @@ func TestHealthStateMachine(t *testing.T) {
 	}
 }
 
+// errList is an error of a type == cannot compare, as a list of errors is.
+type errList []error
+
+func (e errList) Error() string { return errors.Join(e...).Error() }
+
+// wrappedList is comparable as a type and not as a value: the interface it
+// holds carries an errList.
+type wrappedList struct{ cause error }
+
+func (w wrappedList) Error() string { return w.cause.Error() }
+
+// TestHealthTakesAnErrorThatCannotBeCompared: a driver's loop reports the same
+// failure again in the same state, with an error type that has no identity.
+// Comparing the two panicked with the reporter locked, so every later question
+// about the client's health blocked. Each report is now a change of its own,
+// while an error that can be compared is still reported once.
+func TestHealthTakesAnErrorThatCannotBeCompared(t *testing.T) {
+	down := errors.New("broker down")
+	for _, tc := range []struct {
+		name  string
+		err   error
+		calls int
+	}{
+		{"a list", errList{down}, 2},
+		{"a list inside a comparable type", wrappedList{errList{down}}, 2},
+		{"a pointer", down, 1},
+		{"a comparable value", wrappedList{down}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			h := driverkit.NewHealth(func(mq.HealthSnapshot) { calls++ })
+			for range 2 {
+				func() {
+					defer func() {
+						if v := recover(); v != nil {
+							t.Errorf("Degraded panicked: %v", v)
+						}
+					}()
+					h.Degraded(tc.err)
+				}()
+			}
+			state := make(chan mq.HealthState, 1)
+			go func() { state <- h.State() }()
+			select {
+			case got := <-state:
+				if got != mq.HealthDegraded {
+					t.Errorf("State = %v, want degraded", got)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("State is still blocked after 5s: the reporter was left locked")
+			}
+			if calls != tc.calls {
+				t.Errorf("onChange was called %d times for the error reported twice, want %d", calls, tc.calls)
+			}
+		})
+	}
+}
+
 // TestHealthReportsTransitionsInTheOrderTheyWereMade is a Close made while a
 // Ready is being reported. The hook runs outside the lock, and every
 // transition's caller used to run it for its own, so the Close was reported
