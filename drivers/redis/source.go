@@ -3,7 +3,9 @@ package redis
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -80,12 +82,13 @@ type source struct {
 	swept   atomic.Uint64
 
 	// failing has a bit set for each background loop whose last round failed
-	// (sweepFailing, moverFailing), which is what the backend's health is
-	// made from. See Backend.loopRound.
+	// (sweepFailing, moverFailing) and for a last read that was never
+	// answered (readFailing), which is what the backend's health is made
+	// from. See Backend.loopRound.
 	failing atomic.Uint32
-	// sweepErr and moverErr are each loop's latest failure. Backend.mu
-	// guards them.
-	sweepErr, moverErr loopFailure
+	// sweepErr, moverErr and readErr are the latest failure of each.
+	// Backend.mu guards them.
+	sweepErr, moverErr, readErr loopFailure
 
 	wg   sync.WaitGroup
 	stop chan struct{}
@@ -105,12 +108,14 @@ type source struct {
 	// The read a Fetch has in flight, which Close ends or waits for before
 	// its tidy-up: see read and awaitRead. readMu guards these and orders
 	// them against closed, so a read starts only while the source is open
-	// and stopLoops ends the one in flight. endRead is the read's context's
-	// cancel, nil while no read is in flight, and readDue is when a server
-	// that answers has answered it. readWaiter is set while finishClose waits
-	// for the read, and the read says it has returned through readEnded.
+	// and stopLoops ends the one in flight. readCtx is the read's context and
+	// endRead its cancel, both nil while no read is in flight, and readDue is
+	// when a server that answers has answered it. readWaiter is set while
+	// finishClose waits for the read, and the read says it has returned
+	// through readEnded.
 	readMu     sync.Mutex
-	endRead    context.CancelFunc
+	readCtx    context.Context //nolint:containedctx // it names the read in flight, for abandonRead, and is never used to make a call
+	endRead    context.CancelCauseFunc
 	readDue    time.Time
 	readWaiter bool
 	readEnded  chan struct{}
@@ -290,7 +295,11 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 			if ctx.Err() != nil {
 				return 0, ctx.Err()
 			}
-			return 0, s.b.errs.Map(mq.OpFetch, s.topic, s.group, err)
+			err = s.b.errs.Map(mq.OpFetch, s.topic, s.group, err)
+			if errors.Is(err, errReadUnanswered) {
+				s.b.loopRound(s, readFailing, err)
+			}
+			return 0, err
 		}
 		if n == 0 {
 			// Nothing arrived within the block. Looping is right: Fetch's
@@ -335,15 +344,89 @@ func nearDeadline(ctx context.Context) bool {
 // block does and Close waits for it (see awaitRead). On rueidis a deadline
 // further off than the read is hidden from it, so that the client watches
 // the context (see watchable).
-func (s *source) read(ctx context.Context) ([]streams.Delivery, error) {
-	ctx, ok := s.startRead(ctx)
+//
+// A read whose answer never comes is given up Config.DialTimeout after its
+// block, or answerWithin if that is longer, and reported as errReadUnanswered.
+// Redis ends a block at its next timer tick, so a DialTimeout shorter than
+// that, which a deployment may well set, is no bound for an answer. An answer
+// later than both is not coming: the connection has a far side
+// that is gone and a near side something keeps open, a proxy or a load
+// balancer say. rueidis puts no bound of its own on a blocking command whose
+// context has no deadline, so that one connection parked its Fetch for good
+// while Health, made from the sweep on another connection, stayed Ready. The
+// bound is the one a go-redis client the driver dials puts on the read itself
+// (its ReadTimeout), and a timeout it reports is the same failure here.
+func (s *source) read(caller context.Context) ([]streams.Delivery, error) {
+	ctx, ok := s.startRead(caller)
 	if !ok {
 		return nil, mq.ErrClosed
 	}
-	ds, scratch, err := s.cons.Read(ctx, s.b.cmder, s.scratch, nil)
+	bound := s.cons.Config().Block + max(s.b.cfg.DialTimeout, answerWithin)
+	giveUp := time.AfterFunc(bound, func() { s.abandonRead(ctx) })
+	asked := &readAsked{Commander: s.b.cmder}
+	ds, scratch, err := s.cons.Read(ctx, asked, s.scratch, nil)
+	giveUp.Stop()
 	s.scratch = scratch
+	if err != nil && !callerEnded(caller) && (context.Cause(ctx) == errReadUnanswered || timedOut(err)) { //nolint:errorlint // the cause abandonRead gave, itself
+		// The client's error is named and not wrapped: it can be the
+		// context's, and the caller ended nothing.
+		err = fmt.Errorf("%w (%s)", errReadUnanswered, err.Error())
+	}
 	s.readDone()
+	if err == nil && asked.sent {
+		s.b.loopRound(s, readFailing, nil)
+	}
 	return ds, err
+}
+
+// readAsked is the commander of one read, noting whether it sent the server an
+// XREADGROUP. A read that finds every shard held under the Stop strategy sends
+// none and succeeds, which says nothing about whether the server answers.
+type readAsked struct {
+	streams.Commander
+	sent bool
+}
+
+// Do sends cmd.
+func (c *readAsked) Do(ctx context.Context, cmd streams.Cmd) (streams.Value, error) {
+	c.sent = c.sent || cmd.Name() == "XREADGROUP"
+	return c.Commander.Do(ctx, cmd)
+}
+
+// abandonRead ends the read that runs under ctx, if it is still the one in
+// flight, because it was not answered.
+func (s *source) abandonRead(ctx context.Context) {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	if s.readCtx == ctx {
+		s.endRead(errReadUnanswered)
+	}
+}
+
+// readOverdue reports whether a read is in flight that a server that answers
+// has answered by now (see startRead).
+func (s *source) readOverdue() bool {
+	s.readMu.Lock()
+	defer s.readMu.Unlock()
+	return s.endRead != nil && time.Now().After(s.readDue)
+}
+
+// callerEnded reports whether a Fetch's own context ended its read: it has
+// ended, or its deadline is so near that the client's timer may have fired
+// just before the context's.
+func callerEnded(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && time.Until(deadline) < timerSlack
+}
+
+// timedOut reports whether err is a timeout the client itself put on a read it
+// had sent, which a dial that timed out is not.
+func timedOut(err error) bool {
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && ne.Timeout() && written(err)
 }
 
 // startRead registers a read and gives it a context Close can end, or
@@ -359,7 +442,8 @@ func (s *source) startRead(ctx context.Context) (context.Context, bool) {
 	if s.b.watchesCancel {
 		ctx = watchable(ctx, block)
 	}
-	ctx, s.endRead = context.WithCancel(ctx)
+	ctx, s.endRead = context.WithCancelCause(ctx)
+	s.readCtx = ctx
 	s.readDue = time.Now().Add(block + answerWithin)
 	return ctx, true
 }
@@ -397,13 +481,13 @@ func (noDeadline) Deadline() (time.Time, bool) { return time.Time{}, false }
 func (s *source) readDone() {
 	s.readMu.Lock()
 	end := s.endRead
-	s.endRead = nil
+	s.endRead, s.readCtx = nil, nil
 	if s.readWaiter {
 		s.readWaiter = false
 		s.readEnded <- struct{}{}
 	}
 	s.readMu.Unlock()
-	end()
+	end(nil)
 }
 
 // awaitRead waits for the read a Fetch has in flight, which stopLoops has
@@ -493,9 +577,15 @@ func (s *source) sweep(ctx context.Context, fetching bool) (int, error) {
 
 // active reports whether a Fetch is in progress or one has started since the
 // previous call, which is the sweep loop's previous round.
+//
+// A Fetch whose read is overdue does not count: it hands out nothing until
+// the read is given up (see read), so whatever a round claimed for it, and
+// whatever a round refreshed in its buffer, was kept from the consumers that
+// are fetching.
 func (s *source) active() bool {
 	seen := s.fetches.Load()
-	return s.swept.Swap(seen) != seen || s.inFetch.Load() > 0
+	started := s.swept.Swap(seen) != seen
+	return (started || s.inFetch.Load() > 0) && !s.readOverdue()
 }
 
 // probe asks the server for this source's first pending entry on each shard,
@@ -1049,7 +1139,7 @@ func (s *source) stopLoops() {
 		s.readMu.Lock()
 		s.closed.Store(true)
 		if s.endRead != nil {
-			s.endRead()
+			s.endRead(nil)
 		}
 		s.readMu.Unlock()
 		close(s.stop)

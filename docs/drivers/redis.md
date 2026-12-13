@@ -266,6 +266,20 @@ entries, and cannot expire one message out of the middle.
   `Fetch` under it is ended at once by a cancellation or a close as well, and
   the read still ends when the deadline passes. The first Ctrl-C of a bounded
   `iqmq sub redis://...` (`--timeout`, `--idle`) used to wait out the block.
+- **A read that is never answered is given up.** Redis answers a read by the
+  end of its block, give or take a timer tick, so one still unanswered
+  `Config.DialTimeout` after that (5 s by default, and never less than 1 s) is on a connection whose far side is gone and whose near
+  side something keeps open, such as a proxy or a load balancer. `Fetch`
+  returns a retryable `Unavailable`, `Health` goes `Degraded`, and the next
+  `Fetch` reads on another connection. On go-redis the client's `ReadTimeout`
+  ends the read and the failure is reported the same way. Until then, from a
+  second after the block, the source's sweep claims nothing, so expired
+  messages go to the consumers that are fetching. Earlier versions waited for
+  the answer for good on rueidis when the `Fetch` had no deadline, with
+  `Health` `Ready` and the sweep still claiming other consumers' messages. A
+  server that stalls for longer than that bound and then goes on leaves what
+  it handed to the abandoned read pending, and the sweep brings it back an
+  `AckDeadline` later with one more attempt counted.
 - **A read blocks no longer than the sweep interval.** What a sweep round
   claims waits in the source's buffer until the read a `Fetch` is parked in
   returns, and nothing can wake that read short of closing its connection.
@@ -302,7 +316,8 @@ entries, and cannot expire one message out of the middle.
   deadline, which can be shorter than the backend's (see *Delays*), though
   never more often than every 10ms on that account.
 - **A round claims only for a caller that is fetching**: one with a `Fetch`
-  in progress, or one that has started a `Fetch` since the previous round. On
+  in progress, or one that has started a `Fetch` since the previous round, and
+  whose read is not overdue. On
   each shard it claims no more than `Prefetch` less that shard's share of
   what the source already holds (what it holds divided by the shards, rounded
   down), since a read takes up to `Prefetch` from each shard, and never more
@@ -809,7 +824,7 @@ commands that met `NOSCRIPT` are retried: the others succeeded, and re-sending
 an `XADD` is a second copy of the message.
 
 `Health` (the specification) reports `Connecting`, then `Ready`, and goes `Degraded` on
-three background failures, each of which is invisible from the caller's side:
+four failures:
 
 - **a reclaim sweep that failed.** The sweep is the only thing that
   redelivers, so a sweep that keeps failing is a subscription that has
@@ -820,8 +835,12 @@ three background failures, each of which is invisible from the caller's side:
   a failed sweep until the source's next good one.
 - **a delayed mover that failed.** It is a parked redelivery that is not
   happening.
+- **a `Fetch`'s read that was never answered** and was given up (see
+  [Consume path](#consume-path)). The sweep runs on another connection and
+  does not see it. It lasts until a read of that source returns, so a source
+  nobody fetches from again keeps it until it closes.
 
-It is `Ready` again once no open source's sweep or mover is failing: each one
+It is `Ready` again once no open source's sweep, mover or read is failing: each one
 that failed has had a good round since, or its source has closed. A good round
 of one source says nothing about another's, so a source that keeps failing
 beside a healthy one keeps the backend `Degraded`, naming the latest failure
@@ -832,11 +851,11 @@ again. The `Ready` an open ends in is not a return and calls nothing, nor is
 the one after the `Degraded` a refused `SCRIPT LOAD` reports during the open;
 both called `OnReconnect`, once for every backend opened.
 
-`OnReconnect` runs on the goroutine that brought the health back: the sweep or
-mover of the source that recovered, or the `Source.Close` that removed the
+`OnReconnect` runs on the goroutine that brought the health back: the sweep,
+mover or `Fetch` of the source that recovered, or the `Source.Close` that removed the
 last failing source (then nothing reconnected). Like every hook it must not
 block, and it must not close the consumer or the client: their `Close` waits
-for that sweep or mover, which is running the hook.
+for what is running the hook.
 
 ## At-least-once window
 
@@ -1287,6 +1306,10 @@ Beyond the suite, the tests that exist because of *this* broker:
   **`TestHealthStaysDegradedWhileAnySourceIsFailing`**: a sweep, a mover or an
   undecodable entry degrades health until a good round, and one failing source
   keeps it degraded beside a healthy one.
+- **`TestAReadTheServerNeverAnswersIsGivenUp`** and
+  **`TestASourceWhoseReadIsOverdueClaimsNothing`**: a `Fetch` whose connection
+  went silent returns a retryable failure that `Health` shows, and its source
+  leaves expired messages to the consumers that are fetching.
 - **`TestAdaptiveNeverDecidesFromTheBody`** (both clients) and
   **`TestTheEnvelopeMarkerTravelsWithADeadLetter`**: a native body that is a
   valid envelope is delivered as published under every pairing of strict and

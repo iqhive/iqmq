@@ -188,6 +188,8 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(rueidis.ErrClosing), Code: mq.CodeClosed, Ambiguous: true},
 	}
 	link := []driverkit.Rule{
+		// The next read dials again (see source.read).
+		{Match: driverkit.MatchIs(errReadUnanswered), Code: mq.CodeUnavailable, Retryable: true},
 		{Match: driverkit.MatchIs(rueidis.ErrClosing), Code: mq.CodeClosed},
 		{Match: driverkit.MatchIs(rueidis.ErrNoAddr), Code: mq.CodeInvalidConfig},
 		{Match: driverkit.MatchContains("redis: client is closed"), Code: mq.CodeClosed},
@@ -411,6 +413,8 @@ var (
 		"iqmq/redis: Redis Streams has no message priority")
 	errNoDedup = errcode.New(errcode.Unsupported,
 		"iqmq/redis: Redis Streams has no publication de-duplication window")
+	errReadUnanswered = errcode.New(errcode.Unavailable,
+		"iqmq/redis: the server did not answer a blocking read within Config.DialTimeout (a second at least) of the end of its block, so the read was given up and its connection with it")
 	errNoReceipts = errcode.New(errcode.Unsupported,
 		"iqmq/redis: this driver does not advertise FeatureReceipts, so a sink must not be opened with Receipts")
 	errMetadataMode = errcode.New(errcode.InvalidConfig,

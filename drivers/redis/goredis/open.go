@@ -417,12 +417,15 @@ func UniversalOptions(cfg Config) *redis.UniversalOptions {
 	}
 	var opt *redis.UniversalOptions
 	opt = &redis.UniversalOptions{
-		Addrs:        resolved.Addrs,
-		Username:     resolved.Username,
-		Password:     resolved.Password.Reveal(),
-		DB:           resolved.DB,
-		DialTimeout:  dial,
-		ReadTimeout:  max(block, durable) + dial,
+		Addrs:       resolved.Addrs,
+		Username:    resolved.Username,
+		Password:    resolved.Password.Reveal(),
+		DB:          resolved.DB,
+		DialTimeout: dial,
+		// A second at least past the block: Redis ends it at its next timer
+		// tick, up to 100ms late, and a short DialTimeout gave an idle read
+		// no time to be answered.
+		ReadTimeout:  max(block+max(dial, time.Second), durable+dial),
 		WriteTimeout: dial,
 		MaxRetries:   -1,
 		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {

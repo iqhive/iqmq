@@ -24,14 +24,17 @@ import (
 //     source's next good one.
 //   - Degraded when the delayed mover fails, which is a parked redelivery
 //     that is not happening.
-//   - Ready again once no open source's sweep or mover is failing: each one
-//     that failed has had a good round since, or its source has closed. A
+//   - Degraded when a Fetch's read was never answered and was given up (see
+//     source.read), which the sweep does not see, because it runs on another
+//     connection. It lasts until a read of that source returns.
+//   - Ready again once no open source's sweep, mover or read is failing: each
+//     one that failed has had a good round since, or its source has closed. A
 //     good round of one source says nothing about another's, so one source
 //     failing beside a healthy one keeps the backend Degraded. Closed by
 //     Close.
 //
 // A return to Ready calls Hooks.OnReconnect on the goroutine that made it:
-// the sweep or mover of the source that recovered, or the Source.Close that
+// the sweep, mover or Fetch of the source that recovered, or the Source.Close that
 // removed the last failing source, in which case nothing reconnected. The
 // hook must not block, as every hook must not, and it must not close the
 // consumer or the client either: their Close waits for that sweep or mover,
@@ -50,10 +53,12 @@ func (b *Backend) Health() mq.HealthSnapshot { return b.health.Snapshot() }
 
 // HealthReporter is proved in backend.go's assertion block.
 
-// The bits of source.failing, one per background loop.
+// The bits of source.failing, one per background loop, and one for a Fetch's
+// last read when the server never answered it.
 const (
 	sweepFailing uint32 = 1 << iota
 	moverFailing
+	readFailing
 )
 
 // loopFailure is the latest failure of one background loop, numbered by the
@@ -66,14 +71,18 @@ type loopFailure struct {
 
 // failure is the record of s's loop that bit names. The caller holds b.mu.
 func (s *source) failure(bit uint32) *loopFailure {
-	if bit == moverFailing {
+	switch bit {
+	case moverFailing:
 		return &s.moverErr
+	case readFailing:
+		return &s.readErr
+	default:
+		return &s.sweepErr
 	}
-	return &s.sweepErr
 }
 
-// loopRound records how one round of a background loop of s went, bit naming
-// the loop, and brings the health into line.
+// loopRound records how one round of a background loop of s went, or one read
+// of its Fetch, bit naming which, and brings the health into line.
 //
 // A good round of a loop that was not failing changes nothing and returns at
 // once, so a healthy source costs one atomic load per round.
@@ -142,7 +151,7 @@ func (b *Backend) failingLoop() error {
 	var latest loopFailure
 	for s := range b.srcs {
 		failing := s.failing.Load()
-		for _, bit := range [...]uint32{sweepFailing, moverFailing} {
+		for _, bit := range [...]uint32{sweepFailing, moverFailing, readFailing} {
 			if f := *s.failure(bit); failing&bit != 0 && f.seq > latest.seq {
 				latest = f
 			}

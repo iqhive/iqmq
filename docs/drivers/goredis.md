@@ -382,7 +382,7 @@ driver's answer rather than guessing. Five fields in it are decisions:
 | Field | Value | Why |
 |---|---|---|
 | `MaxRetries` | `-1` | a retried `XADD` is a duplicate the caller is told is one publication; a cluster's redirect loop ignores it, so every command is also marked `NoRetry` |
-| `ReadTimeout` | `max(Block, DurableTimeout) + DialTimeout` | a blocking read legitimately takes the whole block, and a `ConfirmDurable` publication's `WAITAOF` up to `DurableTimeout`; with a `DurableTimeout` longer than `Block`, a call with no deadline on a connection that stopped answering waits that long too |
+| `ReadTimeout` | `max(Block, DurableTimeout) + DialTimeout`, and never less than `Block` + 1 s | a blocking read legitimately takes the whole block, and a `ConfirmDurable` publication's `WAITAOF` up to `DurableTimeout`; with a `DurableTimeout` longer than `Block`, a call with no deadline on a connection that stopped answering waits that long too |
 | `ContextTimeoutEnabled` | `true` | without it a caller's deadline never reaches the socket |
 | `PoolSize` | go-redis's default | the connection model IS what the specification measures; pinning it would measure a pool this driver invented |
 | `Dialer` | the driver's own, doing TLS with `TLSConfig` | go-redis does TLS only in the dialer it installs when none is given; `TLSConfig` comes from `TLS`, with `InsecureSkipVerify` applied to a copy |

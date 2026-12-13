@@ -197,8 +197,9 @@ type Config struct {
 	// one set that does not fit is refused there; the client that module
 	// dials is given a ReadTimeout that fits.
 	DurableTimeout time.Duration
-	// DialTimeout bounds the initial connection. Zero means
-	// DefaultDialTimeout.
+	// DialTimeout bounds the initial connection, and how long after its
+	// block a Fetch's read may go unanswered before it is given up, which
+	// is a second at least. Zero means DefaultDialTimeout.
 	DialTimeout time.Duration
 	// DeadLetterTopic and DeadLetterSuffix name where a Reject routes, and
 	// BOTH are empty by default — which means a Reject is refused with

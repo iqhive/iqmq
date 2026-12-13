@@ -510,4 +510,11 @@ func TestTheReadTimeoutClearsTheBlock(t *testing.T) {
 				"would be reported as an i/o timeout", block, opt.ReadTimeout)
 		}
 	}
+	// Redis ends a block up to 100ms late, which a DialTimeout can be
+	// shorter than.
+	opt := goredis.UniversalOptions(rd.Config{Block: 10 * time.Second, DialTimeout: 20 * time.Millisecond})
+	if opt.ReadTimeout < 11*time.Second {
+		t.Errorf("Block 10s and DialTimeout 20ms give ReadTimeout %v, want a second past the block at least: an "+
+			"idle fetch the server ends at its next timer tick would be reported as an i/o timeout", opt.ReadTimeout)
+	}
 }
