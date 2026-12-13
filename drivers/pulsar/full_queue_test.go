@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/rand"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -226,6 +227,8 @@ type queueProducer struct {
 	// which v0.21 answers with a panic (a send on its closed queue).
 	queued int
 	late   int
+	// taken is the payloads of those that took a place, in that order.
+	taken []string
 	// refusals counts the publications the queue refused for want of room,
 	// and refusedBy counts them by payload.
 	refusals  int
@@ -292,6 +295,7 @@ func (p *queueProducer) enqueue(ctx context.Context, m *pulsar.ProducerMessage, 
 	p.queue = append(p.queue, queuedSend{m: m, cb: cb})
 	p.pending++
 	p.queued++
+	p.taken = append(p.taken, string(m.Payload))
 	p.mu.Unlock()
 	select {
 	case p.wake <- struct{}{}:
@@ -370,6 +374,14 @@ func (p *queueProducer) counts() (queued, late int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.queued, p.late
+}
+
+// order is the payloads of the publications that reached the queue, in the
+// order they took their places.
+func (p *queueProducer) order() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.taken)
 }
 
 // refused is how many publications the queue has refused for want of room.
@@ -912,9 +924,9 @@ func TestARefusedPublicationKeepsItsTurn(t *testing.T) {
 			name string
 			err  error
 		}
-		order := make(chan outcome, 2)
+		done := make(chan outcome, 2)
 		publish := func(name string) {
-			order <- outcome{name, snk.Publish(context.Background(), &mq.Message{Body: []byte(name)}, nil)}
+			done <- outcome{name, snk.Publish(context.Background(), &mq.Message{Body: []byte(name)}, nil)}
 		}
 		go publish("first")
 		// The first is refused until it waits its longest between tries
@@ -929,19 +941,21 @@ func TestARefusedPublicationKeepsItsTurn(t *testing.T) {
 		go publish("second")
 		time.Sleep(10 * time.Millisecond)
 		release()
-		for _, want := range []string{"first", "second"} {
+		for range 2 {
 			select {
-			case got := <-order:
+			case got := <-done:
 				if got.err != nil {
 					t.Fatalf("round %d: the %s publication reported %v", round, got.name, got.err)
 				}
-				if got.name != want {
-					t.Fatalf("round %d: the %s publication went before the one the client had refused first, "+
-						"which waited longer", round, got.name)
-				}
 			case <-time.After(5 * time.Second):
-				t.Fatalf("round %d: the %s publication never went through", round, want)
+				t.Fatalf("round %d: a publication never went through; the queue took %q", round, prod.order())
 			}
+		}
+		// The order the queue took them in, and not the order their calls
+		// returned in: both are answered within microseconds, and either
+		// goroutine can report first.
+		if got, want := prod.order(), []string{"in flight", "first", "second"}; !slices.Equal(got, want) {
+			t.Fatalf("round %d: the queue took %q, want %q: the first was refused first and had waited longer", round, got, want)
 		}
 		if err := <-inFlight; err != nil {
 			t.Fatalf("round %d: the publication in flight reported %v", round, err)
