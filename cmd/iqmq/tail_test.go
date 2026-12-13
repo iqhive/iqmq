@@ -673,6 +673,98 @@ func TestTailCreatesItsSubscriptionWhereTheConsumerOnlyAttaches(t *testing.T) {
 	}
 }
 
+// TestTailRemovesASubscriptionWhoseCreateFailedWithItsOutcomeUnknown: a create
+// that took effect and whose reply was lost, or that --timeout cut off, ended
+// the run with nothing but its error. The durable subscription stayed on the
+// broker under a name nobody would use again, kept every later message, and no
+// line said it was left there. A create the broker refused leaves nothing, so
+// tail removes nothing then, and a removal that fails is the NOTE it is
+// everywhere else.
+func TestTailRemovesASubscriptionWhoseCreateFailedWithItsOutcomeUnknown(t *testing.T) {
+	artemis := "activemq://artemis:artemis@localhost:5672?broker=artemis&insecureplainsasl=true"
+	admin := func(code mq.ErrorCode, ambiguous bool) *mq.OpError {
+		return &mq.OpError{Driver: "activemq", Operation: mq.OpAdmin, Code: code, Retryable: true, Ambiguous: ambiguous}
+	}
+	for _, tc := range []struct {
+		name string
+		// create is the error the create answers with, and created whether
+		// it took effect first. remove is the error the delete answers with.
+		create, remove error
+		created        bool
+		// removed is whether tail has to try the removal.
+		removed bool
+	}{
+		{name: "ambiguous", create: admin(mq.CodeConflict, true), created: true, removed: true},
+		{name: "unavailable and not marked ambiguous", create: admin(mq.CodeUnavailable, false), created: true, removed: true},
+		{name: "deadline", create: context.DeadlineExceeded, created: true, removed: true},
+		{name: "never reached the broker", create: admin(mq.CodeUnavailable, false), removed: true},
+		{name: "refused", create: admin(mq.CodeForbidden, false)},
+		{name: "removal fails", create: admin(mq.CodeUnavailable, true), remove: admin(mq.CodeUnavailable, true), created: true, removed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var deletes int
+			reg, broker := tailRegistry(t, "activemq", func(b *memory.Broker) mq.Backend {
+				return failedCreateBackend{
+					attachOnlyBackend: attachOnlyBackend{Backend: b},
+					create:            tc.create, remove: tc.remove, created: tc.created, deletes: &deletes,
+				}
+			})
+			h := harnessWith(t, reg, nil)
+			h.env.clock = firedFor(time.Unix(1700000000, 0), time.Second)
+			if code := h.run("tail", artemis, "orders", "--idle", "1s"); code != exitFailure {
+				t.Errorf("tail whose create failed = %d, want %d", code, exitFailure)
+			}
+			name := subscriptionLine(t, h.stdout())
+			if tried := deletes > 0; tried != tc.removed {
+				t.Errorf("tail tried to remove the subscription: %v, want %v", tried, tc.removed)
+			}
+			note := strings.Contains(h.stderr(), "NOTE: could not remove the subscription "+name)
+			if left := subscriptionExists(t, broker, "orders", name); left != (tc.remove != nil) || note != left {
+				t.Errorf("subscription left on the broker: %v, and a note saying so: %v, want both %v\nstdout:\n%s\nstderr:\n%s",
+					left, note, tc.remove != nil, h.stdout(), h.stderr())
+			}
+		})
+	}
+}
+
+// failedCreateBackend is attachOnlyBackend whose EnsureSubscription fails with
+// create, after making the subscription when created is set, and whose
+// DeleteSubscription fails with remove when that is set.
+type failedCreateBackend struct {
+	attachOnlyBackend
+	create, remove error
+	created        bool
+	deletes        *int
+}
+
+// Admin is the broker's surface with the two failures.
+func (b failedCreateBackend) Admin() (mq.Admin, error) {
+	a, err := b.attachOnlyBackend.Admin()
+	return failedCreateAdmin{Admin: a, b: b}, err
+}
+
+type failedCreateAdmin struct {
+	mq.Admin
+	b failedCreateBackend
+}
+
+func (a failedCreateAdmin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec) error {
+	if a.b.created {
+		if err := a.Admin.EnsureSubscription(ctx, spec); err != nil {
+			return err
+		}
+	}
+	return a.b.create
+}
+
+func (a failedCreateAdmin) DeleteSubscription(ctx context.Context, topic, sub string) error {
+	*a.b.deletes++
+	if a.b.remove != nil {
+		return a.b.remove
+	}
+	return a.Admin.DeleteSubscription(ctx, topic, sub)
+}
+
 // attachOnlyBackend is the memory broker with a consumer that attaches to a
 // subscription and never creates one: OpenSource of a subscription the broker
 // does not have answers its Stats error, not found.

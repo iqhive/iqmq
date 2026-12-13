@@ -322,7 +322,7 @@ func (e *cliEnv) consume(o *consumeOptions, cmd, target, topic, sub string) int 
 	con, err := client.Consumer(ctx, cfg)
 	if err != nil {
 		if o.ensureSubscription {
-			e.removeOwnSubscription(prose, client, cmd, topic, sub)
+			e.removeOwnSubscription(prose, client, cmd, topic, sub, true)
 		}
 		return fail(e, cmd, ranOutWhile(ctx, "opening the consumer", err))
 	}
@@ -346,7 +346,7 @@ func (e *cliEnv) consume(o *consumeOptions, cmd, target, topic, sub string) int 
 	writeConsumeResult(prose, &res)
 	if o.removeSubscription {
 		_ = con.Close()
-		e.removeOwnSubscription(prose, client, cmd, topic, sub)
+		e.removeOwnSubscription(prose, client, cmd, topic, sub, true)
 	}
 	switch {
 	case res.unsupported:
@@ -363,6 +363,11 @@ func (e *cliEnv) consume(o *consumeOptions, cmd, target, topic, sub string) int 
 // fetch with "does not exist", and then said it had removed a subscription
 // nothing created. It returns an exit code when the run cannot go on, and -1
 // when it can.
+//
+// A create that fails without the broker having refused it (its reply was
+// lost, or --timeout or Ctrl-C ended the wait for it) may have happened, so
+// the subscription is removed before the run ends (see mayHaveCreated). The
+// name is this run's own, so there is nothing else the removal could reach.
 //
 // Ensuring a subscription ensures its topic too, so a tail of a misspelt
 // topic creates that topic and leaves it: tail removes the subscription, not
@@ -384,7 +389,12 @@ func (e *cliEnv) ensureOwnSubscription(
 		err = admin.EnsureSubscription(ctx, mq.SubscriptionSpec{Topic: topic, Name: sub})
 	}
 	if err != nil {
-		return fail(e, cmd, ranOutWhile(ctx, "creating the subscription "+sub, err))
+		code := fail(e, cmd, ranOutWhile(ctx, "creating the subscription "+sub, err))
+		if admin != nil && mayHaveCreated(ctx, err) {
+			//nolint:contextcheck // the run may be over, so the removal takes a bounded context of its own
+			e.removeOwnSubscription(prose, client, cmd, topic, sub, false)
+		}
+		return code
 	}
 	line := "created the subscription " + sub
 	if !listed {
@@ -392,6 +402,23 @@ func (e *cliEnv) ensureOwnSubscription(
 	}
 	_, _ = io.WriteString(prose, line+"\n")
 	return -1
+}
+
+// mayHaveCreated reports whether a failed create may have taken effect on the
+// broker all the same: the failure is ambiguous, the run ended while the
+// create was waiting, or the failure is of the connection or of no known kind
+// rather than the broker's refusal. A driver need not mark an administrative
+// failure ambiguous, so the flag alone does not decide it.
+func mayHaveCreated(ctx context.Context, err error) bool {
+	if ctx.Err() != nil || mq.IsAmbiguous(err) {
+		return true
+	}
+	switch mq.CodeOf(err) {
+	case mq.CodeUnknown, mq.CodeUnavailable, mq.CodeDeadlineExceeded, mq.CodeCanceled, mq.CodeClosed:
+		return true
+	default:
+		return false
+	}
 }
 
 // removeBound bounds the removal of the subscription tail generated.
@@ -411,7 +438,13 @@ const removeBound = 10 * time.Second
 // Ctrl-C or --timeout, and bounded by removeBound; a second Ctrl-C ends the
 // process at once (see run). A removal that cannot happen is said, with the
 // subscription's name, and does not fail the run: the watch itself worked.
-func (e *cliEnv) removeOwnSubscription(prose io.Writer, client *mq.Client, cmd, topic, sub string) {
+//
+// created is false when the run does not know that the subscription exists,
+// because the create that would have made it failed with its outcome unknown.
+// The lines then claim no more than that.
+func (e *cliEnv) removeOwnSubscription(
+	prose io.Writer, client *mq.Client, cmd, topic, sub string, created bool,
+) {
 	caps := client.Capabilities()
 	if caps.Support(mq.FeatureFanOut).Level == mq.Unsupported ||
 		caps.Support(mq.FeatureDurableSubscriptions).Level == mq.Unsupported {
@@ -428,17 +461,31 @@ func (e *cliEnv) removeOwnSubscription(prose io.Writer, client *mq.Client, cmd, 
 		// delete with not found, as nsqd does with 404 CHANNEL_NOT_FOUND,
 		// and the NOTE then said a subscription nobody had was left behind.
 		if mq.CodeOf(err) == mq.CodeNotFound {
-			_, _ = io.WriteString(prose, "the subscription "+sub+" was already gone\n")
+			line := "the subscription " + sub + " was already gone\n"
+			if !created {
+				line = "the subscription " + sub + " was not created\n"
+			}
+			_, _ = io.WriteString(prose, line)
 			return
 		}
 	}
 	if err != nil {
+		made := " this run created: "
+		if !created {
+			made = " this run may have created: "
+		}
 		_, _ = io.WriteString(e.stderr, "iqmq "+cmd+": NOTE: could not remove the subscription "+sub+
-			" this run created: "+err.Error()+"\n  a subscription that outlives its consumers keeps a copy "+
+			made+err.Error()+"\n  a subscription that outlives its consumers keeps a copy "+
 			"of every later message until it is deleted on the broker\n")
 		return
 	}
-	_, _ = io.WriteString(prose, "removed the subscription "+sub+"\n")
+	line := "removed the subscription " + sub + "\n"
+	if !created {
+		// A delete of a subscription that is not there succeeds on some
+		// brokers (Artemis), so this does not say there was one.
+		line = "removed the subscription " + sub + " in case the broker had created it\n"
+	}
+	_, _ = io.WriteString(prose, line)
 }
 
 // receiveLoop is the fetch-print-settle loop.
