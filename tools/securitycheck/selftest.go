@@ -64,6 +64,9 @@ func selfCheck() error {
 		{"supplychain", `whose requirement "mkdocs-material>=9.8.0,<10" is not pinned`},
 		{"supplychain", `whose requirement "mike==2.2.0" is not pinned`},
 		{"supplychain", "docs.yml:6 names the package mkdocs-material on pip's command line"},
+		// And pip behind another command, and a tool with no hash check.
+		{"supplychain", "docs.yml:7 names the package mike on pip's command line"},
+		{"supplychain", "docs.yml:8 runs pipx"},
 		{"injection", "pr.yml:7 writes ${{ github.head_ref }} into a run: script"},
 		{"injection", "pr.yml:9 writes ${{ inputs.ref }} into a run: script"},
 		// Each form the check first missed: a shell comment line in a
@@ -362,7 +365,9 @@ func (c Config) LogValue() slog.Value { return slog.StringValue(c.String()) }
 	// passing one installs a compiled, hashed file with --require-hashes.
 	docsBad := "name: docs\njobs:\n  deploy:\n    steps:\n" + // lines 1-4
 		"      - run: pip install -r docs/requirements.txt\n" + // 5
-		"      - run: python3 -m pip install --require-hashes mkdocs-material\n" // 6
+		"      - run: python3 -m pip install --require-hashes mkdocs-material\n" + // 6
+		"      - run: if ! sudo pip3.12 --quiet install mike; then exit 1; fi\n" + // 7
+		"      - run: pipx install mike\n" // 8
 	docsGood := "name: docs\njobs:\n  deploy:\n    steps:\n" +
 		"      - run: pip install --require-hashes -r docs/requirements.txt # compiled from requirements.in\n"
 	reqsBad := "# the docs site\nmkdocs-material>=9.8.0,<10\nmike==2.2.0\n"

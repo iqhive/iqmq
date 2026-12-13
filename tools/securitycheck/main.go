@@ -614,15 +614,26 @@ func (c *checker) checkPipInstallsAreHashed() {
 			continue
 		}
 		for _, s := range workflowSteps(body) {
-			for i, line := range s.commands {
+			for i := 0; i < len(s.commands); i++ {
+				where := fmt.Sprintf("%s:%d", name, s.lines[i])
+				line := s.commands[i]
+				for strings.HasSuffix(line, "\\") && !endsInComment(line) && i+1 < len(s.commands) {
+					i++
+					line = strings.TrimSuffix(line, "\\") + " " + s.commands[i]
+				}
 				segs, _ := shellSegments(line)
 				for _, seg := range segs {
-					args, ok := pipInstallArgs(commandFields(seg))
-					if !ok {
+					args, tool := pythonInstall(seg)
+					switch tool {
+					case "":
 						continue
+					case "pip":
+						c.checkPipInstall(where, args)
+					default:
+						c.fail("supplychain", where+" runs "+tool, "%s runs %s, which installs Python packages and has "+
+							"no --require-hashes; install them with pip from a requirements file compiled with hashes", where, tool)
 					}
 					installs++
-					c.checkPipInstall(fmt.Sprintf("%s:%d", name, s.lines[i]), args)
 				}
 			}
 		}
@@ -632,16 +643,79 @@ func (c *checker) checkPipInstallsAreHashed() {
 	}
 }
 
-// pipInstallArgs returns the arguments after `install` when f is pip's
-// install command (pip, pip3, or python -m pip).
-func pipInstallArgs(f []string) ([]string, bool) {
-	switch {
-	case len(f) >= 2 && (path.Base(f[0]) == "pip" || path.Base(f[0]) == "pip3") && f[1] == "install":
-		return f[2:], true
-	case len(f) >= 4 && strings.HasPrefix(path.Base(f[0]), "python") && f[1] == "-m" && f[2] == "pip" && f[3] == "install":
-		return f[4:], true
+// pipWordRe is a word that runs pip: pip, a versioned pip3.12, or the -m
+// option with pip written onto it (python3 -Impip).
+var pipWordRe = regexp.MustCompile(`^(?:-[A-Za-z]*m)?pip-?[0-9.]*$`)
+
+// endsInComment reports whether a shell line ends in a comment, which a
+// backslash at its end does not continue onto the next line.
+func endsInComment(line string) bool {
+	quote := byte(0)
+	for i := range len(line) {
+		switch b := line[i]; {
+		case quote != 0:
+			if b == quote {
+				quote = 0
+			}
+		case b == '"' || b == '\'':
+			quote = b
+		case b == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t'):
+			return true
+		}
 	}
-	return nil, false
+	return false
+}
+
+// pythonInstall reads one command of a shell line as an install of Python
+// packages. tool is "pip" for pip's install, download and wheel commands, with
+// args the words after that one; "pipx", "uvx" or "uv tool" for a tool that installs packages and
+// cannot be held to hashes; and "" for any other command.
+//
+// pip is found anywhere in the command, not only as its first word, because
+// what can stand before it has no end: sudo, env, time, exec, `if !`, a
+// subshell's parenthesis, `X=$(`, `bash -c '`, `uv`. Only the bare spellings used to
+// be read, so `sudo pip install mike` passed. The cost is that a line which
+// only mentions an install (`echo pip install mike`) is judged as one, which
+// fails the check where a person can see why.
+//
+// What a text check cannot see stays out of reach, and review owns it: an
+// install inside a script or an action the workflow runs, and a command built
+// from a variable.
+func pythonInstall(seg string) (args []string, tool string) {
+	var words []string
+	for _, w := range strings.Fields(strings.ReplaceAll(seg, "$(", " ")) {
+		if strings.HasPrefix(w, "#") {
+			break // a trailing comment, which the shell ignores
+		}
+		if w = strings.Trim(w, "\"'`(){}$"); w != "" {
+			words = append(words, w)
+		}
+	}
+	for i, w := range words {
+		rest := words[i+1:]
+		switch base := path.Base(w); {
+		case pipWordRe.MatchString(base):
+			if at := slices.Index(rest, "install"); at >= 0 {
+				return rest[at+1:], "pip"
+			}
+			// Only as pip's own command: `pip show wheel` names a package.
+			at := slices.IndexFunc(rest, func(w string) bool { return !strings.HasPrefix(w, "-") })
+			if at >= 0 && (rest[at] == "download" || rest[at] == "wheel") {
+				return rest[at+1:], "pip"
+			}
+		case w == "install":
+			// Another tool's install, as `apt-get install pipx`: what
+			// follows is a package it names and not a command.
+			return nil, ""
+		case w == "which", w == "command" && len(rest) > 0 && rest[0] == "-v":
+			return nil, "" // asks whether a tool is there, and runs nothing
+		case base == "pipx" || base == "uvx":
+			return nil, base
+		case base == "uv" && len(rest) > 0 && rest[0] == "tool":
+			return nil, "uv tool"
+		}
+	}
+	return nil, ""
 }
 
 // checkPipInstall judges one install: --require-hashes, no package named on
@@ -652,8 +726,6 @@ func (c *checker) checkPipInstall(where string, args []string) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case strings.HasPrefix(a, "#"):
-			i = len(args) // a trailing comment, which the shell ignores
 		case a == "--require-hashes":
 			hashes = true
 		case (a == "-r" || a == "--requirement") && i+1 < len(args):

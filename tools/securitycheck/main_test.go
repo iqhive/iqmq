@@ -408,3 +408,87 @@ func TestThePatchedToolchainIsTheLatestPatchRelease(t *testing.T) {
 		}
 	}
 }
+
+// TestPythonInstallIsReadBehindWhateverPrecedesIt: the hash rule read `pip
+// install` only as a command's first two words (or after `python -m`), so
+// `sudo pip install`, `pip --quiet install` and a pip in an `if`, a subshell
+// or a `bash -c` passed unread, and pipx and uv were never looked for.
+func TestPythonInstallIsReadBehindWhateverPrecedesIt(t *testing.T) {
+	for _, tc := range []struct{ line, tool, args string }{
+		{"pip install mike", "pip", "mike"},
+		{"pip3 install -r r.txt # pinned", "pip", "-r r.txt"},
+		{"PIP_NO_INPUT=1 pip install mike", "pip", "mike"},
+		{"python3 -m pip install mike", "pip", "mike"},
+		{"python3 -I -m pip install mike", "pip", "mike"},
+		{"python3 -Impip install mike", "pip", "mike"},
+		{"sudo pip install mike", "pip", "mike"},
+		{"/usr/bin/pip3.12 install mike", "pip", "mike"},
+		{"pip --quiet --proxy p install mike", "pip", "mike"},
+		{"if ! pip install mike; then exit 1; fi", "pip", "mike"},
+		{"time pip install mike", "pip", "mike"},
+		{"(pip install mike)", "pip", "mike"},
+		{"bash -c 'pip install mike'", "pip", "mike"},
+		{"uv pip install mike", "pip", "mike"},
+		{"X=$(pip install mike)", "pip", "mike"},
+		{"pip -q download mike", "pip", "mike"},
+		{"python3 -m pip wheel mike", "pip", "mike"},
+		{"pipx install mike", "pipx", ""},
+		{"sudo pipx run mike", "pipx", ""},
+		{"uvx mike deploy", "uvx", ""},
+		{"uv tool install mike", "uv tool", ""},
+
+		{"pip --version", "", ""},
+		{"pip show wheel", "", ""},
+		{"which pipx", "", ""},
+		{"command -v uvx", "", ""},
+		{"make docs # not pip install mike", "", ""},
+		{"sudo apt-get install -y python3-pip pipx", "", ""},
+		{"go install example.com/pip@v1", "", ""},
+	} {
+		var args []string
+		tool := ""
+		segs, _ := shellSegments(tc.line)
+		for _, seg := range segs {
+			if a, found := pythonInstall(seg); found != "" {
+				args, tool = a, found
+			}
+		}
+		if tool != tc.tool || strings.Join(args, " ") != tc.args {
+			t.Errorf("%s: read as %q with %q, want %q with %q", tc.line, tool, args, tc.tool, tc.args)
+		}
+	}
+}
+
+// TestAPipInstallOverSeveralLinesIsOneCommand: each line of a run: block was
+// read alone, so an install continued with a backslash was judged without the
+// --require-hashes and the packages on its later lines. A comment is not
+// continued, whatever it ends with, so the line after one is a command.
+func TestAPipInstallOverSeveralLinesIsOneCommand(t *testing.T) {
+	for _, tc := range []struct{ script, problem string }{
+		{"pip \\\n            install mike", "names the package mike"},
+		{"pip install \\\n            --require-hashes \\\n            -r r.txt", ""},
+		{"make docs # see \\\n          pip install mike", "names the package mike"},
+		{"pip install '# x' \\\n            mike", "names the package mike"},
+	} {
+		root := t.TempDir()
+		dir := filepath.Join(root, ".github", "workflows")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		files := map[string]string{
+			filepath.Join(dir, "docs.yml"): "jobs:\n  deploy:\n    steps:\n      - run: |\n          " + tc.script + "\n",
+			filepath.Join(root, "r.txt"):   "mike==2.2.0 --hash=sha256:00\n",
+		}
+		for name, body := range files {
+			if err := os.WriteFile(name, []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := &checker{root: root}
+		c.checkPipInstallsAreHashed()
+		got := strings.Join(c.problems, "\n")
+		if tc.problem == "" && got != "" || !strings.Contains(got, tc.problem) {
+			t.Errorf("%q: problems %q, want one saying %q", tc.script, got, tc.problem)
+		}
+	}
+}
