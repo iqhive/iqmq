@@ -168,13 +168,13 @@ jobs:
   # -- which is how a monthly job stops being read at all.
   #
   # That is only honest while somebody reads the output, so its failures are
-  # triaged into the maintenance notes with the run and the message. The
-  # 2026-09-20 run (35485808277) left two, and they differ in kind: rabbitmq
-  # genuinely fails its reconnect tests under amqp091-go v1.15.0, while pulsar
-  # never built at all, because the upgraded graph reaches `AthenZ@v1.12.48`,
-  # which requires a newer Go than the runner's `GOTOOLCHAIN=local`.
-  # `hack/upcoming-compat.sh` prints the same sentence for both, which is the
-  # first thing to fix here.
+  # triaged into the maintenance notes with the run and the message, and the
+  # script says which of three kinds each one is: a graph that cannot be
+  # upgraded (a dependency that needs a newer Go, say), a module that does not
+  # build, or tests that fail. The client pin tests are left out, because the
+  # upgrade is what they exist to refuse: in the 2026-12-01 run (46567747359)
+  # nine drivers were reported, eight of them for the pin alone, and the ninth,
+  # snssqs, had a real failure among them that nobody saw.
   upcoming-compat:
     name: upcoming client compatibility (report only)
     runs-on: ubuntu-latest

@@ -314,6 +314,8 @@ jobs:
       - run: make benchgate-test
       # Exercise the retry-rule inventory and each of its verdicts.
       - run: make pinsweep-test
+      # Check that the monthly client-upgrade report names each kind of failure.
+      - run: make upcoming-compat-test
 
   checks:
     name: ratchet, ADRs, models, generated files, workspace

@@ -180,7 +180,7 @@ GOFILES  = $(shell find . -name '*.go' -not -path './.git/*' -not -path './.clau
 
 .PHONY: help modules tools fmt fmt-check vet vet-32bit lint stdlib-check build test test-race test-tags allocs \
         fuzz-seeds fuzz-smoke fuzz fuzz-long fuzz-corpus fuzz-manifest fuzz-nightly ratchet ratchet-update adr-check modelcheck tla tla-mutate fuzz-manifest-complete fuzz-targets adr-identifiers \
-        workflows-lint ci-parity cover cover-threshold cover-integration cover-update bench-quick bench-native native-baselines bench-overhead overhead-report overhead-gate bench-compare compare-report bench-lint benchguard-test benchgate-test bakeoff-test bakeoff bakeoff-campaign bakeoff-dryrun bench-api bakeoff-adr gate gate-selftest gate-selftest-inner gate-if-touched budgets-lint sysinfo ci work-sync tidy tidy-check clean cpu-cap cpu-cap-check pinsweep-test pinsweep-nightly pinsweep-baseline \
+        workflows-lint ci-parity cover cover-threshold cover-integration cover-update bench-quick bench-native native-baselines bench-overhead overhead-report overhead-gate bench-compare compare-report bench-lint benchguard-test benchgate-test bakeoff-test bakeoff bakeoff-campaign bakeoff-dryrun bench-api bakeoff-adr gate gate-selftest gate-selftest-inner gate-if-touched budgets-lint sysinfo ci work-sync tidy tidy-check clean cpu-cap cpu-cap-check pinsweep-test upcoming-compat-test pinsweep-nightly pinsweep-baseline \
         scorecard scorecard-check \
         vuln license apidiff apidiff-baseline exported-doc generate generate-check aggregate conformance-memory security-check security-check-selftest conformance-memory-report examples docs-check docs-build docs-serve \
         images-lock image-rabbitmq-delayed harness integration integration-all critical chaos matrix soak differential linearize-campaign linearize-selftest broker-up broker-down
@@ -492,6 +492,9 @@ benchgate-test: ## Test that the gate's exit statuses reach its callers (measure
 pinsweep-test: ## Self-test hack/pinsweep.py: the inventory covers the tree, matches the stored baseline, and PINNED/UNPINNED/refusal each reachable
 	@./hack/pinsweep_test.sh
 
+upcoming-compat-test: ## Self-test hack/upcoming-compat.sh: each kind of failure is named, and a client pin is not one (runs no driver test)
+	@./hack/upcoming-compat_test.sh
+
 # The FULL sweep, which is a module test run per construction and about two
 # hours end to end -- so it is a monthly job, in shards, and not a gate. The
 # verdicts so far are in $(PINSWEEP_OUT).partial until it finishes, and SHARD=K/N
@@ -758,7 +761,7 @@ sysinfo: ## Print host description JSON
 ci: ## Everything the CI workflow runs
 	@$(CPU_OTHER) $(SUBMAKE) ci-inner
 
-ci-inner: fmt-check tidy-check vet vet-32bit lint stdlib-check build test-race test-tags allocs fuzz-seeds ratchet adr-check adr-identifiers modelcheck tla tla-mutate generate-check suites-check work-sync examples apidiff license workflows-lint ci-parity cover-threshold scorecard-check bench-lint budgets-lint benchguard-test benchgate-test bakeoff-test docs-check security-check security-check-selftest cpu-cap-check pinsweep-test linearize-selftest
+ci-inner: fmt-check tidy-check vet vet-32bit lint stdlib-check build test-race test-tags allocs fuzz-seeds ratchet adr-check adr-identifiers modelcheck tla tla-mutate generate-check suites-check work-sync examples apidiff license workflows-lint ci-parity cover-threshold scorecard-check bench-lint budgets-lint benchguard-test benchgate-test bakeoff-test docs-check security-check security-check-selftest cpu-cap-check pinsweep-test upcoming-compat-test linearize-selftest
 
 work-sync: ## Regenerate go.work from the module list and fail on drift
 	@# GOWORK is cleared for this one command because CI exports GOWORK=off for
