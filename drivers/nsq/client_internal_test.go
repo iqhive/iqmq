@@ -698,6 +698,7 @@ func TestAPingAgainstASilentBrokerLeavesNothingRunning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newProducer: %v", err)
 	}
+	errs := newErrorMapper()
 	var wg sync.WaitGroup
 	for range 8 {
 		wg.Go(func() {
@@ -705,7 +706,10 @@ func TestAPingAgainstASilentBrokerLeavesNothingRunning(t *testing.T) {
 			defer cancel()
 			start := time.Now()
 			err := p.Ping(ctx)
-			if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > time.Second {
+			took := time.Since(start)
+			// As Backend.Ping reports it: the dial's own timer can beat the
+			// context's ([TestADialThatOutrunsItsContextsTimerReportsTheDeadline]).
+			if err = errs.Map(mq.OpOpen, "", "", err); !errors.Is(err, context.DeadlineExceeded) || took > time.Second {
 				t.Errorf("a Ping against a silent broker reported %v after %v, want its own deadline at 50ms", err, took)
 			}
 		})
