@@ -3547,10 +3547,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#make-fuzz-seeds-is-the-one-that-matters-most" class="md-nav__link">
+  <a href="#the-committed-inputs-matter-most" class="md-nav__link">
     <span class="md-ellipsis">
       
-        make fuzz-seeds is the one that matters most
+        The committed inputs matter most
       
     </span>
   </a>
@@ -4029,10 +4029,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#make-fuzz-seeds-is-the-one-that-matters-most" class="md-nav__link">
+  <a href="#the-committed-inputs-matter-most" class="md-nav__link">
     <span class="md-ellipsis">
       
-        make fuzz-seeds is the one that matters most
+        The committed inputs matter most
       
     </span>
   </a>
@@ -4122,7 +4122,7 @@ a seed can be written by hand.</p>
 <p>It depends on the standard library and <code>internal/</code> only, never on the root
 package, so the lowest-layer targets can use it.</p>
 <h2 id="running-it">Running it<a class="headerlink" href="#running-it" title="Permanent link">&para;</a></h2>
-<div class="highlight"><pre><span></span><code>make<span class="w"> </span>fuzz-seeds<span class="w">                    </span><span class="c1"># every committed input, under -race. In every make ci.</span>
+<div class="highlight"><pre><span></span><code>make<span class="w"> </span>fuzz-seeds<span class="w">                    </span><span class="c1"># every committed input, under -race. make test-race runs them too.</span>
 make<span class="w"> </span>fuzz-smoke<span class="w">                    </span><span class="c1"># a few seconds per target</span>
 make<span class="w"> </span>fuzz<span class="w"> </span><span class="nv">FUZZTIME</span><span class="o">=</span>30s<span class="w">             </span><span class="c1"># a real campaign, locally</span>
 make<span class="w"> </span>fuzz-nightly<span class="w">                  </span><span class="c1"># the 10 minutes per target, sharded eight ways</span>
@@ -4157,7 +4157,7 @@ development, that is a cost without a matching signal. Weekly is also <em>better
 fuzzing for the same money: <code>go test -fuzz</code> builds its corpus over the length of
 a single run, so one ten-minute run a week finds more than seven ninety-second
 runs would, and the corpus cache carries between them either way.</p>
-<p>What still runs on every pull request is <code>seeds-and-changed</code>, which fuzzes the
+<p>What still runs on every pull request is the <code>changed packages</code> job, which fuzzes the
 targets your change actually touches — that is where a new crasher comes from.
 The race-instrumented campaign stays weekly on Sunday, and
 <code>workflow_dispatch</code> runs the full campaign on demand, which is what to use while
@@ -4221,8 +4221,10 @@ found by a shard reaches the log as</p>
 <p>Not <code>halt_on_error=1</code>: it also saves a crasher, but it kills the worker
 mid-report and the report text is lost again, which is the one thing this is
 for.</p>
-<h2 id="make-fuzz-seeds-is-the-one-that-matters-most"><code>make fuzz-seeds</code> is the one that matters most<a class="headerlink" href="#make-fuzz-seeds-is-the-one-that-matters-most" title="Permanent link">&para;</a></h2>
-<p>It runs every committed corpus input under <code>-race</code>, in every CI run. So a
+<h2 id="the-committed-inputs-matter-most">The committed inputs matter most<a class="headerlink" href="#the-committed-inputs-matter-most" title="Permanent link">&para;</a></h2>
+<p><code>go test</code> runs a fuzz target's committed inputs as an ordinary test, so the race
+tests of every CI run, and <code>make test-race</code>, run all of them under <code>-race</code>.
+<code>make fuzz-seeds</code> runs only those. So a
 crash that was found once is a crash that is checked for ever after, at the
 cost of a few seconds.</p>
 <p>Which is why committing an input is the important step after a crash, and why
