@@ -1185,9 +1185,11 @@ var trueBytes = []byte("true")
 // profile's annotation prefix is what decides. An entry under a name the
 // profile's [Profile.BrokerHeader] reserves is the broker's and is left out,
 // uncounted. It returns how many entries it could not carry.
+//
+// So is an earlier delivery's stamp ([stampedAgain]).
 func decodeMaps(dst *mq.Message, src *amqp.Message, p Profile) (lossy int) {
 	for k, v := range src.ApplicationProperties {
-		if p.brokerHeader(k) {
+		if p.brokerHeader(k) || stampedAgain(src, k) {
 			continue
 		}
 		if k == HeaderCausationID {
@@ -1235,6 +1237,29 @@ func decodeMaps(dst *mq.Message, src *amqp.Message, p Profile) (lossy int) {
 		dst.Headers.Add(key, b)
 	}
 	return lossy
+}
+
+// stampedAgain reports whether an application property is the stamp RabbitMQ
+// put on an earlier delivery of m, and this delivery has its own.
+//
+// RabbitMQ annotates every delivery with the exchange and the routing key it
+// came by, and one its queue dead-lettered with the first and the last death.
+// The decode hands those over as headers, a copy that is published carries them
+// as application properties, and the next delivery of it has each name twice.
+// Natively a message cannot repeat a header, so publishing that one again was
+// refused: a message `Run` had dead-lettered once could not be dead-lettered a
+// second time, and a quorum queue dropped it at the delivery limit. The
+// annotation is the one about this delivery.
+func stampedAgain(m *amqp.Message, key string) bool {
+	switch key {
+	case "x-exchange", "x-routing-key",
+		"x-first-death-exchange", "x-first-death-queue", "x-first-death-reason",
+		"x-last-death-exchange", "x-last-death-queue", "x-last-death-reason":
+	default:
+		return false
+	}
+	_, ok := annotationValue(m, SlotMessageAnnotation, key)
+	return ok
 }
 
 // annotationKey renders an annotation's key as a header name.

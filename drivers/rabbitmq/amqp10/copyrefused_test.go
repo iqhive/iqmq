@@ -206,3 +206,64 @@ func TestALongNackReasonDoesNotCloseTheConnectionOnABroker(t *testing.T) {
 		t.Errorf("the connection was lost %d time(s), want none", n)
 	}
 }
+
+// TestRunDeadLettersASecondTimeOnABroker: a message Run dead-lettered is
+// dead-lettered again by a Run over the dead-letter topic. RabbitMQ's x-exchange
+// and x-routing-key came twice on that second delivery, the copy was refused
+// every time, and the quorum queue dropped the message at its delivery limit.
+func TestRunDeadLettersASecondTimeOnABroker(t *testing.T) {
+	addr, container := brokerOrSkip(t)
+	prefix := "iqmq-test-hops-" + strconv.FormatInt(time.Now().UnixNano(), 36) + "."
+	queue := undecodableQueue(t, container, prefix, "quorum")
+	queues := []string{queue, prefix + "failed.workers", prefix + "buried.workers"}
+	for i, topic := range []string{"failed", "buried"} {
+		q := queues[i+1]
+		docker(t, container, "rabbitmqadmin", "declare", "exchange", "--name", prefix+topic, "--type", "topic", "--durable", "true")
+		docker(t, container, "rabbitmqadmin", "declare", "queue", "--name", q, "--type", "quorum", "--durable", "true")
+		docker(t, container, "rabbitmqadmin", "declare", "binding", "--source", prefix+topic,
+			"--destination-type", "queue", "--destination", q, "--routing-key", "#")
+		t.Cleanup(func() {
+			docker(t, container, "rabbitmqadmin", "delete", "queue", "--name", q)
+			docker(t, container, "rabbitmqadmin", "delete", "exchange", "--name", prefix+topic)
+		})
+	}
+	sess := plainSession(t, addr, "guest")
+	send(t, sess, queue, &amqp.Message{Data: [][]byte{[]byte("order")}})
+	b, first := consumerAs(t, addr, prefix, "guest", 1)
+	second, err := mq.NewClient(b).Consumer(t.Context(), mq.ConsumerConfig{Topic: "failed", Subscription: "workers", Prefetch: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	ran := make(chan struct{})
+	for _, hop := range []struct {
+		cons *mq.ConsumerHandle
+		to   string
+	}{{first, "failed"}, {second, "buried"}} {
+		go func() {
+			defer func() { ran <- struct{}{} }()
+			_ = hop.cons.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+				return errors.New("cannot handle it")
+			}), mq.WithMaxAttempts(1), mq.WithDeadLetter(hop.to),
+				mq.WithRetryBackoff(mq.ExponentialBackoff{Base: time.Millisecond, Max: time.Millisecond}))
+		}()
+	}
+	// The second hop has either arrived or failed until the broker gave up.
+	for ctx.Err() == nil && second.Stats().DeadLetterPublished == 0 && second.Stats().DeadLetterFailures < 20 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	cancel()
+	<-ran
+	<-ran
+	_, _ = first.Close(), second.Close()
+	left := make([]int, len(queues))
+	for i, q := range queues {
+		left[i] = drain(t, sess, q)
+	}
+	if left[0] != 0 || left[1] != 0 || left[2] != 1 {
+		t.Errorf("the message is in %v of %v, want the last one alone; the second dead-lettering failed %d times",
+			left, queues, second.Stats().DeadLetterFailures)
+	}
+}

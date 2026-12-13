@@ -350,6 +350,20 @@ Supplying one would make the core publish a copy itself and then reject the
 original — one more copy, one more window, and a second dead-letter mechanism
 for a broker that already has one.
 
+**A dead-lettered message can be dead-lettered again.** RabbitMQ annotates every
+delivery with `x-exchange` and `x-routing-key`, and a message its queue
+dead-lettered with `x-first-death-*` and `x-last-death-*`. The driver hands them
+over as headers, so a copy that `Run` or a forwarder publishes carries them as
+application properties, and the next delivery has both. The header is then the
+annotation's, which is about this delivery. That holds for any application
+property with one of those names: a producer's own `x-exchange` or
+`x-routing-key` is replaced by RabbitMQ's on every delivery, and is not counted
+in `Stats.LossyFields`, so use another name. After a second dead-lettering by
+the broker the `x-first-death-*` headers are about that one. Up to v1.1.4 the delivery had each
+header twice and could not be published natively, so `Run` with
+`WithDeadLetter` over a dead-letter topic failed every time, and a quorum queue
+dropped the message at its delivery limit.
+
 ## Headers & limits
 
 A portable header is an **AMQP application property**, and that choice is
