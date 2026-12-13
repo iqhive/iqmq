@@ -305,9 +305,9 @@ func (c *msgpackCodec) AppendMarshal(dst []byte, v any) ([]byte, error) {
 // pointer, sets what the pointer points at to its zero value.
 //
 // The library puts only an extension's value in an interface with methods (and
-// a string in an error), so a body with a map or any other value for one that
-// holds a struct or a map is refused as corrupt, as encoding/json refuses it:
-// put a pointer there to decode into.
+// a string in an error), so a body with a map, or any other value but nil, for
+// one that holds a struct or a map is refused as corrupt, as encoding/json
+// refuses it: put a pointer there to decode into. A nil sets it to nil.
 //
 // What the body leaves out is not touched, or read. Typed fields are decoded in
 // place, as the library does it: a []byte, a slice or a map other than a
