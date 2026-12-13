@@ -657,6 +657,14 @@ func (ch *fakeChan) receivePublishLocked(m *message, tag uint64, exchange, key s
 			"PRECONDITION_FAILED - invalid message: {unacceptable_type_in_header,\""+key+"\","+kind+"}"))
 		return
 	}
+	if b.refuse != nil && exchange == "" {
+		if e := b.refuse(m.pub); e != nil {
+			b.drops = append(b.drops, Drop{Message: publicationOf(m), Reason: DropRefused})
+			b.mu.Unlock()
+			ch.closeWith(newError(e.Code, e.Reason))
+			return
+		}
+	}
 	if m.pub.ReplyTo == ReplyPseudoQueue {
 		// Direct reply-to: the broker puts the address it minted for this
 		// channel's reply consumer in place of the pseudo-queue's name, and

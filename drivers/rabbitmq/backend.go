@@ -218,6 +218,9 @@ type Backend struct {
 	channelRepairs atomic.Uint64
 	declinedCloses atomic.Uint64
 
+	// movesAbandoned is [Backend.MovesAbandoned].
+	movesAbandoned atomic.Uint64
+
 	// mu guards the open children and the closed flag. A backend closes what
 	// it opened, which is the obligation and the reason a parked Fetch is
 	// woken rather than left holding a goroutine after Close.
@@ -564,6 +567,24 @@ func (b *Backend) Facts() string {
 // timeout of its own; without this a caller sees a hung Publish and nothing
 // else. The specification asks for that to surface, and the hook fires on the transition.
 func (b *Backend) Blocked() bool { return b.blocked.Load() }
+
+// MovesAbandoned is how many deliveries this client could not decode and
+// rejected, because the broker refused to let it move them to the back of their
+// queue either.
+//
+// Such a delivery goes to the queue's dead-letter route if an operator gave it
+// one and is dropped if not, and nothing else reports it: the caller never saw
+// the delivery. The broker has refused that delivery's own copy 20 times, over
+// about a second, as it does while the queue is full. A client whose user may
+// not publish to the default exchange has one delivery refused 20 times, and
+// each later one once, until a move succeeds.
+//
+// So a permissions change or an auth backend failure that lasts longer than
+// about a second can make a consumer reject every undecodable message it holds
+// or receives until it ends, and a queue with no dead-letter route loses them.
+// With [Config.DeadLetter] on nothing is moved, this stays zero, and they are in
+// the dead-letter queue.
+func (b *Backend) MovesAbandoned() uint64 { return b.movesAbandoned.Load() }
 
 // Ping is the liveness check it consumes no message and creates no
 // topology.

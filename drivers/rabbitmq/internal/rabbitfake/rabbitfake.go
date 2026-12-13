@@ -246,6 +246,10 @@ type Broker struct {
 	clock  mq.Clock
 	offset time.Duration
 
+	// refuse answers a client's publication to the default exchange with an
+	// exception, or is nil ([Broker.RefusePublications]).
+	refuse func(m amqp.Publishing) *amqp.Error
+
 	exchanges map[string]*exchange
 	exOrder   []string
 	queues    map[string]*queue

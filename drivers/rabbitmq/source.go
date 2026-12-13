@@ -14,6 +14,7 @@ import (
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
 	"github.com/iqhive/iqmq/drivers/rabbitmq/internal/client"
+	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/internal/rabbit"
 	"github.com/iqhive/iqmq/internal/rabbit/confirm"
 	"github.com/iqhive/iqmq/internal/rabbit/delay"
@@ -184,6 +185,14 @@ type source struct {
 	// its own lifetime, and the cause is best effort.
 	repairing   atomic.Bool
 	repairCause atomic.Pointer[repairFailure]
+
+	// moveMu keeps the moves made alone to one at a time, so a source has at
+	// most one channel open for them ([source.moveAlone]).
+	moveMu sync.Mutex
+	// denied records that the broker last refused this client's user the
+	// default exchange, which every move needs. A move is then made alone, and
+	// its first refusal is final ([source.parkUnmappable]).
+	denied atomic.Bool
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -765,6 +774,7 @@ func (s *source) admit(ctx context.Context, gen uint32, st *store, dead <-chan *
 		// queue when there is not (see rejectUnmappable), and the slot is
 		// released either way.
 		_ = s.tokens.Release(token)
+		//nolint:contextcheck // a move outlives the pump that met the delivery; the backend's context bounds it
 		return s.rejectUnmappable(ch, d, err)
 	}
 	if lease := s.b.fx.lease; lease > 0 {
@@ -773,6 +783,7 @@ func (s *source) admit(ctx context.Context, gen uint32, st *store, dead <-chan *
 	if s.env.Mode() != mq.MetadataNativeStrict {
 		if uerr := s.env.Unwrap(msg, msg); uerr != nil {
 			_ = s.tokens.Release(token)
+			//nolint:contextcheck // a move outlives the pump that met the delivery; the backend's context bounds it
 			return s.rejectUnmappable(ch, d, uerr)
 		}
 	}
@@ -981,10 +992,28 @@ func (s *source) rejectUnmappable(ch client.Channel, d *amqp.Delivery, cause err
 
 // parkUnmappable moves a delivery this driver cannot map to the tail of its
 // own queue: a re-publication with no delay, its confirm, and then the ack of
-// the original -- [settler.requeueLater]'s order, for its reason. A park that
-// fails leaves the original unsettled, and the broker takes it back with the
-// channel; a crash between the confirm and the ack leaves both copies, which
-// is the duplicate at-least-once already allows.
+// the original -- [settler.requeueLater]'s order, for its reason. A crash
+// between the confirm and the ack leaves both copies, which is the duplicate
+// at-least-once already allows.
+//
+// A park the broker refuses is tried again, [moveAttempts] times,
+// [moveRetryEvery] apart, and then the original is rejected ([source.abandonMove]).
+// It used to be left unsettled, in its prefetch slot: at a prefetch of one a
+// full queue stopped the consumer for good, with Health reporting Ready.
+//
+// Only the broker's refusal of this delivery's own copy counts, so that no
+// message is dropped for another one's. A nack names its publication. A channel
+// exception, as a user with no write permission gets, does not: it ends every
+// park on the channel, and an acknowledgement timeout on the consumer's channel
+// is one too. So a delivery that comes back, as each of them does, is moved on a
+// channel of its own ([source.moveAlone]), where an exception can only be about
+// it. Up to v1.1.4 it was parked on the new consume channel and closed that as
+// well, for ever on a classic queue.
+//
+// Everything else keeps the message. A copy that would come back too large to
+// read ([parkFits]) is never written, and the original stays unsettled until its
+// channel closes. A park whose answer did not come may have been stored, so the
+// original goes back to the queue.
 //
 // The copy is a new queue entry, so a quorum queue's delivery limit does not
 // see it come round: it circulates until a dead-letter route or an operator
@@ -994,10 +1023,226 @@ func (s *source) parkUnmappable(ch client.Channel, d *amqp.Delivery) {
 	if err != nil {
 		return
 	}
-	if err := (*settler)(s).park(s.b.ctx, ch, d, &plan, 0); err != nil {
-		return
+	for refusals := 0; ; {
+		var res moveResult
+		alone := d.Redelivered || s.denied.Load()
+		if alone {
+			res = s.moveAlone(ch, d, &plan)
+		} else {
+			res = parkResult((*settler)(s).park(s.b.ctx, ch, d, &plan, 0))
+		}
+		switch res {
+		case moveDone:
+			if alone {
+				s.denied.Store(false)
+			}
+			_ = ch.Ack(d.DeliveryTag, false)
+			return
+		case moveRefused:
+			refusals++
+		case moveDenied:
+			if refusals++; s.denied.Load() {
+				refusals = moveAttempts
+			}
+		case moveNotTried:
+		case moveInDoubt:
+			_ = ch.Nack(d.DeliveryTag, false, true)
+			return
+		case moveOver:
+			return
+		}
+		if refusals >= moveAttempts {
+			s.denied.Store(res == moveDenied)
+			s.abandonMove(ch, d)
+			return
+		}
+		if !s.waitToMove() {
+			return
+		}
+		if cur, _ := s.current(); cur != ch || ch.IsClosed() {
+			// The broker has the original back.
+			return
+		}
 	}
-	_ = ch.Ack(d.DeliveryTag, false)
+}
+
+const (
+	// moveAttempts is how many times the broker may refuse the copy of one
+	// unmappable delivery before the delivery is rejected. It is a quorum
+	// queue's default delivery limit, and the AMQP 1.0 profile's bound.
+	moveAttempts = 20
+	// moveRetryEvery is the wait between two tries, which makes them about a
+	// second long together: a full queue has that long to make room, and a
+	// consumer with a prefetch of one waits that long at most.
+	moveRetryEvery = 50 * time.Millisecond
+)
+
+// moveResult is what became of one try at moving an unmappable delivery.
+type moveResult uint8
+
+const (
+	// moveOver is a try after which there is nothing more to do: the original
+	// is the broker's again, or stays unsettled.
+	moveOver moveResult = iota
+	// moveDone is a copy the broker confirmed.
+	moveDone
+	// moveRefused is the broker's refusal of this copy and no other.
+	moveRefused
+	// moveDenied is [moveRefused] because this client's user may not publish to
+	// the default exchange, which the next copy would meet too.
+	moveDenied
+	// moveNotTried is a copy that was not published, for want of a channel.
+	moveNotTried
+	// moveInDoubt is a copy the broker may have stored.
+	moveInDoubt
+)
+
+// parkResult reads the error of a park on the consume channel. Only a nack or a
+// `basic.return` is about this copy. A park that timed out has handed the
+// original back already, and a channel that closed has too.
+func parkResult(err error) moveResult {
+	var coded *errcode.Error
+	switch {
+	case err == nil:
+		return moveDone
+	case errors.As(err, &coded) && coded == errParkRefused:
+		// The identity and not errors.Is, which compares codes: a handle with
+		// no channel is Unavailable as well.
+		return moveRefused
+	}
+	return moveOver
+}
+
+// moveAlone is one try at moving d, which ch holds, on a channel opened for it
+// and closed after it. Nothing else is published there, so an exception on it is
+// the broker's refusal of this copy, and it costs the consumer nothing.
+//
+// The try runs on one of the backend's closers, because opening a channel waits
+// for the broker and a closing source must not ([source.repairAside]). A source
+// that closes under it leaves the original to the close, which gives it back,
+// and the try may leave a copy behind.
+func (s *source) moveAlone(ch client.Channel, d *amqp.Delivery, plan *delay.Plan) moveResult {
+	done := make(chan moveResult, 1)
+	if !s.b.aside(func() { done <- s.tryAlone(ch, d, plan) }) {
+		return moveOver
+	}
+	select {
+	case res := <-done:
+		if s.isClosed() && res != moveDone {
+			return moveOver
+		}
+		return res
+	case <-s.closed:
+	case <-s.b.ctx.Done():
+	}
+	return moveOver
+}
+
+// tryAlone is [source.moveAlone]'s try.
+func (s *source) tryAlone(ch client.Channel, d *amqp.Delivery, plan *delay.Plan) moveResult {
+	s.moveMu.Lock()
+	defer s.moveMu.Unlock()
+	s.mu.Lock()
+	cur, cn := s.ch, s.chConn
+	s.mu.Unlock()
+	if cur != ch || cn == nil || s.isClosed() {
+		return moveOver
+	}
+	pub := (*settler)(s).parkedCopy(d, plan, 0)
+	if parkFits(&pub, plan, cn, s.b.fx.version) != nil {
+		return moveOver
+	}
+	ctx, cancel := s.b.waitDeadline(s.b.ctx)
+	defer cancel()
+	ctx, stop := s.slotWaitContext(ctx, nil)
+	defer stop()
+	own, err := s.b.channelOnWithin(ctx, cn)
+	if err != nil {
+		return moveNotTried
+	}
+	defer func() { _ = s.b.dropChannel(own, cn) }()
+	lost := make(chan *amqp.Error, 1)
+	own.NotifyClose(lost)
+	// One publication: one return at most, which comes before its confirm, and
+	// one confirm.
+	returns := make(chan amqp.Return, 1)
+	own.NotifyReturn(returns)
+	confirms := make(chan amqp.Confirmation, 1)
+	own.NotifyPublish(confirms)
+	if err := own.Confirm(false); err != nil {
+		return moveNotTried
+	}
+	if err := own.PublishWithContext(ctx, plan.Exchange, plan.RoutingKey, parkMandatory(plan), false, pub); err != nil {
+		if own.IsClosed() {
+			return moveInDoubt
+		}
+		// The library will not write it, and nothing says the broker would
+		// refuse it.
+		return moveOver
+	}
+	confirmed := func(c amqp.Confirmation) moveResult {
+		if !c.Ack || len(returns) > 0 {
+			return moveRefused
+		}
+		return moveDone
+	}
+	for {
+		select {
+		case c, ok := <-confirms:
+			if !ok {
+				confirms = nil
+				continue
+			}
+			return confirmed(c)
+		case aerr := <-lost:
+			select {
+			case c, ok := <-confirms:
+				if ok {
+					return confirmed(c)
+				}
+			default:
+			}
+			return closedOver(aerr)
+		case <-ctx.Done():
+			return moveInDoubt
+		}
+	}
+}
+
+// closedOver reads the close of a channel that carried one copy alone.
+func closedOver(aerr *amqp.Error) moveResult {
+	if aerr == nil || !IsChannelException(aerr) {
+		// The connection went, or this client closed it.
+		return moveInDoubt
+	}
+	if aerr.Code == amqp.AccessRefused {
+		return moveDenied
+	}
+	return moveRefused
+}
+
+// waitToMove waits [moveRetryEvery], and reports false when the source or its
+// backend closed instead.
+func (s *source) waitToMove() bool {
+	t := s.b.clock.NewTimer(moveRetryEvery)
+	defer t.Stop()
+	select {
+	case <-t.C():
+		return true
+	case <-s.closed:
+		return false
+	case <-s.b.ctx.Done():
+		return false
+	}
+}
+
+// abandonMove rejects an unmappable delivery whose move the broker refused for
+// good, and counts it. It goes to the queue's dead-letter route if an operator
+// gave it one, and is dropped if not.
+func (s *source) abandonMove(ch client.Channel, d *amqp.Delivery) {
+	if ch.Nack(d.DeliveryTag, false, false) == nil {
+		s.b.movesAbandoned.Add(1)
+	}
 }
 
 // parkWait is one delayed-nack re-publication waiting for its confirm.

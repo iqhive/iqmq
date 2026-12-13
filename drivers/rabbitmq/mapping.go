@@ -443,8 +443,8 @@ func shortstrsFit(pub *amqp.Publishing) error {
 // classic queue for ever, on a quorum queue until its delivery limit dropped
 // the message (TestADelayedNackThatWouldComeBackTooLargeIsRefusedOnABroker).
 // The park of a delivery the consumer cannot map ([source.parkUnmappable]) is
-// checked the same way, and one refused is left unsettled, as a park that fails
-// leaves it.
+// checked the same way, and one refused is left unsettled, and the
+// broker takes it back with the channel.
 //
 // plan is the park's, and a plan with no queue to declare is not
 // dead-lettered; v is the broker's version, zero when it is not known.

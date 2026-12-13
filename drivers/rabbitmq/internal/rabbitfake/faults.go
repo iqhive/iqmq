@@ -258,6 +258,21 @@ func (h *ChannelHandle) FailNextDeclare(err *amqp.Error) {
 	h.ch.failDeclare = err
 }
 
+// RefusePublications has the broker ask refuse about every client publication to
+// the default exchange. One it answers with an exception closes its channel with
+// that, and the broker discards what the channel had written behind it. A nil
+// refuse stops it. refuse runs under the broker's lock and must not call the
+// broker. A user with no write permission gets
+//
+//	403 ACCESS_REFUSED - access to exchange 'amq.default' in vhost '/' refused for user 'reader'
+//
+// and a message over `max_message_size` a 406.
+func (b *Broker) RefusePublications(refuse func(m amqp.Publishing) *amqp.Error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refuse = refuse
+}
+
 // HoldNextPublish makes the next `PublishWithContext` on this channel block
 // until the returned function is called.
 //

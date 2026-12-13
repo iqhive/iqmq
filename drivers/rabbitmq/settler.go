@@ -423,36 +423,7 @@ func parkMandatory(plan *delay.Plan) bool { return plan.Header == "" }
 // The message's own TTL is the other property that cannot travel unchanged;
 // [parkExpiration] explains why.
 func (s *settler) park(ctx context.Context, ch client.Channel, d *amqp.Delivery, plan *delay.Plan, attempt uint32) error {
-	pub := amqp.Publishing{
-		Headers:         parkHeaders(d.Headers, plan, attempt),
-		ContentType:     d.ContentType,
-		ContentEncoding: d.ContentEncoding,
-		DeliveryMode:    d.DeliveryMode,
-		Priority:        d.Priority,
-		CorrelationId:   d.CorrelationId,
-		ReplyTo:         d.ReplyTo,
-		Expiration:      d.Expiration,
-		MessageId:       d.MessageId,
-		Timestamp:       d.Timestamp,
-		Type:            d.Type,
-		AppId:           d.AppId,
-		Body:            d.Body,
-	}
-	if _, carried := pub.Headers[KeyHeader]; s.b.cfg.KeyAsRoutingKey && !carried {
-		// The parked copy is routed by the subscription's queue, so its
-		// routing key is no longer the key and the key travels in the header
-		// (see [routedKey]). Every publication of this driver under
-		// KeyAsRoutingKey carries it already; one from a publisher that does
-		// not, an older iqmq or a native client, was keyed by its routing
-		// key.
-		pub.Headers[KeyHeader] = []byte(d.RoutingKey)
-	}
-	var due time.Time
-	if plan.Declare != nil {
-		due = s.b.clock.Now().Add(plan.Granted)
-	}
-	parkExpiration(&pub, d, s.names.Queue, plan, due)
-
+	pub := s.parkedCopy(d, plan, attempt)
 	w := &parkWait{done: make(chan struct{}, 1)}
 	tag, err := s.writePark(ctx, ch, plan, &pub, w)
 	if err != nil {
@@ -527,6 +498,40 @@ func (s *settler) park(ctx context.Context, ch client.Channel, d *amqp.Delivery,
 	case <-s.closed:
 		return mq.ErrClosed
 	}
+}
+
+// parkedCopy is d as [settler.park] re-publishes it through plan.
+func (s *settler) parkedCopy(d *amqp.Delivery, plan *delay.Plan, attempt uint32) amqp.Publishing {
+	pub := amqp.Publishing{
+		Headers:         parkHeaders(d.Headers, plan, attempt),
+		ContentType:     d.ContentType,
+		ContentEncoding: d.ContentEncoding,
+		DeliveryMode:    d.DeliveryMode,
+		Priority:        d.Priority,
+		CorrelationId:   d.CorrelationId,
+		ReplyTo:         d.ReplyTo,
+		Expiration:      d.Expiration,
+		MessageId:       d.MessageId,
+		Timestamp:       d.Timestamp,
+		Type:            d.Type,
+		AppId:           d.AppId,
+		Body:            d.Body,
+	}
+	if _, carried := pub.Headers[KeyHeader]; s.b.cfg.KeyAsRoutingKey && !carried {
+		// The parked copy is routed by the subscription's queue, so its
+		// routing key is no longer the key and the key travels in the header
+		// (see [routedKey]). Every publication of this driver under
+		// KeyAsRoutingKey carries it already; one from a publisher that does
+		// not, an older iqmq or a native client, was keyed by its routing
+		// key.
+		pub.Headers[KeyHeader] = []byte(d.RoutingKey)
+	}
+	var due time.Time
+	if plan.Declare != nil {
+		due = s.b.clock.Now().Add(plan.Granted)
+	}
+	parkExpiration(&pub, d, s.names.Queue, plan, due)
+	return pub
 }
 
 // writePark takes the parked copy's delivery tag, registers w as its waiter
