@@ -106,6 +106,9 @@ nothing if it did not. An orphan still remains for its window when the `Abort`
 fails or runs out of time, and when the server runs the claim script after the
 `Abort`, as a server that had stalled can.
 
+A window is rounded up to a whole millisecond, the longest
+`time.Duration` included.
+
 ## Tests
 
     go test ./...                              # the whole contract, on miniredis

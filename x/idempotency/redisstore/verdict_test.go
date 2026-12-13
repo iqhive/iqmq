@@ -2,6 +2,7 @@ package redisstore
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -151,6 +152,10 @@ func TestWindowMillisRoundsUp(t *testing.T) {
 		{time.Nanosecond, 1},
 		{0, 1},
 		{-time.Second, 1},
+		// A window for ever. Rounded by adding to it, it overflowed into a
+		// negative PX, and the server refused every commit of the claim.
+		{math.MaxInt64, 9_223_372_036_855},
+		{math.MaxInt64 / time.Millisecond * time.Millisecond, 9_223_372_036_854},
 	}
 	for _, c := range cases {
 		if got := windowMillis(c.in); got != c.want {

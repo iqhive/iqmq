@@ -469,7 +469,13 @@ func windowMillis(d time.Duration) int64 {
 	if d <= 0 {
 		return 1
 	}
-	return int64((d + time.Millisecond - 1) / time.Millisecond)
+	// Divided first: adding to a window near the longest Duration, a caller's
+	// "for ever", overflowed into a negative PX, which the server refuses.
+	ms := int64(d / time.Millisecond)
+	if d%time.Millisecond != 0 {
+		ms++
+	}
+	return ms
 }
 
 // validate mirrors x/idempotency's argument check. It is duplicated rather
