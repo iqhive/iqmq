@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -804,6 +805,32 @@ func TestRateLimitDoesNotExceedTheBurstAfterAnIdleSpell(t *testing.T) {
 	}
 	if c.count() != 2 {
 		t.Fatalf("the handler ran %d times, want 2", c.count())
+	}
+}
+
+func TestRateLimitRefillsWhateverTheBurstAndTheIdleTime(t *testing.T) {
+	// The tokens earned were added to those left before the sum was capped at
+	// Burst. With a Burst near the largest int, or centuries idle at a token a
+	// nanosecond, the sum overflowed and every later delivery was refused.
+	for _, burst := range []int{math.MaxInt, math.MaxInt - 1, 2, 1} {
+		for _, rate := range []float64{1e9, 1, 1e-9} {
+			for _, idle := range []time.Duration{3 * time.Second, 24 * 365 * time.Hour, math.MaxInt64} {
+				clk := newFakeClock()
+				h := mustRateLimit(t, middleware.RateLimitConfig{Rate: rate, Burst: burst, Clock: clk})(&calls{})
+				// At least one token is due before each delivery, so none may
+				// be refused.
+				due := time.Duration(float64(time.Second) / rate)
+				if idle < due {
+					idle = due
+				}
+				for i := range 3 {
+					if err := h.Handle(context.Background(), delivery("x")); err != nil {
+						t.Fatalf("burst %d, rate %g: delivery %d, each %v after the last = %v, want nil", burst, rate, i+1, idle, err)
+					}
+					clk.advance(idle)
+				}
+			}
+		}
 	}
 }
 

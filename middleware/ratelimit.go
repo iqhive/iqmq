@@ -105,22 +105,24 @@ func (b *bucket) take() (time.Duration, bool) {
 	defer b.mu.Unlock()
 	now := b.clk.Now()
 	if elapsed := now.Sub(b.last); elapsed > 0 {
-		gained := int64(elapsed / b.perToken)
-		if gained > 0 {
+		switch gained := int64(elapsed / b.perToken); {
+		case gained <= 0:
+		case gained >= b.burst-b.tokens:
+			// A full bucket accrues nothing, and that includes the
+			// remainder: it was earned while the bucket was already full,
+			// and carrying it granted the next token early, so a burst after
+			// an idle spell let Burst+1 deliveries through in less than one
+			// token's interval. The room left is compared, not the sum,
+			// which overflowed for a Burst near the largest int64 and left a
+			// bucket no delivery could get a token from.
+			b.tokens = b.burst
+			b.last = now
+		default:
 			b.tokens += gained
 			// Advance by exactly the tokens granted, so the remainder is
 			// not thrown away: dropping it would make the effective rate
 			// lower than the configured one by up to one token per call.
 			b.last = b.last.Add(time.Duration(gained) * b.perToken)
-			if b.tokens >= b.burst {
-				// A full bucket accrues nothing, and that includes the
-				// remainder: it was earned while the bucket was already
-				// full, and carrying it granted the next token early, so a
-				// burst after an idle spell let Burst+1 deliveries through
-				// in less than one token's interval.
-				b.tokens = b.burst
-				b.last = now
-			}
 		}
 	}
 	if b.tokens > 0 {
