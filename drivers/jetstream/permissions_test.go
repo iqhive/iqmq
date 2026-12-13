@@ -278,6 +278,7 @@ func TestARefusalOfTheTopicDoesNotFailAScheduledBatch(t *testing.T) {
 // refused. A responder on the domain's API subjects that never answers
 // stands in for a slow hub, so the request waits out its bound.
 func TestARefusalOfTheLocalAPIDoesNotEndARequestToAnotherDomain(t *testing.T) {
+	t.Parallel()
 	url := denyingServerIn(t, "leaf", "$JS.API.STREAM.>")
 	admin, err := natsgo.Connect(url, natsgo.UserInfo("admin", "p"))
 	if err != nil {
@@ -720,6 +721,7 @@ func TestAConsumerTheServerWillNotSubscribeForItsLimitIsResourceExhausted(t *tes
 // the slow call, and it gave the count one more round trip: the consumer
 // opened with a nil error on an inbox the server never subscribed.
 func TestAConsumerPastTheLimitIsRefusedWhileTheCallbacksAreBusy(t *testing.T) {
+	t.Parallel()
 	for _, handedOver := range []bool{true, false} {
 		name := "behind the connection's own error handler"
 		if !handedOver {
@@ -881,6 +883,7 @@ func limitBehindAHook(t *testing.T, hold time.Duration, hook func(*mq.Client)) (
 // first closed, opens. It used to wait for that count, and one whose wait ran
 // out left it to the next consumer, which was refused.
 func TestALateCountDoesNotRefuseTheNextConsumer(t *testing.T) {
+	// Serial: the refusal has 300ms to arrive.
 	c, first := limitBehindAHook(t, time.Second, nil)
 	actx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	_, err := c.Consumer(actx, mq.ConsumerConfig{Topic: "two", Subscription: "second"})
@@ -929,6 +932,7 @@ func TestAConsumerOpenedInsideTheReconnectHookIsAnsweredAtOnce(t *testing.T) {
 // cancellation, not with a refusal: it used to answer a retryable
 // ResourceExhausted the caller had not met.
 func TestACancelledConsumerEndsWithItsContextsError(t *testing.T) {
+	t.Parallel()
 	c, _ := limitBehindAHook(t, 2*time.Second, nil)
 	// The first refusal is answered from the last error; the second waits.
 	if _, err := c.Consumer(t.Context(), mq.ConsumerConfig{Topic: "two", Subscription: "second"}); mq.CodeOf(err) != mq.CodeResourceExhausted {
@@ -951,6 +955,7 @@ func TestACancelledConsumerEndsWithItsContextsError(t *testing.T) {
 // swallowed the later refusal's count, so that consumer opened with a nil
 // error on a subscription the server had refused.
 func TestConcurrentOpensLeaveNoDebtThatHidesARefusal(t *testing.T) {
+	t.Parallel()
 	// The reply subscription, one consumer, and one free.
 	srv, err := server.NewServer(&server.Options{
 		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,

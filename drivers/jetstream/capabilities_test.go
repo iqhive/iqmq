@@ -157,6 +157,7 @@ func TestCapabilityClaimsFollowTheStream(t *testing.T) {
 // capture: a confirmed one failed with a NotFound naming no reason, and a
 // ConfirmNone one was accepted and never fired.
 func TestAStreamThatCannotHoldTheSchedulesDoesNotClaimThem(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		entry string
 		want  bool
@@ -210,6 +211,7 @@ func TestAStreamThatCannotHoldTheSchedulesDoesNotClaimThem(t *testing.T) {
 // of a topic with ErrUnsupported. The claims were native on every stream,
 // and the work-queue refusals were CodeUnknown.
 func TestTheHistoryClaimsFollowTheStreamsRetention(t *testing.T) {
+	t.Parallel()
 	cli := []mq.Requirement{mq.RequireAtLeast(mq.FeatureReplay, mq.Conditional)}
 	for _, c := range []struct {
 		name                 string

@@ -325,6 +325,7 @@ func TestAsyncPublicationStalledAcrossAReconnectionIsLetOut(t *testing.T) {
 // turn a publication the stream acknowledged into one the caller retries. It
 // goes to a NoAck stream, so nothing but its own PubAck timeout resolves it.
 func TestAsyncPublicationTheLibraryKeptIsLeftToItsPubAck(t *testing.T) {
+	t.Parallel()
 	stream := provisionStream(t, func(cfg *sjs.StreamConfig) { cfg.NoAck = true })
 	b := openBackend(t, func(cfg *nq.Config) {
 		cfg.Stream, cfg.SubjectPrefix, cfg.ManageStream = stream, strings.ToLower(stream), false

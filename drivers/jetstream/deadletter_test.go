@@ -252,6 +252,7 @@ func TestTheCoreDeadLetterRouteTakesARejectedMessage(t *testing.T) {
 // another consumer of the durable, so Prefetch+4 such Rejects filled the
 // token table and the source handed out nothing again.
 func TestARejectWhoseDeadLetterCopyIsAmbiguousFreesItsSlot(t *testing.T) {
+	t.Parallel()
 	cfg := baseConfig(t)
 	cfg.StreamSubjects = []string{cfg.SubjectPrefix + ".orders"}
 	cfg.DeadLetterTopic = "dead"

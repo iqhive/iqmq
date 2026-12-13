@@ -251,6 +251,8 @@ func reconnectDepth(t *testing.T, nc *natsgo.Conn, d stackDepth) int {
 // the backend had the tracker its handlers use, and a refusal in between
 // dereferenced nil on nats.go's callback goroutine.
 func TestALimitRefusalWhileABackendOpensIsNotACrash(t *testing.T) {
+	// Serial: it keeps a CPU busy rather than waiting, which would slow the
+	// parallel tests' timing.
 	srv, err := server.NewServer(&server.Options{
 		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
 		JetStream: true, StoreDir: t.TempDir(), MaxSubs: 2,
@@ -308,6 +310,7 @@ func TestALimitRefusalWhileABackendOpensIsNotACrash(t *testing.T) {
 // and close cycles on a long-lived connection ended the process with a stack
 // overflow that nothing can recover from.
 func TestClosedBackendsDoNotDeepenTheConnectionsHandlers(t *testing.T) {
+	t.Parallel()
 	depth := make(stackDepth, 1)
 	nc, err := natsgo.Connect(sharedAddr, natsgo.ReconnectWait(10*time.Millisecond),
 		natsgo.ReconnectHandler(func(*natsgo.Conn) { depth.record() }))

@@ -48,6 +48,7 @@ func publishGood(tb testing.TB, c *mq.Client, topic string) {
 // can arrive, and TestAnUndecodableMessageIsDeadLettered is the configuration
 // that frees the slot.
 func TestAnUndecodableMessageIsNotRedeliveredInAHotLoop(t *testing.T) {
+	t.Parallel()
 	const ackWait = 2 * time.Second
 	b := openBackend(t, func(cfg *nq.Config) { cfg.AckWait = ackWait })
 	c := mq.NewClient(b)
@@ -88,6 +89,7 @@ func TestAnUndecodableMessageIsNotRedeliveredInAHotLoop(t *testing.T) {
 // Health stays Ready: the message was moved where an operator reads it, so
 // there is nothing wrong with the client to report.
 func TestAnUndecodableMessageIsDeadLettered(t *testing.T) {
+	t.Parallel()
 	const ackWait = time.Second
 	dlq := "dlq.undecodable"
 	b := openBackend(t, func(cfg *nq.Config) {

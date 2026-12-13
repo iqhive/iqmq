@@ -31,6 +31,7 @@ import (
 // This driver refuses that ack. TestStaleAckWouldOtherwiseSettleTheRedelivery is
 // the companion that shows the hazard is real rather than theoretical.
 func TestStaleAckIsRefused(t *testing.T) {
+	t.Parallel()
 	b := openBackend(t, func(c *nq.Config) { c.AckWait = 600 * time.Millisecond })
 	c := mq.NewClient(b)
 	topic := newTopic("stale")
@@ -86,6 +87,7 @@ func TestStaleAckIsRefused(t *testing.T) {
 // disqualifier, reproduced here so that the guard has something to be measured
 // against.
 func TestStaleAckWouldOtherwiseSettleTheRedelivery(t *testing.T) {
+	t.Parallel()
 	b := openBackend(t, func(c *nq.Config) { c.AckWait = 600 * time.Millisecond })
 	c := mq.NewClient(b)
 	topic := newTopic("stale-native")
@@ -125,6 +127,7 @@ func TestStaleAckWouldOtherwiseSettleTheRedelivery(t *testing.T) {
 // consumer's requeue found nothing to requeue: the message was gone. The
 // delivery's own lease is what refuses that ack.
 func TestStaleAckFromAnotherSourceIsRefused(t *testing.T) {
+	t.Parallel()
 	b := openBackend(t, func(c *nq.Config) { c.AckWait = time.Second })
 	c := mq.NewClient(b)
 	topic := newTopic("cross")
@@ -198,6 +201,7 @@ func receiveAny(tb testing.TB, consumers []*mq.ConsumerHandle, budget time.Durat
 // TestAckPreventsRedelivery is the positive half: an acknowledged message does
 // not come back when its lease would have expired.
 func TestAckPreventsRedelivery(t *testing.T) {
+	t.Parallel()
 	c := openClient(t, func(cfg *nq.Config) { cfg.AckWait = 600 * time.Millisecond })
 	topic := newTopic("acked")
 	cons := consumerOn(t, c, topic, "workers")
@@ -277,6 +281,7 @@ func TestNackRedeliversImmediately(t *testing.T) {
 // TestNackWithDelayHoldsTheMessageBack holds `-NAK {"delay":n}`: the server
 // holds the message, and nothing is held in this process.
 func TestNackWithDelayHoldsTheMessageBack(t *testing.T) {
+	t.Parallel()
 	c := openClient(t, func(cfg *nq.Config) { cfg.AckWait = 30 * time.Second })
 	topic := newTopic("delayed")
 	cons := consumerOn(t, c, topic, "workers")
@@ -300,6 +305,7 @@ func TestNackWithDelayHoldsTheMessageBack(t *testing.T) {
 // TestNackDropDestroysTheMessage holds the destructive verb: NackDrop is
 // `+TERM` and the message does not come back.
 func TestNackDropDestroysTheMessage(t *testing.T) {
+	t.Parallel()
 	c := openClient(t, func(cfg *nq.Config) { cfg.AckWait = 600 * time.Millisecond })
 	topic := newTopic("dropped")
 	cons := consumerOn(t, c, topic, "workers")
@@ -340,6 +346,7 @@ func TestRejectWithoutADeadLetterDestinationIsRefused(t *testing.T) {
 // TestRejectPublishesThenTerminates is the dead-letter route: a durable
 // publication to the dead-letter subject, and only then the Term.
 func TestRejectPublishesThenTerminates(t *testing.T) {
+	t.Parallel()
 	dlq := "dlq.holding"
 	b := openBackend(t, func(cfg *nq.Config) {
 		cfg.DeadLetterTopic = dlq
@@ -402,6 +409,7 @@ func TestRejectPublishesThenTerminates(t *testing.T) {
 // its lease expires. An implementation that terminated first passes none of the
 // last two.
 func TestDeadLetterPublishFailureNeverTerminates(t *testing.T) {
+	t.Parallel()
 	// The stream captures <prefix>.> ; the dead-letter topic is mapped under
 	// the prefix too, so it has to be pushed outside deliberately — a
 	// configuration whose dead-letter destination is a subject no stream
@@ -516,6 +524,7 @@ func TestASettlementWhoseContextHadEndedIsADefiniteFailure(t *testing.T) {
 // TestExtendKeepsTheLease holds `+WPI`: a handler that works for longer than its
 // lease keeps the delivery, and the message is not redelivered underneath it.
 func TestExtendKeepsTheLease(t *testing.T) {
+	t.Parallel()
 	c := openClient(t, func(cfg *nq.Config) { cfg.AckWait = time.Second })
 	topic := newTopic("slow")
 	cons := consumerOn(t, c, topic, "workers")
@@ -659,6 +668,7 @@ func TestConcurrentSettlementsSerialise(t *testing.T) {
 // TestCompetingConsumersShareOneDurable is two consumers of ONE
 // subscription compete, because one subscription is one durable.
 func TestCompetingConsumersShareOneDurable(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	topic := newTopic("groups")
 	a := consumerWith(t, c, mq.ConsumerConfig{Topic: topic, Subscription: "workers", Prefetch: 1})
@@ -795,6 +805,7 @@ func TestPrefetchBoundsTheDeliveriesInFlight(t *testing.T) {
 // FeatureWildcardSubscribe: the pattern becomes the durable's FilterSubjects and
 // a delivery reports the concrete subject it arrived on, not the pattern.
 func TestWildcardSubscriptionReportsTheResolvedTopic(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	root := newTopic("wild")
 	cons := consumerOn(t, c, root+".*", "workers")
@@ -867,6 +878,7 @@ func TestPatternReachingTheScheduleTreeIsRefused(t *testing.T) {
 // TestStartPositions holds the four start positions, all four of which this
 // broker really has.
 func TestStartPositions(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	topic := newTopic("start")
 	publish(t, c, topic, &mq.Message{Body: []byte("before")})
@@ -1091,6 +1103,7 @@ func TestARefusedUpdateTakesTheDurablesOwnSettings(t *testing.T) {
 // both records have been sent twice, so the ring is full of expired
 // deliveries when the redeliveries arrive.
 func TestARedeliveryThatWaitedInTheClientIsNotSettledLate(t *testing.T) {
+	t.Parallel()
 	const ackWait = 2 * time.Second
 	b, bcfg := openBackendCfg(t, func(c *nq.Config) { c.AckWait = ackWait })
 	topic, sub := newTopic("buffered"), "workers"
@@ -1177,6 +1190,7 @@ func TestARedeliveryThatWaitedInTheClientIsNotSettledLate(t *testing.T) {
 // earlier open is left as it is too: the subscription's settings are fixed
 // when its durable is made.
 func TestOpeningAConsumerLeavesTheExistingDurableAsItIs(t *testing.T) {
+	t.Parallel()
 	t.Run("an operator's", func(t *testing.T) {
 		b, bcfg := openBackendCfg(t)
 		topic, sub := newTopic("operator"), "workers"
@@ -1270,6 +1284,7 @@ func changedFields(is, was sjs.ConsumerConfig) []string {
 // valid ack early in the second delivery's ten seconds was refused as a lost
 // lease and the record came back, and so was an Extend of the lease it had.
 func TestTheLeaseOfARedeliveryFollowsTheDurablesBackOff(t *testing.T) {
+	t.Parallel()
 	b, bcfg := openBackendCfg(t)
 	topic, sub := newTopic("backoff"), "workers"
 	backoff := []time.Duration{time.Second, 10 * time.Second}
@@ -1451,6 +1466,7 @@ func TestADurableTheSourceCannotConsumeFromIsRefused(t *testing.T) {
 // with a degraded health the only sign. An open used to update the durable and
 // wipe both limits, which hid it.
 func TestADurableWhosePullLimitsAreBelowTheSourcesIsConsumedWithinThem(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name string
 		set  func(*sjs.ConsumerConfig)
@@ -1721,6 +1737,8 @@ func fetchFrom(t *testing.T, s mq.Source, budget time.Duration) (mq.DriverDelive
 // 300ms and nothing is fetched for two seconds, so several copies pile up — and
 // what the caller gets is the one that owns the record.
 func TestSupersededDeliveriesAreNotHandedOut(t *testing.T) {
+	// Serial: what Receive hands out has to be settled within what is left of a
+	// 300ms lease.
 	b := openBackend(t, func(cfg *nq.Config) { cfg.AckWait = 300 * time.Millisecond })
 	c := mq.NewClient(b)
 	topic := newTopic("superseded")
@@ -1778,6 +1796,7 @@ func TestSupersededDeliveriesAreNotHandedOut(t *testing.T) {
 //     seconds; TestDoubleNakIsNotABackgroundFailure is the one that fails when a
 //     double nak reports a background failure.
 func TestCloseRacesDeliveries(t *testing.T) {
+	t.Parallel()
 	rounds := 1500
 	if testing.Short() {
 		rounds = 100

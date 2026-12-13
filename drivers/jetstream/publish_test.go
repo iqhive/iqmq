@@ -541,6 +541,7 @@ func TestAScheduledPublicationsReceiptNamesNoMessage(t *testing.T) {
 // TestDeduplicationDiscardsARepeat holds the Nats-Msg-Id claim: the same key
 // inside the stream's duplicate window is stored once.
 func TestDeduplicationDiscardsARepeat(t *testing.T) {
+	t.Parallel()
 	c := openClient(t, func(cfg *nq.Config) { cfg.DuplicateWindow = time.Minute })
 	topic := newTopic("dedup")
 	cons := consumerWith(t, c, mq.ConsumerConfig{Topic: topic, Subscription: "workers", Prefetch: 8})
@@ -569,6 +570,7 @@ func TestDeduplicationDiscardsARepeat(t *testing.T) {
 // TestMessageTTLExpiresAMessage holds the conditional MessageTTL claim on a
 // stream that has AllowMsgTTL.
 func TestMessageTTLExpiresAMessage(t *testing.T) {
+	t.Parallel()
 	stream := provisionStream(t, func(cfg *sjs.StreamConfig) { cfg.AllowMsgTTL = true })
 	c := openOnStream(t, stream)
 	if !c.Capabilities().Has(mq.FeatureMessageTTL) {
@@ -610,6 +612,7 @@ func TestMessageTTLIsRefusedWithoutTheStreamFlag(t *testing.T) {
 // as it was: a confirmed publication failed with CodeUnknown after the round
 // trip, and a ConfirmNone one was accepted by Publish and never stored.
 func TestAMessageTTLBelowASecondIsRefusedBeforeIO(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	caps := c.Capabilities()
 	if !caps.Has(mq.FeatureMessageTTL) || !caps.Has(mq.FeatureScheduledPublish) {
@@ -687,6 +690,7 @@ func TestAMessageTTLIsWrittenInWholeSecondsRoundedUp(t *testing.T) {
 // tree with the topic as the target, and the server generates the message when
 // the schedule fires.
 func TestScheduledPublicationFiresLater(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	if !c.Capabilities().Has(mq.FeatureScheduledPublish) {
 		t.Skip("this server does not support message schedules")
@@ -726,6 +730,7 @@ func TestScheduledPublicationFiresLater(t *testing.T) {
 // so a subject built from that number alone made the second producer's first
 // schedule replace the first producer's.
 func TestScheduledPublicationsFromTwoProducersBothFire(t *testing.T) {
+	t.Parallel()
 	cfg := baseConfig(t)
 	open := func() *mq.Client {
 		c, err := nq.Open(t.Context(), cfg)
@@ -770,6 +775,7 @@ func TestScheduledPublicationsFromTwoProducersBothFire(t *testing.T) {
 // parses the fraction and fires at the time it names, so the time is written in
 // full and the message is not delivered before it.
 func TestScheduledPublicationIsNotDeliveredEarly(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	if !c.Capabilities().Has(mq.FeatureScheduledPublish) {
 		t.Skip("this server does not support message schedules")
@@ -802,6 +808,7 @@ func TestScheduledPublicationIsNotDeliveredEarly(t *testing.T) {
 // schedule before it fired, so a publication the stream had acknowledged was
 // never delivered, and a longer one left the delivered message with none.
 func TestAScheduledPublicationGivesItsTTLToTheMessage(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	caps := c.Capabilities()
 	if !caps.Has(mq.FeatureMessageTTL) || !caps.Has(mq.FeatureScheduledPublish) {
@@ -864,6 +871,7 @@ func TestScheduledPublicationIsRefusedWithoutTheStreamFlag(t *testing.T) {
 // MaxAge passes over, and the message it fires carries only the TTL the
 // publication asked for.
 func TestAScheduleOutlastsTheStreamsMaxAge(t *testing.T) {
+	t.Parallel()
 	c := openClient(t, func(cfg *nq.Config) {
 		cfg.MaxAge = 2 * time.Second
 		cfg.DuplicateWindow = time.Second
@@ -910,6 +918,8 @@ func TestAScheduleOutlastsTheStreamsMaxAge(t *testing.T) {
 // first ceiling, 1 in 20 did, because the server's scheduler fires after the
 // age check removes the schedule.
 func TestADelayPastMaxAgeIsRefusedWhereTheScheduleCannotOutlastIt(t *testing.T) {
+	// Serial: a schedule at MaxDelay fires just before MaxAge removes it, so a
+	// busy server could lose it.
 	const maxAge, maxDelay = 2 * time.Second, time.Second
 	stream := provisionStream(t, func(sc *sjs.StreamConfig) {
 		sc.MaxAge = maxAge
@@ -981,6 +991,7 @@ func TestADelayPastMaxAgeIsRefusedWhereTheScheduleCannotOutlastIt(t *testing.T) 
 // subject keeps it with no such note, since every schedule has a subject of
 // its own.
 func TestTheScheduleClaimFollowsWhetherTheStreamStoresSchedules(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name   string
 		mutate func(*sjs.StreamConfig)
@@ -1042,6 +1053,7 @@ func TestTheScheduleClaimFollowsWhetherTheStreamStoresSchedules(t *testing.T) {
 // is the oldest and is evicted first. The publication was acknowledged, and
 // the message is never delivered.
 func TestAPendingScheduleCountsAgainstTheStreamsLimits(t *testing.T) {
+	t.Parallel()
 	stream := provisionStream(t, func(sc *sjs.StreamConfig) {
 		sc.AllowMsgTTL = true
 		sc.AllowMsgSchedules = true
@@ -1095,6 +1107,7 @@ func TestAPendingScheduleCountsAgainstTheStreamsLimits(t *testing.T) {
 // MaxAge an operator added later removed every pending schedule further away
 // than it.
 func TestAScheduleOutlastsAMaxAgeAddedAfterOpen(t *testing.T) {
+	t.Parallel()
 	stream := provisionStream(t, func(sc *sjs.StreamConfig) {
 		sc.AllowMsgTTL = true
 		sc.AllowMsgSchedules = true
@@ -1131,6 +1144,7 @@ func TestAScheduleOutlastsAMaxAgeAddedAfterOpen(t *testing.T) {
 // TestUnsupportedPublishControlsAreRefusedBeforeIO holds a control this
 // broker has no way to honour is refused, and nothing is published.
 func TestUnsupportedPublishControlsAreRefusedBeforeIO(t *testing.T) {
+	t.Parallel()
 	c := openClient(t)
 	topic := newTopic("controls")
 	cons := consumerWith(t, c, mq.ConsumerConfig{Topic: topic, Subscription: "workers", Prefetch: 8})
@@ -1190,6 +1204,7 @@ func TestScheduleInThePastIsRefused(t *testing.T) {
 // TestMetadataModes holds the four modes, all four of which behave
 // differently on a broker whose headers are text lines.
 func TestMetadataModes(t *testing.T) {
+	t.Parallel()
 	binary := func() *mq.Message {
 		m := &mq.Message{Body: []byte("payload")}
 		m.Headers.Set("trace", []byte{0x00, 0xff})

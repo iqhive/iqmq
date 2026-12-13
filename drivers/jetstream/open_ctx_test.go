@@ -124,6 +124,7 @@ func TestOpenEndsTheDialAtItsContextsDeadline(t *testing.T) {
 // answer a round trip after the deadline has passed, and again after it has
 // reconnected.
 func TestOpensDeadlineDoesNotOutliveOpen(t *testing.T) {
+	t.Parallel()
 	cfg := baseConfig(t)
 	cfg.ReconnectWait = 10 * time.Millisecond
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)

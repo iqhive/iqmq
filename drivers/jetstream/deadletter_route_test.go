@@ -76,6 +76,7 @@ func TestADeadLetterCopyCarriesOnlyItsOwnReason(t *testing.T) {
 // settles nothing, an undecodable message stays in the stream, and both are
 // copied once a consumer of the dead-letter topic exists.
 func TestADeadLetterCopyOnAnInterestStreamWaitsForItsConsumer(t *testing.T) {
+	t.Parallel()
 	const ackWait = 2 * time.Second
 	for _, reject := range []bool{true, false} {
 		route := "Reject"

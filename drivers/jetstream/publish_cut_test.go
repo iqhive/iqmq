@@ -320,6 +320,7 @@ func closeEnds(t *testing.T, own driverkit.Ownership, wait func(*nq.Backend, mq.
 // waited for its own drain, so a process shutting down through a partition
 // with 20 consumers waited out 20 drains.
 func TestBackendCloseOnASilentServerDrainsTheSourcesTogether(t *testing.T) {
+	t.Parallel()
 	const sources, drain = 4, 2 * time.Second
 	for _, own := range []driverkit.Ownership{driverkit.ClientBorrowed, driverkit.ClientOwned} {
 		t.Run(own.String(), func(t *testing.T) {
@@ -366,6 +367,7 @@ func TestBackendCloseOnASilentServerDrainsTheSourcesTogether(t *testing.T) {
 // starts every consumer's shutdown before it waits for any, and is held to
 // the same.
 func TestClientCloseOnASilentServerDrainsTheConsumersTogether(t *testing.T) {
+	t.Parallel()
 	const consumers, drain = 4, 2 * time.Second
 	for _, how := range []string{"Close", "Shutdown"} {
 		for _, own := range []driverkit.Ownership{driverkit.ClientBorrowed, driverkit.ClientOwned} {
