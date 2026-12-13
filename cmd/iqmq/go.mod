@@ -3,22 +3,22 @@ module github.com/iqhive/iqmq/cmd/iqmq
 go 1.27.3
 
 require (
-	github.com/iqhive/iqmq v1.1.4
-	github.com/iqhive/iqmq/drivers/activemq v1.1.4
-	github.com/iqhive/iqmq/drivers/activemq/stomp v1.1.4
-	github.com/iqhive/iqmq/drivers/amqp10 v1.1.4
-	github.com/iqhive/iqmq/drivers/gcppubsub v1.1.4
-	github.com/iqhive/iqmq/drivers/jetstream v1.1.4
-	github.com/iqhive/iqmq/drivers/kafka v1.1.4
-	github.com/iqhive/iqmq/drivers/kafka/kafkago v1.1.4
-	github.com/iqhive/iqmq/drivers/nats v1.1.4
-	github.com/iqhive/iqmq/drivers/nsq v1.1.4
-	github.com/iqhive/iqmq/drivers/pulsar v1.1.4
-	github.com/iqhive/iqmq/drivers/rabbitmq v1.1.4
-	github.com/iqhive/iqmq/drivers/rabbitmq/amqp10 v1.1.4
-	github.com/iqhive/iqmq/drivers/redis v1.1.4
-	github.com/iqhive/iqmq/drivers/snssqs v1.1.4
-	github.com/iqhive/iqmq/drivers/sqs v1.1.4
+	github.com/iqhive/iqmq v1.1.5
+	github.com/iqhive/iqmq/drivers/activemq v1.1.5
+	github.com/iqhive/iqmq/drivers/activemq/stomp v1.1.5
+	github.com/iqhive/iqmq/drivers/amqp10 v1.1.5
+	github.com/iqhive/iqmq/drivers/gcppubsub v1.1.5
+	github.com/iqhive/iqmq/drivers/jetstream v1.1.5
+	github.com/iqhive/iqmq/drivers/kafka v1.1.5
+	github.com/iqhive/iqmq/drivers/kafka/kafkago v1.1.5
+	github.com/iqhive/iqmq/drivers/nats v1.1.5
+	github.com/iqhive/iqmq/drivers/nsq v1.1.5
+	github.com/iqhive/iqmq/drivers/pulsar v1.1.5
+	github.com/iqhive/iqmq/drivers/rabbitmq v1.1.5
+	github.com/iqhive/iqmq/drivers/rabbitmq/amqp10 v1.1.5
+	github.com/iqhive/iqmq/drivers/redis v1.1.5
+	github.com/iqhive/iqmq/drivers/snssqs v1.1.5
+	github.com/iqhive/iqmq/drivers/sqs v1.1.5
 )
 
 require (
@@ -29,7 +29,6 @@ require (
 	cloud.google.com/go/iam v1.15.1 // indirect
 	cloud.google.com/go/pubsub/v2 v2.8.0 // indirect
 	github.com/AthenZ/athenz v1.12.51 // indirect
-	github.com/Azure/go-amqp v1.7.0 // indirect
 	github.com/DataDog/zstd v1.5.7 // indirect
 	github.com/RoaringBitmap/roaring/v2 v2.30.0 // indirect
 	github.com/apache/pulsar-client-go v0.21.0 // indirect
@@ -63,6 +62,7 @@ require (
 	github.com/googleapis/gax-go/v2 v2.27.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.33.0 // indirect
 	github.com/hamba/avro/v2 v2.31.0 // indirect
+	github.com/iqhive/go-amqp v1.8.0 // indirect
 	github.com/iqhive/go-nsq v1.2.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
