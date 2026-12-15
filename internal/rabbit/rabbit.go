@@ -421,11 +421,38 @@ func IsDerived(name string) bool {
 	switch {
 	case strings.HasSuffix(name, DLQSuffix), strings.HasSuffix(name, DLXSuffix):
 		return true
-	case strings.Contains(name, DelayPrefix):
-		return true
 	default:
+		return isDelayQueue(name)
+	}
+}
+
+// isDelayQueue reports whether name has the form [DelayQueue] gives a delay
+// queue, "<queue>.delay.<bucket>" with the bucket in decimal. A name that only
+// contains ".delay." elsewhere, from a topic such as "orders.delay.eu", is a
+// subscription's queue.
+//
+// One subscription's queue does have the form: a subscription named with digits
+// only on a topic that ends in ".delay", such as "orders.workers.delay" and
+// "3200", whose queue is the 3.2 s bucket of "orders" and "workers". Those names
+// are accepted, and the driver keeps either from deleting the other
+// (drivers/rabbitmq TestDeleteSubscriptionDeletesItsDelayQueues), but
+// ParseQueue reads that queue as a delay queue.
+func isDelayQueue(name string) bool {
+	i := strings.LastIndex(name, DelayPrefix)
+	return i > 0 && isDecimal(name[i+len(DelayPrefix):])
+}
+
+// isDecimal reports whether s is a non-empty run of ASCII digits.
+func isDecimal(s string) bool {
+	if s == "" {
 		return false
 	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // CheckName is [checkName] for a name this package DERIVED rather than one a

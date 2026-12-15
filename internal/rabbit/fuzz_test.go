@@ -114,7 +114,10 @@ func FuzzRabbitNaming(f *testing.F) {
 				t.Fatalf("ParseQueue read the derived name %q as the subscription %q of the topic %q", name, gotSub, gotTopic)
 			}
 		}
-		if n.Queue != "" {
+		// The one subscription whose queue has a delay queue's form, a
+		// subscription named with digits only on a topic ending in ".delay",
+		// is accepted and reads back as a delay queue (isDelayQueue).
+		if n.Queue != "" && !isDelayQueue(n.Queue) {
 			gotTopic, gotSub, ok := ParseQueue(prefix, n.Queue)
 			if !ok || gotTopic != topic || gotSub != sub {
 				t.Fatalf("ParseQueue(%q, %q) = (%q, %q, %v), want (%q, %q, true)",

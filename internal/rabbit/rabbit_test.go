@@ -358,3 +358,25 @@ func TestVersionCompare(t *testing.T) {
 		t.Errorf("Compare is not a total order: %d %d", newer.Compare(older), newer.Compare(newer))
 	}
 }
+
+// TestATopicThatContainsTheDelayInfixKeepsItsQueue: only a name ending in
+// ".delay.<bucket>" is a delay queue. A topic that merely contained ".delay."
+// gave its subscription a queue ParseQueue read as a delay queue, which the
+// nightly fuzzing found with the topic "mXXq.delay.5555amq.5555".
+func TestATopicThatContainsTheDelayInfixKeepsItsQueue(t *testing.T) {
+	for _, c := range []struct{ prefix, topic, sub string }{
+		{"%`x55a5X", "mXXq.delay.5555amq.5555", "M55!KK05"},
+		{"", "orders.delay.eu", "workers"},
+		{"iqmq.", "orders.delay.5", "workers"},
+		{"", "orders.delay", "workers"},
+	} {
+		n, err := Derive(Config{Prefix: c.prefix, Topic: c.topic, Subscription: c.sub})
+		if err != nil {
+			t.Fatalf("Derive(%q, %q, %q): %v", c.prefix, c.topic, c.sub, err)
+		}
+		topic, sub, ok := ParseQueue(c.prefix, n.Queue)
+		if !ok || topic != c.topic || sub != c.sub {
+			t.Errorf("ParseQueue(%q, %q) = (%q, %q, %v), want (%q, %q, true)", c.prefix, n.Queue, topic, sub, ok, c.topic, c.sub)
+		}
+	}
+}

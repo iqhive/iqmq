@@ -1,0 +1,4 @@
+go test fuzz v1
+string("%`x55a5X")
+string("mXXq.delay.5555amq.5555")
+string("M55!KK05")
