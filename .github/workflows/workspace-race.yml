@@ -1,0 +1,56 @@
+name: workspace-race
+
+# Once a week, every module's race tests against this tree's other modules
+# (hack/workspace-race.sh). ci.yml builds each module against the released
+# siblings its go.mod names, so this is where a core change first meets this
+# tree's drivers before a release.
+
+on:
+  schedule:
+    - cron: "0 3 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# The cron is in the group so a manual run on main does not cancel or queue
+# behind the scheduled one.
+concurrency:
+  group: workspace-race-${{ github.workflow }}-${{ github.ref }}-${{ github.event.schedule }}
+  cancel-in-progress: false
+
+jobs:
+  groups:
+    name: enumerate module groups
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      groups: ${{ steps.list.outputs.groups }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+      - id: list
+        run: |
+          set -euo pipefail
+          groups="$(jq -c 'keys_unsorted' hack/module-groups.json)"
+          [ "$(printf '%s' "$groups" | jq length)" -gt 0 ] || { echo "no module groups" >&2; exit 1; }
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+
+  race:
+    name: race tests in workspace mode (${{ matrix.group }})
+    needs: groups
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # ratchet:actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: "**/go.sum"
+      - name: race tests of the group against this tree
+        env:
+          GROUP: ${{ matrix.group }}
+        run: ./hack/workspace-race.sh "$GROUP"
