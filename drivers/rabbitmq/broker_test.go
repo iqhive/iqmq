@@ -1866,7 +1866,7 @@ func TestDeleteSubscriptionDeletesItsDelayQueuesOnABroker(t *testing.T) {
 
 // TestDeleteSubscriptionLeavesAQueueNamedLikeItsDelayQueueOnABroker is the
 // collision case of TestDeleteSubscriptionDeletesItsDelayQueues on RabbitMQ,
-// for a quorum and a classic subscription queue: the subscription `3200` of
+// for a quorum and a classic subscription queue: an older client's subscription `3200` of
 // the topic `orders.workers.delay`, whose topic was deleted, has the queue
 // `orders.workers.delay.3200`, the name of orders/workers' 3.2 s delay queue.
 // RabbitMQ answers the delay queue's declaration of it with 406, so
@@ -1879,7 +1879,7 @@ func TestDeleteSubscriptionLeavesAQueueNamedLikeItsDelayQueueOnABroker(t *testin
 			cl := openBroker(t, cfg)
 			t.Cleanup(func() { _ = cl.Close() })
 			b := backendOf(t, cl)
-			other, err := b.Names("orders.workers.delay", "3200")
+			other, err := rq.OldNamesForTest(b, "orders.workers.delay", "3200")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1888,8 +1888,10 @@ func TestDeleteSubscriptionLeavesAQueueNamedLikeItsDelayQueueOnABroker(t *testin
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders.workers.delay", Name: "3200"}); err != nil {
-				t.Fatalf("EnsureSubscription: %v", err)
+			// Refused since v1.1.6, but a broker can hold the queue from an
+			// older client.
+			if err := rq.EnsureOldSubscriptionForTest(t.Context(), b, "orders.workers.delay", "3200"); err != nil {
+				t.Fatalf("declaring orders.workers.delay/3200 as an older client did: %v", err)
 			}
 			if err := publishOn(t, cl, "orders.workers.delay").Publish(t.Context(), &mq.Message{Body: []byte("kept")}); err != nil {
 				t.Fatal(err)

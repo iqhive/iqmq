@@ -159,7 +159,9 @@ broker closes the link with `amqp:not-found`, which maps to `CodeNotFound`.
 ## Consume path
 
 A source is a receiving link attached to `/queues/<topic>.<subscription>` with
-a credit window. No link is attached when the source is opened: the first fetch
+a credit window. The names are `drivers/rabbitmq`'s, with the same
+[naming rules](rabbitmq.md#topic-subscription-mapping), so a name those rules refuse is refused
+here too. No link is attached when the source is opened: the first fetch
 attaches one, so a broker that is down at that instant is a retryable fetch
 failure rather than a consumer that could not be constructed.
 

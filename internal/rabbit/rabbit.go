@@ -178,6 +178,16 @@ func Derive(cfg Config) (Names, error) {
 		return Names{}, err
 	}
 	n.Queue = exchange + "." + cfg.Subscription
+	if isDelayQueue(n.Queue) {
+		// The exchange ends in ".delay" and the subscription is a number, so
+		// the queue can be another subscription's delay queue:
+		// "orders.workers.delay" and "3200" give
+		// "orders.workers.delay.3200", the 3.2 s bucket of orders/workers.
+		// Up to v1.1.5 one client then parked that bucket's copies in the
+		// other subscription's queue, or bound the delay queue to the other
+		// topic, and two clients had the second declaration refused.
+		return Names{}, errName("subscription", errSubscriptionDelayQueue)
+	}
 	n.DeadLetterExchange = n.Queue + DLXSuffix
 	n.DeadLetterQueue = n.Queue + DLQSuffix
 	n.DeadLetterRoutingKey = DeadLetterKey
@@ -427,24 +437,25 @@ func IsDerived(name string) bool {
 }
 
 // isDelayQueue reports whether name has the form [DelayQueue] gives a delay
-// queue, "<queue>.delay.<bucket>" with the bucket in decimal. A name that only
+// queue, "<queue>.delay.<bucket>", the bucket written as [strconv.FormatInt]
+// writes a number of milliseconds from 1 ([isBucket]). A name that only
 // contains ".delay." elsewhere, from a topic such as "orders.delay.eu", is a
 // subscription's queue.
 //
-// One subscription's queue does have the form: a subscription named with digits
-// only on a topic that ends in ".delay", such as "orders.workers.delay" and
-// "3200", whose queue is the 3.2 s bucket of "orders" and "workers". Those names
-// are accepted, and the driver keeps either from deleting the other
-// (drivers/rabbitmq TestDeleteSubscriptionDeletesItsDelayQueues), but
-// ParseQueue reads that queue as a delay queue.
+// A subscription named with a number from 1 up on a topic whose exchange ends
+// in ".delay" would have a queue of that form, such as
+// "orders.workers.delay.3200", the 3.2 s bucket of orders/workers, and [Derive]
+// refuses it. A broker can still hold one an older client made, and
+// drivers/rabbitmq's DeleteSubscription leaves it alone.
 func isDelayQueue(name string) bool {
 	i := strings.LastIndex(name, DelayPrefix)
-	return i > 0 && isDecimal(name[i+len(DelayPrefix):])
+	return i > 0 && isBucket(name[i+len(DelayPrefix):])
 }
 
-// isDecimal reports whether s is a non-empty run of ASCII digits.
-func isDecimal(s string) bool {
-	if s == "" {
+// isBucket reports whether s is a delay queue's bucket as [DelayQueue] writes
+// it: decimal digits, the first of them not 0. "0" and "007" are no bucket's.
+func isBucket(s string) bool {
+	if s == "" || s[0] == '0' {
 		return false
 	}
 	for i := range len(s) {
@@ -552,6 +563,8 @@ var (
 		"iqmq/rabbitmq: a subscription name may not contain \".\": the queue is named \"<topic>.<subscription>\" and a dotted subscription makes that name ambiguous")
 	errSubscriptionReserved = errcode.New(errcode.InvalidArgument,
 		"iqmq/rabbitmq: the subscription names one of this driver's own derived queues (\"dlq\", \"dlx\", \"delay\"), whose name would then be a real subscription's queue too")
+	errSubscriptionDelayQueue = errcode.New(errcode.InvalidArgument,
+		"iqmq/rabbitmq: a subscription named with a number from 1 up, written without leading zeros, cannot be on a topic whose exchange, \"<prefix><topic>\", ends in \".delay\": its queue, \"<prefix><topic>.<subscription>\", has the form of a delay queue's name, \"<queue>.delay.<milliseconds>\", and can be another subscription's")
 	errPatternWord = errcode.New(errcode.InvalidArgument,
 		"iqmq/rabbitmq: \"*\" and \"#\" match whole dot-separated words, so a pattern may not put one inside a word")
 )

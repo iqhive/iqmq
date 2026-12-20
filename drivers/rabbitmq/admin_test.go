@@ -670,14 +670,16 @@ func TestDeleteSubscriptionDeletesItsDelayQueues(t *testing.T) {
 			t.Error("DeleteSubscription left the subscription's queue")
 		}
 	})
-	t.Run("a subscription named like a delay queue", func(t *testing.T) {
+	t.Run("an older client's subscription named like a delay queue", func(t *testing.T) {
 		// The topic `orders.workers.delay` and its subscription `3200` have
 		// the queue `orders.workers.delay.3200`, which is also the name of the
 		// subscription orders/workers' delay queue for the 3.2 s bucket.
 		t.Parallel()
 		broker, client, admin := adminOf(t, ttlArm)
-		if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders.workers.delay", Name: "3200"}); err != nil {
-			t.Fatalf("EnsureSubscription: %v", err)
+		// Refused since v1.1.6 (TestASubscriptionNamedLikeADelayQueueIsRefused),
+		// but a broker can hold the queue from an older client.
+		if err := rq.EnsureOldSubscriptionForTest(t.Context(), backendOf(t, client), "orders.workers.delay", "3200"); err != nil {
+			t.Fatalf("declaring orders.workers.delay/3200 as an older client did: %v", err)
 		}
 		if err := publishOn(t, client, "orders.workers.delay").Publish(t.Context(), &mq.Message{Body: []byte("kept")}); err != nil {
 			t.Fatal(err)
@@ -702,14 +704,16 @@ func TestDeleteSubscriptionDeletesItsDelayQueues(t *testing.T) {
 			}
 		}
 	})
-	t.Run("a subscription named like a delay queue whose topic was deleted", func(t *testing.T) {
+	t.Run("an older client's subscription named like a delay queue whose topic was deleted", func(t *testing.T) {
 		// DeleteTopic leaves a topic's subscriptions' queues, so no exchange
 		// tells this queue from a delay queue. The check used to be that
 		// exchange's (review 11, B1).
 		t.Parallel()
 		broker, client, admin := adminOf(t, ttlArm)
-		if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders.workers.delay", Name: "3200"}); err != nil {
-			t.Fatalf("EnsureSubscription: %v", err)
+		// Refused since v1.1.6 (TestASubscriptionNamedLikeADelayQueueIsRefused),
+		// but a broker can hold the queue from an older client.
+		if err := rq.EnsureOldSubscriptionForTest(t.Context(), backendOf(t, client), "orders.workers.delay", "3200"); err != nil {
+			t.Fatalf("declaring orders.workers.delay/3200 as an older client did: %v", err)
 		}
 		if err := publishOn(t, client, "orders.workers.delay").Publish(t.Context(), &mq.Message{Body: []byte("kept")}); err != nil {
 			t.Fatal(err)
@@ -735,6 +739,48 @@ func TestDeleteSubscriptionDeletesItsDelayQueues(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestASubscriptionNamedLikeADelayQueueIsRefused: the subscription "3200" of
+// the topic "orders.workers.delay" has the queue "orders.workers.delay.3200",
+// which is also orders/workers' delay queue for the 3.2 s bucket. RabbitMQ
+// refuses a queue declared again with other arguments, so the two could not
+// both work: whichever came first broke the 3.2 s delayed nacks of
+// orders/workers or the other subscription. EnsureSubscription and a
+// consumer's open refuse the pair with CodeInvalidArgument before any I/O, on
+// either delay arm, because clients on other arms share the names.
+func TestASubscriptionNamedLikeADelayQueueIsRefused(t *testing.T) {
+	t.Parallel()
+	if v, old := rootModuleBefore(t, "v1.1.6"); old {
+		t.Skipf("the root module this build links is %s; the refusal is in internal/rabbit from v1.1.6", v)
+	}
+	for name, kind := range map[string]delay.Kind{"ttldlx": delay.TTLDLX, "plugin": delay.Plugin} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			broker, client, admin := adminOf(t, func(c *rq.Config) { c.Declare, c.DelayKind = true, kind })
+			broker.SetDelayedMessagePlugin(kind == delay.Plugin)
+			err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders.workers.delay", Name: "3200"})
+			if mq.CodeOf(err) != mq.CodeInvalidArgument {
+				t.Errorf("EnsureSubscription(orders.workers.delay, 3200) = %v, want CodeInvalidArgument", err)
+			}
+			cons, err := client.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders.workers.delay", Subscription: "3200"})
+			if err == nil {
+				_ = cons.Close()
+			}
+			if mq.CodeOf(err) != mq.CodeInvalidArgument {
+				t.Errorf("Consumer(orders.workers.delay, 3200) = %v, want CodeInvalidArgument", err)
+			}
+			broker.Sync()
+			if _, ok := broker.Queue("orders.workers.delay.3200"); ok {
+				t.Error("the refused subscription's queue was declared")
+			}
+			// The subscription "3200" of another topic is a subscription
+			// like any other.
+			if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders", Name: "3200"}); err != nil {
+				t.Errorf("EnsureSubscription(orders, 3200) = %v, want nil", err)
+			}
+		})
+	}
 }
 
 // parkInADelayQueue makes one delayed nack of 3 s on orders/workers, on the

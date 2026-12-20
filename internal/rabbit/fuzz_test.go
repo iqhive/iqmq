@@ -44,6 +44,7 @@ func FuzzRabbitNaming(f *testing.F) {
 	f.Add("", "*", "*")
 	f.Add("", ".", ".")
 	f.Add("", "orders", strings.Repeat("w", MaxNameLen))
+	f.Add("", "orders.workers.delay", "3200")
 
 	f.Fuzz(func(t *testing.T, prefix, topic, sub string) {
 		// The dead-letter topic is drawn from the SAME corpus as the topic,
@@ -114,10 +115,37 @@ func FuzzRabbitNaming(f *testing.F) {
 				t.Fatalf("ParseQueue read the derived name %q as the subscription %q of the topic %q", name, gotSub, gotTopic)
 			}
 		}
-		// The one subscription whose queue has a delay queue's form, a
-		// subscription named with digits only on a topic ending in ".delay",
-		// is accepted and reads back as a delay queue (isDelayQueue).
-		if n.Queue != "" && !isDelayQueue(n.Queue) {
+		if n.Queue != "" && IsDerived(n.Queue) {
+			t.Fatalf("Derive(%q, %q, %q) accepted the queue %q, which has the name of a derived queue: "+
+				"another subscription's dead-letter or delay queue", prefix, topic, sub, n.Queue)
+		}
+		// (3b) This subscription's delay queues are nobody's queue. The
+		// subscription whose queue would have a delay queue's name is
+		// refused under this prefix, and under none, where its topic is the
+		// whole exchange name.
+		for _, bucket := range []int64{1, 100, 3200} {
+			if n.Queue == "" {
+				break
+			}
+			dq, err := DelayQueue(n.Queue, bucket)
+			if err != nil {
+				continue
+			}
+			if !IsDerived(dq) {
+				t.Fatalf("IsDerived(%q) = false for the delay queue of %q", dq, n.Queue)
+			}
+			stem, last := dq[:strings.LastIndexByte(dq, '.')], dq[strings.LastIndexByte(dq, '.')+1:]
+			for _, other := range []Config{
+				{Prefix: prefix, Topic: strings.TrimPrefix(stem, prefix), Subscription: last},
+				{Topic: stem, Subscription: last},
+			} {
+				if o, err := Derive(other); err == nil {
+					t.Fatalf("Derive(%q, %q, %q) accepted the queue %q, the delay queue of %q",
+						other.Prefix, other.Topic, other.Subscription, o.Queue, n.Queue)
+				}
+			}
+		}
+		if n.Queue != "" {
 			gotTopic, gotSub, ok := ParseQueue(prefix, n.Queue)
 			if !ok || gotTopic != topic || gotSub != sub {
 				t.Fatalf("ParseQueue(%q, %q) = (%q, %q, %v), want (%q, %q, true)",

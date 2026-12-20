@@ -369,6 +369,8 @@ func TestATopicThatContainsTheDelayInfixKeepsItsQueue(t *testing.T) {
 		{"", "orders.delay.eu", "workers"},
 		{"iqmq.", "orders.delay.5", "workers"},
 		{"", "orders.delay", "workers"},
+		{"", "orders.workers.delay", "0"},
+		{"iqmq.", "orders.workers.delay", "007"},
 	} {
 		n, err := Derive(Config{Prefix: c.prefix, Topic: c.topic, Subscription: c.sub})
 		if err != nil {
@@ -378,5 +380,49 @@ func TestATopicThatContainsTheDelayInfixKeepsItsQueue(t *testing.T) {
 		if !ok || topic != c.topic || sub != c.sub {
 			t.Errorf("ParseQueue(%q, %q) = (%q, %q, %v), want (%q, %q, true)", c.prefix, n.Queue, topic, sub, ok, c.topic, c.sub)
 		}
+	}
+}
+
+// TestASubscriptionCannotBeNamedLikeADelayQueue: the delay queue of the
+// subscription "workers" of the topic "orders" for the 3.2 s bucket is
+// "orders.workers.delay.3200", which is also the queue of the subscription
+// "3200" of the topic "orders.workers.delay". Up to v1.1.5 one client parked
+// the 3.2 s delayed nacks of orders/workers in the other subscription's queue,
+// or bound the delay queue to the other topic, and two clients had the second
+// declaration refused. A subscription named with a number from 1 up on a topic
+// whose exchange ends in ".delay" is refused, and nothing near it is: a
+// number with a leading zero is no bucket's.
+func TestASubscriptionCannotBeNamedLikeADelayQueue(t *testing.T) {
+	for _, c := range []struct {
+		prefix, topic, sub string
+		bucket             int64
+	}{
+		{"iqmq.", "orders.workers.delay", "3200", 3200},
+		{"iqmq.", "orders.workers.delay", "1", 1},
+		// The prefix and the topic together make the exchange.
+		{"iqmq.orders.workers.", "delay", "100", 100},
+	} {
+		n, err := Derive(Config{Prefix: c.prefix, Topic: c.topic, Subscription: c.sub})
+		if !errors.Is(err, errSubscriptionDelayQueue) || mq.CodeOf(err) != mq.CodeInvalidArgument {
+			delayQueue, _ := DelayQueue("iqmq.orders.workers", c.bucket)
+			t.Errorf("Derive(%q, %q, %q) = (%q, %v), want the CodeInvalidArgument refusal: "+
+				"orders/workers' delay queue is %q", c.prefix, c.topic, c.sub, n.Queue, err, delayQueue)
+		}
+	}
+	for _, ok := range []struct{ topic, sub string }{
+		{"orders.workers.delay", "0"},
+		{"orders.workers.delay", "007"},
+		{"orders.workers.delay", "eu3200"},
+		{"orders.workers.delay", "workers"},
+		{"orders.workers.delayed", "3200"},
+		{"orders.delay.workers", "3200"},
+		{"orders", "3200"},
+	} {
+		if _, err := Derive(Config{Prefix: "iqmq.", Topic: ok.topic, Subscription: ok.sub}); err != nil {
+			t.Errorf("Derive(%s, %s) = %v, want nil: its queue is no delay queue's", ok.topic, ok.sub, err)
+		}
+	}
+	if err := CheckSubscription("3200"); err != nil {
+		t.Errorf("CheckSubscription(3200) = %v, want nil: the name is refused only with a topic ending in .delay", err)
 	}
 }
