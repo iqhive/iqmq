@@ -4532,7 +4532,9 @@ differently from an ordinary failure.</p>
 broker closes the link with <code>amqp:not-found</code>, which maps to <code>CodeNotFound</code>.</p>
 <h2 id="consume-path">Consume path<a class="headerlink" href="#consume-path" title="Permanent link">&para;</a></h2>
 <p>A source is a receiving link attached to <code>/queues/&lt;topic&gt;.&lt;subscription&gt;</code> with
-a credit window. No link is attached when the source is opened: the first fetch
+a credit window. The names are <code>drivers/rabbitmq</code>'s, with the same
+<a href="../rabbitmq/#topic-subscription-mapping">naming rules</a>, so a name those rules refuse is refused
+here too. No link is attached when the source is opened: the first fetch
 attaches one, so a broker that is down at that instant is a retryable fetch
 failure rather than a consumer that could not be constructed.</p>
 <p>Credit is the AMQP 1.0 answer to <code>basic.qos</code>, and it is the only window this
