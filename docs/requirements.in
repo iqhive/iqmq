@@ -8,5 +8,5 @@
 #   pip-compile --generate-hashes --output-file=docs/requirements.txt docs/requirements.in
 #
 # Dependabot's pip block keeps both files current.
-mkdocs-material>=9.8.0,<10
+mkdocs-material>=9.8.3,<10
 mike>=2.2.0,<3
