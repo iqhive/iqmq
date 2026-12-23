@@ -1,7 +1,7 @@
-github.com/iqhive/iqmq v1.1.5 h1:fPpiTvLWE4+kZfNy0SATqI2wYbCB+CTAh4bNbweoMJA=
-github.com/iqhive/iqmq v1.1.5/go.mod h1:fMUSBiaQogf5x4mhrPVVtVq4qzbh0fgpHXT1GMoIQP8=
-github.com/iqhive/iqmq/drivers/kafka v1.1.5 h1:4gce8ILxnyiUChh273c0QvJJ/f2SD5xeARrUM7YWGjo=
-github.com/iqhive/iqmq/drivers/kafka v1.1.5/go.mod h1:yRgdN2Fj41f2zZ49Q8P6hYmom2/a1ydFFiufkqALBgM=
+github.com/iqhive/iqmq v1.1.6 h1:nFCtYKnyMo+F3d2O8ehhM4b5QfXyKXYlBDuMa3vfOMY=
+github.com/iqhive/iqmq v1.1.6/go.mod h1:fMUSBiaQogf5x4mhrPVVtVq4qzbh0fgpHXT1GMoIQP8=
+github.com/iqhive/iqmq/drivers/kafka v1.1.6 h1:UJ1XYJsxKLHGGPBsyiP7P1lo7OGolHQiWtFhaVggNBI=
+github.com/iqhive/iqmq/drivers/kafka v1.1.6/go.mod h1:FT8IYFFae0hv/txki0sXE/xDN/tGPkI4bDmmVvAyAWs=
 github.com/klauspost/compress v1.20.3 h1:zWNoFqq/lSuYQRim3dUXlXeA0IqwuZGicdG5ZTfY5j4=
 github.com/klauspost/compress v1.20.3/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/pierrec/lz4/v4 v4.1.33 h1:GjG1TJ1V4IzKP8L96muuuDNpTwd7D+l2ccXrjAbe014=

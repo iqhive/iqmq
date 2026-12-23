@@ -6,8 +6,8 @@ module github.com/iqhive/iqmq/examples/typed-json
 go 1.27.3
 
 require (
-	github.com/iqhive/iqmq v1.1.5
-	github.com/iqhive/iqmq/codec/jsonv2 v1.1.5
+	github.com/iqhive/iqmq v1.1.6
+	github.com/iqhive/iqmq/codec/jsonv2 v1.1.6
 )
 
 replace github.com/iqhive/iqmq => ../../

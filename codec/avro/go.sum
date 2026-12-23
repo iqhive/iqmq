@@ -2,8 +2,8 @@ github.com/go-viper/mapstructure/v2 v2.5.0 h1:vM5IJoUAy3d7zRSVtIwQgBj7BiWtMPfmPE
 github.com/go-viper/mapstructure/v2 v2.5.0/go.mod h1:oJDH3BJKyqBA2TXFhDsKDGDTlndYOZ6rGS0BRZIxGhM=
 github.com/iqhive/avro/v2 v2.37.2 h1:YGXnP8m1dOehR4ys4/54JS3Mq1s4dGuTcOKz/bYDrfw=
 github.com/iqhive/avro/v2 v2.37.2/go.mod h1:ud052WJZ3oQ7hCkhBVqn0G1LkTX50yGH6WeBCK1abz4=
-github.com/iqhive/iqmq v1.1.5 h1:fPpiTvLWE4+kZfNy0SATqI2wYbCB+CTAh4bNbweoMJA=
-github.com/iqhive/iqmq v1.1.5/go.mod h1:fMUSBiaQogf5x4mhrPVVtVq4qzbh0fgpHXT1GMoIQP8=
+github.com/iqhive/iqmq v1.1.6 h1:nFCtYKnyMo+F3d2O8ehhM4b5QfXyKXYlBDuMa3vfOMY=
+github.com/iqhive/iqmq v1.1.6/go.mod h1:fMUSBiaQogf5x4mhrPVVtVq4qzbh0fgpHXT1GMoIQP8=
 github.com/modern-go/reflect2 v1.0.2 h1:xBagoLtFs94CBntxluKeaWgTMpvLxC4ur3nMaC9Gz0M=
 github.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
