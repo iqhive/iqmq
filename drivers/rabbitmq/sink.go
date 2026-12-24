@@ -27,7 +27,7 @@ var (
 // sink is one publisher: one AMQP channel, one confirm-tag sequence, one
 // confirm strategy.
 //
-// The locks are the whole design. `pubMu` is held across THREE things that
+// The locks are the whole design. The `turn` is held across THREE things that
 // have to happen together — taking the next delivery tag, encoding the
 // publication, and writing the frame — because the broker numbers
 // publications in the order their frames reach it. A sink that took a tag,
@@ -36,13 +36,13 @@ var (
 // than a crash. It is NOT held across the wait for the confirm: that would
 // make every strategy per-message.
 //
-// `mu` guards the bookkeeping, and it is released BEFORE the write. Under a
-// `connection.blocked` alarm the broker stops reading, so the write can block
+// `mu` guards the bookkeeping, and it is released BEFORE the write. A write
+// that began before the driver heard of a `connection.blocked` alarm can block
 // for as long as the alarm lasts, and the loop that applies confirms and
 // returns needs `mu`. amqp091 abandons a notification it cannot hand over
 // within five seconds, so a loop parked behind the write lost a `basic.return`
 // and reported the returned publication Confirmed when its ack arrived. The
-// loop never takes `pubMu`, which is what keeps it reading.
+// loop never takes the turn, which is what keeps it reading.
 type sink struct {
 	b     *Backend
 	topic string
@@ -72,11 +72,11 @@ type sink struct {
 	// `mu` across that would block every publication for the length of a
 	// round trip.
 	attachMu sync.Mutex
-	// pubMu keeps publish order: [sink.admit] holds it from taking the tag to
+	// turn keeps publish order: [sink.admit] holds it from taking the tag to
 	// the end of the write, and it is what `buf` is guarded by. Nothing that
 	// reads the channel's notifications takes it. Taken before `mu`, never
 	// while holding it.
-	pubMu sync.Mutex
+	turn turn
 
 	mu sync.Mutex
 	// ch is the current channel, or nil while a reconnection is in flight.
@@ -153,7 +153,7 @@ type sink struct {
 	// on the steady path.
 	free []*pending
 	// buf is the reusable encoding buffer. See [publishing]. It is guarded by
-	// `pubMu`, not `mu`: the write reads it after `mu` is released.
+	// `turn`, not `mu`: the write reads it after `mu` is released.
 	buf publishing
 	// progress is closed and replaced whenever a publication resolves, which
 	// is the broadcast a window wait and a flush park on. It is the idiom
@@ -175,7 +175,7 @@ type sink struct {
 	// only thing that could explain the stall, which is the failure the
 	// specification's "answered without I/O" exists to prevent
 	// (`TestCriticalHealthDoesNotWaitForAPublicationInFlight`). The write now
-	// holds only `pubMu`, and Health still takes neither. Written only where
+	// holds only the turn, and Health still takes neither. Written only where
 	// `ch` is, under `mu`.
 	stranded atomic.Bool
 	// repairing is set while this publisher's one repair attempt is in flight.
@@ -289,6 +289,7 @@ func (b *Backend) newSink(ctx context.Context, cfg mq.SinkConfig, n rabbit.Names
 		env:        env,
 		force:      force,
 		opts:       b.options(cfg.Metadata),
+		turn:       newTurn(),
 		waiting:    make(map[uint64]*pending, strategy.Window()),
 		progress:   make(chan struct{}),
 		closed:     make(chan struct{}),
@@ -1012,9 +1013,11 @@ func (s *sink) publish(ctx context.Context, via *replyPublisher, m *mq.Message, 
 	}
 }
 
-// admit takes the tag, encodes the publication and writes the frame, all under
-// the sink's publish-order lock. See [sink] for why the three are one critical
-// section, and for why `mu` is released before the write.
+// admit takes the tag, encodes the publication and writes the frame, all in the
+// sink's publish-order turn, which it waits for while the broker is not reading
+// the connection as well ([Backend.takeToPublish]). See [sink] for why the
+// three are one critical section, and for why `mu` is released before the
+// write.
 //
 // m is the caller's message and wire is what goes on the wire, which is a
 // different message when the envelope wrapped it. The wrapped copy carries
@@ -1023,16 +1026,18 @@ func (s *sink) publish(ctx context.Context, via *replyPublisher, m *mq.Message, 
 // of them by the topic.
 func (s *sink) admit(ctx context.Context, via *replyPublisher, m, wire *mq.Message, o *mq.PublishOptions, done func(error), release *func()) (uint64, *pending, confirm.Action, error) {
 	// What a write into a closed channel resolved. The deferred finish is
-	// registered first so that it runs AFTER the deferred unlock: see
+	// registered first so that it runs AFTER the turn is given back: see
 	// [sink.finish] for why it runs outside the lock -- and a callback that
-	// publishes again needs `pubMu` as much as `mu`.
+	// publishes again needs the turn as much as `mu`.
 	var (
 		resolved []*pending
 		out      []confirm.Outcome
 	)
 	defer func() { s.finish(resolved, out) }()
-	s.pubMu.Lock()
-	defer s.pubMu.Unlock()
+	if err := s.takeTurn(ctx, via); err != nil {
+		return 0, nil, 0, err
+	}
+	defer s.turn.give()
 	st, err := s.stage(via, m, wire, o, done, release)
 	if err != nil {
 		return 0, nil, 0, err
@@ -1071,6 +1076,16 @@ func (s *sink) admit(ctx context.Context, via *replyPublisher, m, wire *mq.Messa
 	resolved, out = s.wroteLocked(via, st)
 	s.mu.Unlock()
 	return st.tag, st.p, st.action, nil
+}
+
+// takeTurn is [Backend.takeToPublish] for this publisher. One with no channel
+// writes nothing, so during an alarm it does not wait for the alarm's end to
+// say why ([sink.stage]).
+func (s *sink) takeTurn(ctx context.Context, via *replyPublisher) error {
+	if s.b.blocked.Load() && s.stranded.Load() && (via == nil || !via.isClosed()) {
+		return s.detachedError()
+	}
+	return s.b.takeToPublish(ctx, s.turn, s.topic, s.closed, via.closing())
 }
 
 // wroteLocked ends the write of a publication, st, that the library has
@@ -1116,7 +1131,7 @@ type staged struct {
 
 // stage is the half of [sink.admit] that needs `mu`: it encodes the
 // publication into the sink's buffer, takes its delivery tag and registers its
-// waiter. The caller holds `pubMu`, which is what keeps the buffer and the tag
+// waiter. The caller holds the turn, which is what keeps the buffer and the tag
 // its own until the frame has been written.
 //
 // The strategy's action is decided here rather than after the write because
@@ -1141,7 +1156,7 @@ func (s *sink) stage(via *replyPublisher, m, wire *mq.Message, o *mq.PublishOpti
 	}
 	// The token goes on every `mandatory` publication, whatever the strategy.
 	// The per-message strategy keeps one publication outstanding only per
-	// CALLER: `Publish` is safe for concurrent use and `pubMu` does not span
+	// CALLER: `Publish` is safe for concurrent use and the turn does not span
 	// the wait for the confirm, so two goroutines leave two publications
 	// outstanding on one channel. A return between them had no candidate the
 	// tracker would name, it was dropped, and the unroutable publication was
@@ -1722,7 +1737,7 @@ func (s *sink) detachLocked(cause error) ([]*pending, []confirm.Outcome) {
 // leaveWritesLocked takes the publication still inside the client library's
 // write, if one is, out of a detach's ambiguous outcomes, and leaves its
 // answer to the write ([pending.detached]): only the write's return says
-// whether the library wrote it. pubMu orders the writes, so there is at most
+// whether the library wrote it. The turn orders the writes, so there is at most
 // one. `mu` is held.
 //
 // The detach used to answer it as ambiguous with the rest, and a write the
@@ -1832,9 +1847,10 @@ func (s *sink) detached() bool { return !s.isClosed() && s.stranded.Load() }
 // a blocked connection before the client closes its publishers, and a
 // publication that met the closed channel then was told "the driver is
 // attaching another", retryable, by a client that would attach nothing again
-// (TestClientCloseEndsAPublicationParkedInAFullSocketOnABroker).
+// (TestClientCloseEndsAPublicationParkedInAFullSocketOnABroker). So is a
+// publisher whose own Close came first.
 func (s *sink) detachedError() error {
-	if s.b.closing() {
+	if s.isClosed() || s.b.closing() {
 		return mq.ErrClosed
 	}
 	if s.repairing.Load() || s.b.reconnectPending() {

@@ -39,6 +39,14 @@ import (
 // is broker-wide, so those tests are not parallel and clear it on the way
 // out.
 
+// overBuffers is the size of a body that RabbitMQ accepts (max_message_size is
+// 16 MiB) and the buffers of a connection it is not reading do not hold: they
+// took 5.7 MB on the host these tests were written on.
+//
+// RabbitMQ stops reading at the header of the publication that meets an alarm,
+// so one of this size stays inside its write until the alarm clears.
+const overBuffers = 15 << 20
+
 // brokerConfig is a Config for the broker the environment names, with a
 // prefix of its own so that a run leaves its topology apart from any other's,
 // or it skips the test.
@@ -592,7 +600,7 @@ func alarmDuringAReconnectionOnABroker(t *testing.T, clear bool) {
 
 // TestAConsumerClosedBehindAFullSocketReturnsOnABroker is
 // TestAConsumerClosedBehindAFullSocketReturns under a real memory alarm, with
-// publications of 8 MiB to fill the socket's buffers.
+// a publication the socket's buffers do not hold.
 func TestAConsumerClosedBehindAFullSocketReturnsOnABroker(t *testing.T) {
 	cfg := brokerConfig(t)
 	container := os.Getenv("IQMQ_RABBITMQ_CONTAINER")
@@ -624,18 +632,14 @@ func TestAConsumerClosedBehindAFullSocketReturnsOnABroker(t *testing.T) {
 		}
 	}
 	t.Cleanup(clearAlarm)
-	pctx, pcancel := context.WithTimeout(t.Context(), 2*time.Second)
-	_ = pub.Publish(pctx, &mq.Message{Body: []byte("caught")})
-	pcancel()
-	waitFor(t, 20*time.Second, b.Blocked)
-	big := make([]byte, 8<<20)
 	for range 4 {
 		pubs.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
-			_ = pub.Publish(ctx, &mq.Message{Body: big})
+			_ = pub.Publish(ctx, &mq.Message{Body: make([]byte, overBuffers)})
 		})
 	}
+	waitFor(t, 20*time.Second, b.Blocked)
 	time.Sleep(3 * time.Second)
 
 	start := time.Now()
@@ -652,6 +656,133 @@ func TestAConsumerClosedBehindAFullSocketReturnsOnABroker(t *testing.T) {
 	}
 	clearAlarm()
 	pubs.Wait()
+	deleteOrders(t, cfg)
+}
+
+// TestPublicationsDuringAnAlarmWaitUnderTheirContextsOnABroker is
+// TestAPublicationDuringAnAlarmWaitsUnderItsContext and
+// TestNothingWaitsBehindAPublicationDuringAnAlarm under a real memory alarm,
+// with far more published than the socket's buffers hold.
+func TestPublicationsDuringAnAlarmWaitUnderTheirContextsOnABroker(t *testing.T) {
+	cfg := brokerConfig(t)
+	container := os.Getenv("IQMQ_RABBITMQ_CONTAINER")
+	if container == "" {
+		t.Skip("set IQMQ_RABBITMQ_CONTAINER to the broker's docker container, to raise an alarm with rabbitmqctl")
+	}
+	responder := openBroker(t, cfg)
+	t.Cleanup(func() { _ = responder.Close() })
+	cl := openBroker(t, cfg)
+	t.Cleanup(func() { _ = cl.Close() })
+	b := backendOf(t, cl)
+	cons := consumeOn(t, cl, "orders", "workers")
+	closing := publishOn(t, cl, "orders")
+	if err := closing.Publish(t.Context(), &mq.Message{Body: []byte("held")}); err != nil {
+		t.Fatal(err)
+	}
+	held := receiveOne(t, cons)
+	paths := publishPaths(func() *mq.Client { return responder })
+	publish := make([]publishFunc, len(paths))
+	for i, path := range paths {
+		publish[i] = path.open(t, cl)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		err := publish[i](ctx, []byte("before"))
+		cancel()
+		if err != nil {
+			t.Fatalf("%s before the alarm: %v", path.name, err)
+		}
+	}
+
+	var waits sync.WaitGroup
+	t.Cleanup(waits.Wait)
+	rabbitmqctl(t, container, "set_vm_memory_high_watermark", "absolute", "1")
+	clearAlarm := sync.OnceFunc(func() { rabbitmqctl(t, container, "set_vm_memory_high_watermark", "0.6") })
+	t.Cleanup(clearAlarm)
+	pctx, pcancel := context.WithTimeout(t.Context(), 2*time.Second)
+	_ = closing.Publish(pctx, &mq.Message{Body: []byte("caught")})
+	pcancel()
+	waitFor(t, 20*time.Second, b.Blocked)
+
+	// within is what do answers within three seconds of an alarm that goes on.
+	within := func(what string, do func() error) error {
+		start := time.Now()
+		done := make(chan error, 1)
+		waits.Go(func() { done <- do() })
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(3 * time.Second):
+			clearAlarm()
+			err := <-done
+			t.Fatalf("%s was still waiting 3 s into the alarm, and returned %v only once it cleared, %v after it began",
+				what, err, time.Since(start))
+			return err
+		}
+	}
+	big := make([]byte, 4<<20)
+	for i, path := range paths {
+		err := within("eight of "+path.name+" with a deadline of 200 ms each", func() error {
+			outcomes := make([]error, 8)
+			var all sync.WaitGroup
+			for j := range outcomes {
+				all.Go(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+					defer cancel()
+					outcomes[j] = publish[i](ctx, big)
+				})
+			}
+			all.Wait()
+			for _, err := range outcomes {
+				if mq.CodeOf(err) != mq.CodeBackpressure || !mq.IsRetryable(err) || !errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Errorf("%s during the alarm reported %v, want a retryable Backpressure at its deadline", path.name, err)
+		}
+	}
+	went := make([]error, len(paths))
+	var going sync.WaitGroup
+	for i := range paths {
+		going.Go(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			went[i] = publish[i](ctx, []byte("after"))
+		})
+	}
+	if err := within("an ack", held.Ack); err != nil {
+		t.Errorf("an ack during the alarm: %v", err)
+	}
+	if err := within("a publisher's Close", closing.Close); err != nil {
+		t.Errorf("a publisher's Close during the alarm: %v", err)
+	}
+	if err := within("a consumer's Close", cons.Close); err != nil {
+		t.Errorf("a consumer's Close during the alarm: %v", err)
+	}
+	if !b.Blocked() {
+		t.Error("the driver no longer reads the connection as blocked, so this test proves nothing")
+	}
+
+	start := time.Now()
+	clearAlarm()
+	going.Wait()
+	t.Logf("the publications that waited went out %v after the alarm began to clear", time.Since(start))
+	for i, err := range went {
+		if err != nil {
+			t.Errorf("%s that waited for the alarm to clear: %v", paths[i].name, err)
+		}
+	}
+	admin, err := cl.Admin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.DeleteSubscription(t.Context(), "rpc", "workers"); err != nil {
+		t.Errorf("deleting the responder's subscription: %v", err)
+	}
+	if err := admin.DeleteTopic(t.Context(), "rpc"); err != nil {
+		t.Errorf("deleting the requests' topic: %v", err)
+	}
 	deleteOrders(t, cfg)
 }
 
@@ -869,8 +1000,8 @@ func TestAClosedBorrowedClientLeavesNoAlarmListenerOnABroker(t *testing.T) {
 // TestClientCloseEndsAPublicationParkedInAFullSocketOnABroker is
 // TestClientCloseEndsAPublicationParkedInAFullSocket and
 // TestClientCloseEndsAReplyParkedInAFullSocket under a real memory alarm,
-// with publications of 8 MiB to fill the socket's buffers. The reply goes to
-// the address RabbitMQ wrote into a real request.
+// with a publication the socket's buffers do not hold. The reply goes to the
+// address RabbitMQ wrote into a real request.
 func TestClientCloseEndsAPublicationParkedInAFullSocketOnABroker(t *testing.T) {
 	for _, reply := range []bool{false, true} {
 		name := "a publication"
@@ -940,19 +1071,15 @@ func closeBehindAFullSocketOnABroker(t *testing.T, reply bool) {
 		}
 	}
 	t.Cleanup(clearAlarm)
-	pctx, pcancel := context.WithTimeout(t.Context(), 2*time.Second)
-	_ = pub.Publish(pctx, &mq.Message{Body: []byte("caught")})
-	pcancel()
-	waitFor(t, 20*time.Second, b.Blocked)
-	big := make([]byte, 8<<20)
 	outcomes := make(chan error, 4)
 	for range 4 {
 		pubs.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
-			outcomes <- publish(ctx, big)
+			outcomes <- publish(ctx, make([]byte, overBuffers))
 		})
 	}
+	waitFor(t, 20*time.Second, b.Blocked)
 	time.Sleep(3 * time.Second)
 
 	start := time.Now()
@@ -1139,9 +1266,9 @@ func TestALossAfterBeginCloseLeavesCloseCleanOnABroker(t *testing.T) {
 
 // TestAnAlarmHeardAfterBeginCloseEndsAPublicationParkedInAFullSocketOnABroker
 // is TestAnAlarmHeardAfterBeginCloseEndsAPublicationParkedInAFullSocket under
-// a real memory alarm raised after BeginClose, with publications of 8 MiB to
-// fill the socket's buffers while the test holds the alarm's report to the
-// hook, before the driver acts on it.
+// a real memory alarm raised after BeginClose, with a publication the socket's
+// buffers do not hold while the test holds the alarm's report to the hook,
+// before the driver acts on it.
 func TestAnAlarmHeardAfterBeginCloseEndsAPublicationParkedInAFullSocketOnABroker(t *testing.T) {
 	cfg := brokerConfig(t)
 	container := os.Getenv("IQMQ_RABBITMQ_CONTAINER")
@@ -1172,19 +1299,15 @@ func TestAnAlarmHeardAfterBeginCloseEndsAPublicationParkedInAFullSocketOnABroker
 		}
 	}
 	t.Cleanup(clearAlarm)
-	pctx, pcancel := context.WithTimeout(t.Context(), 2*time.Second)
-	_ = pub.Publish(pctx, &mq.Message{Body: []byte("caught")})
-	pcancel()
-	waitFor(t, 20*time.Second, b.Blocked)
-	big := make([]byte, 8<<20)
 	outcomes := make(chan error, 4)
 	for range 4 {
 		pubs.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 			defer cancel()
-			outcomes <- pub.Publish(ctx, &mq.Message{Body: big})
+			outcomes <- pub.Publish(ctx, &mq.Message{Body: make([]byte, overBuffers)})
 		})
 	}
+	waitFor(t, 20*time.Second, b.Blocked)
 	time.Sleep(3 * time.Second)
 
 	closed := make(chan error, 1)

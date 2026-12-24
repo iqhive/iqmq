@@ -16,8 +16,8 @@ import (
 // The `connection.blocked` transition is the one worth knowing about, because
 // it is the only explanation a stalled publisher has. RabbitMQ under a memory
 // or disk alarm stops READING from a publishing connection, so a publication
-// blocks in the socket with no error of its own; without this a caller sees a
-// hung Publish and nothing else.
+// waits until the alarm clears or its context ends; without this a caller sees
+// a slow Publish and nothing else.
 //
 // A FOURTH thing is read here rather than reported into the state machine: a
 // handle with no channel. The state machine belongs to the CONNECTION -- the

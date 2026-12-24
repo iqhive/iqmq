@@ -195,6 +195,52 @@ func TestAWriteThatFillsTheSocketHoldsEveryFrameBehindIt(t *testing.T) {
 	}
 }
 
+// TestAnAlarmStopsTheBrokerInsideAPublicationTheSocketCannotHold is the
+// publication an alarm meets when it is larger than the socket's buffers.
+// RabbitMQ stops reading at its header, so its own write is the one that waits,
+// and it is stored when the alarm clears.
+func TestAnAlarmStopsTheBrokerInsideAPublicationTheSocketCannotHold(t *testing.T) {
+	big := strings.Repeat("x", 4096)
+	b := newBroker(t, rabbitfake.Config{SocketBuffer: 1024})
+	conn := dial(t, b)
+	blocks := conn.NotifyBlocked(make(chan amqp.Blocking, 4))
+	ch := openChannel(t, conn)
+	if _, err := ch.QueueDeclare("work", true, false, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	h := b.LastConnection()
+	publish(t, ch, "", "work", false, big) // read as it is written
+	h.Alarm("low on disk")
+	published := make(chan error, 1)
+	go func() {
+		published <- ch.PublishWithContext(context.Background(), "", "work", false, false, pub(big))
+	}()
+	select {
+	case blk := <-blocks:
+		if !blk.Active {
+			t.Errorf("the notification is %+v", blk)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no connection.blocked")
+	}
+	select {
+	case err := <-published:
+		t.Fatalf("the publication the alarm met returned %v, with most of it unwritten", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if h.Reading() || !h.WriteBlocked() || len(b.Ready("work")) != 1 {
+		t.Errorf("reading %v, a write waiting %v, %d messages stored; want false, true and 1",
+			h.Reading(), h.WriteBlocked(), len(b.Ready("work")))
+	}
+	h.ClearAlarm()
+	if err := <-published; err != nil {
+		t.Errorf("the publication once the alarm cleared: %v", err)
+	}
+	if got := len(b.Ready("work")); got != 2 {
+		t.Errorf("the queue holds %d messages after the alarm, want 2", got)
+	}
+}
+
 // TestADirectReplyToRequestCarriesTheAddressTheBrokerMints holds the fake to
 // the real broker's direct reply-to: the request's `reply_to` names the
 // pseudo-queue, the broker puts an address of its own in its place, with '+',

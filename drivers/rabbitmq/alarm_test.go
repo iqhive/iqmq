@@ -186,11 +186,7 @@ func TestAPublisherClosedDuringAnAlarmHoldsNobodyUp(t *testing.T) {
 	waitFor(t, 5*time.Second, func() bool { return len(ch.PendingConfirms()) == owed })
 
 	conn := broker.LastConnection()
-	conn.Alarm("low on memory")
-	pctx, pcancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	_ = other.Publish(pctx, &mq.Message{Body: []byte("caught")})
-	pcancel()
-	waitFor(t, 5*time.Second, b.Blocked)
+	raiseAlarm(t, conn, b, other)
 	if err := closing.Close(); err != nil {
 		t.Errorf("closing the publisher during the alarm: %v", err)
 	}
@@ -1197,10 +1193,6 @@ func TestAConsumerClosedBehindAFullSocketReturns(t *testing.T) {
 	t.Cleanup(writes.Wait)
 	conn.Alarm("low on disk")
 	t.Cleanup(conn.ClearAlarm)
-	pctx, pcancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	_ = pub.Publish(pctx, &mq.Message{Body: []byte("caught")})
-	pcancel()
-	waitFor(t, 5*time.Second, b.Blocked)
 	big := make([]byte, 128<<10)
 	writes.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1208,6 +1200,7 @@ func TestAConsumerClosedBehindAFullSocketReturns(t *testing.T) {
 		_ = pub.Publish(ctx, &mq.Message{Body: big})
 	})
 	waitFor(t, 5*time.Second, conn.WriteBlocked)
+	waitFor(t, 5*time.Second, b.Blocked)
 
 	start := time.Now()
 	closed := make(chan error, 1)

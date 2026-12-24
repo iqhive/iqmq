@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -282,8 +283,22 @@ func (s *settler) requeueLater(ctx context.Context, d *mq.DriverDelivery, o mq.N
 	if err := s.ensureDelay(ctx, d, &plan); err != nil {
 		return s.declareError(d, err)
 	}
+	// So is the turn to write the copy taken, which waits behind another park
+	// of this consumer's, for as long as an alarm if that one is in its write.
+	lost, err := s.held(d)
+	if err != nil {
+		return err
+	}
+	if err := s.b.takeOrRefuse(ctx, s.turn, lost); err != nil {
+		return s.declareError(d, err)
+	}
+	written := sync.OnceFunc(s.turn.give)
+	defer written()
+	if err := s.b.alarm(); err != nil {
+		return s.declareError(d, err)
+	}
 	return s.settle(ctx, d, mq.OpNack, func(ref *deliveryRef) error {
-		if err := s.park(ctx, ref.ch, native, &plan, d.Info.Attempt); err != nil {
+		if err := s.park(ctx, ref.ch, native, &plan, d.Info.Attempt, written); err != nil {
 			return err
 		}
 		return ref.ch.Ack(ref.tag, false)
@@ -292,8 +307,8 @@ func (s *settler) requeueLater(ctx context.Context, d *mq.DriverDelivery, o mq.N
 
 // declareError is a delayed nack's answer when it wrote nothing of its own: the
 // broker had blocked the connection, the delivery went while the nack waited
-// for the declaration turn, or the delay queue could not be declared. The
-// answers are looked at in this order.
+// for a turn, or the delay queue could not be declared. The answers are looked
+// at in this order.
 //
 //   - A client that has begun to close is ErrClosed when the connection went
 //     or the backend closed: [Backend.BeginClose] closes a blocked connection
@@ -422,10 +437,14 @@ func parkMandatory(plan *delay.Plan) bool { return plan.Header == "" }
 //
 // The message's own TTL is the other property that cannot travel unchanged;
 // [parkExpiration] explains why.
-func (s *settler) park(ctx context.Context, ch client.Channel, d *amqp.Delivery, plan *delay.Plan, attempt uint32) error {
+//
+// The caller holds the source's turn, and written gives it back: park calls it
+// once the copy has been written or refused, before it waits for the confirm.
+func (s *settler) park(ctx context.Context, ch client.Channel, d *amqp.Delivery, plan *delay.Plan, attempt uint32, written func()) error {
 	pub := s.parkedCopy(d, plan, attempt)
 	w := &parkWait{done: make(chan struct{}, 1)}
 	tag, err := s.writePark(ctx, ch, plan, &pub, w)
+	written()
 	if err != nil {
 		return err
 	}
@@ -537,19 +556,18 @@ func (s *settler) parkedCopy(d *amqp.Delivery, plan *delay.Plan, attempt uint32)
 // writePark takes the parked copy's delivery tag, registers w as its waiter
 // and writes it, and returns the tag.
 //
-// `pubMu` is held from the tag to the end of the write, for the reason [sink]
-// gives: the broker numbers publications in the order their frames reach it.
-// `mu` is NOT held across the write, for [sink]'s other reason. Under
-// `connection.blocked` the write can wait for as long as the alarm lasts, and
-// the pump needs `mu` to admit a delivery, to apply a confirm and to record a
-// `basic.return`. The broker goes on delivering through an alarm, so a pump
-// parked behind the write left an earlier park's return to the library, which
-// abandoned it after five seconds; that park then read Confirmed, and its
-// original was acknowledged although the broker had thrown the parked copy
-// away (TestAParkReturnIsNotLostBehindABlockedParkWrite).
+// The caller holds the source's turn from the tag to the end of the write, for
+// the reason [sink] gives: the broker numbers publications in the order their
+// frames reach it. `mu` is NOT held across the write, for [sink]'s other
+// reason. A write that began before the driver heard of an alarm can wait for
+// as long as the alarm lasts, and the pump needs `mu` to admit a delivery, to
+// apply a confirm and to record a `basic.return`. The broker goes on
+// delivering through an alarm, so a pump parked behind the write left an
+// earlier park's return to the library, which abandoned it after five seconds;
+// that park then read Confirmed, and its original was acknowledged although
+// the broker had thrown the parked copy away
+// (TestAParkReturnIsNotLostBehindABlockedParkWrite).
 func (s *settler) writePark(ctx context.Context, ch client.Channel, plan *delay.Plan, pub *amqp.Publishing, w *parkWait) (uint64, error) {
-	s.pubMu.Lock()
-	defer s.pubMu.Unlock()
 	s.mu.Lock()
 	tr := s.tr
 	if tr == nil {
@@ -605,7 +623,7 @@ func (s *settler) writePark(ctx context.Context, ch client.Channel, plan *delay.
 		}
 		// The library refused before it wrote anything, so the tag goes
 		// back. Nothing else can have taken one since: every park takes its
-		// tag under `pubMu`, which is held here.
+		// tag in its turn, which is held here.
 		_ = tr.Unsubmit(tag)
 		s.mu.Unlock()
 		return 0, perr

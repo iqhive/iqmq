@@ -76,13 +76,13 @@ type source struct {
 	// which is a delivery the caller sees twice with only one of them
 	// settleable. `FuzzRabbitTagSettlement` found it.
 	attachMu sync.Mutex
-	// pubMu keeps the order of the delayed nacks' re-publications on the
-	// consume channel: [settler.writePark] holds it from taking the tag to the
-	// end of the write. It is [sink.pubMu] on the consuming side, and it is
-	// separate from `mu` for the same reason: the write can wait for as long
-	// as a `connection.blocked` alarm lasts, and the pump needs `mu`. Taken
-	// before `mu`, never while holding it.
-	pubMu sync.Mutex
+	// turn keeps the order of the delayed nacks' re-publications on the
+	// consume channel: [settler.writePark] runs with it held, from taking the
+	// tag to the end of the write. It is [sink.turn] on the consuming side,
+	// and it is separate from `mu` for the same reason: the write can wait for
+	// as long as a `connection.blocked` alarm lasts, and the pump needs `mu`.
+	// Taken before `mu`, never while holding it.
+	turn turn
 
 	mu sync.Mutex
 	// ch is the current channel, or nil while a reconnection is in flight.
@@ -178,7 +178,7 @@ type source struct {
 	//
 	// It is an atomic for [sink.stranded]'s reason: `settler.settle` held
 	// `mu` across the `basic.publish` a delayed nack parks with, so a Health
-	// that took `mu` could wait on the socket. The write holds only `pubMu`
+	// that took `mu` could wait on the socket. The write holds only the turn
 	// now, and Health still takes neither. It is written only where `ch`
 	// is, under `mu`, and it carries `started` with it because a source that
 	// has never fetched has no channel ON PURPOSE (see [source.attach]).
@@ -287,6 +287,7 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, n rabbit.N
 		adapter:  adapter,
 		tokens:   tokens,
 		tag:      b.cfg.ConsumerTagPrefix + "-" + strconv.FormatUint(b.nextSeq(), 36),
+		turn:     newTurn(),
 		parks:    make(map[uint64]*parkWait, 4),
 		closed:   make(chan struct{}),
 	}
@@ -1023,7 +1024,9 @@ func (s *source) rejectUnmappable(ch client.Channel, d *amqp.Delivery, cause err
 // Everything else keeps the message. A copy that would come back too large to
 // read ([parkFits]) is never written, and the original stays unsettled until its
 // channel closes. A park whose answer did not come may have been stored, so the
-// original goes back to the queue.
+// original goes back to the queue. While the broker has blocked the connection
+// nothing is written, for [Backend.takeToPublish]'s reason, and the original
+// waits for the alarm to clear.
 //
 // The copy is a new queue entry, so a quorum queue's delivery limit does not
 // see it come round: it circulates until a dead-letter route or an operator
@@ -1034,12 +1037,15 @@ func (s *source) parkUnmappable(ch client.Channel, d *amqp.Delivery) {
 		return
 	}
 	for refusals := 0; ; {
+		if !s.awaitRead() {
+			return
+		}
 		var res moveResult
 		alone := d.Redelivered || s.denied.Load()
 		if alone {
 			res = s.moveAlone(ch, d, &plan)
 		} else {
-			res = parkResult((*settler)(s).park(s.b.ctx, ch, d, &plan, 0))
+			res = s.moveHere(ch, d, &plan)
 		}
 		switch res {
 		case moveDone:
@@ -1101,11 +1107,23 @@ const (
 	// moveDenied is [moveRefused] because this client's user may not publish to
 	// the default exchange, which the next copy would meet too.
 	moveDenied
-	// moveNotTried is a copy that was not published, for want of a channel.
+	// moveNotTried is a copy that was not published, for want of a channel or
+	// of a broker that reads it.
 	moveNotTried
 	// moveInDoubt is a copy the broker may have stored.
 	moveInDoubt
 )
+
+// moveHere is one try at moving d on ch, the consume channel that holds it.
+func (s *source) moveHere(ch client.Channel, d *amqp.Delivery, plan *delay.Plan) moveResult {
+	if err := s.b.takeOrRefuse(s.b.ctx, s.turn, s.closed); err != nil {
+		if s.isClosed() || s.b.ctx.Err() != nil {
+			return moveOver
+		}
+		return moveNotTried
+	}
+	return parkResult((*settler)(s).park(s.b.ctx, ch, d, plan, 0, s.turn.give))
+}
 
 // parkResult reads the error of a park on the consume channel. Only a nack or a
 // `basic.return` is about this copy. A park that timed out has handed the
@@ -1231,6 +1249,24 @@ func closedOver(aerr *amqp.Error) moveResult {
 		return moveDenied
 	}
 	return moveRefused
+}
+
+// awaitRead waits while the broker has blocked the connection, and reports
+// false when the source or its backend closed instead.
+func (s *source) awaitRead() bool {
+	for {
+		reading := s.b.untilRead()
+		if reading == nil {
+			return true
+		}
+		select {
+		case <-reading:
+		case <-s.closed:
+			return false
+		case <-s.b.ctx.Done():
+			return false
+		}
+	}
 }
 
 // waitToMove waits [moveRetryEvery], and reports false when the source or its
@@ -2040,10 +2076,10 @@ func (s *source) Close() error {
 
 		// While the broker has blocked the connection the close writes no
 		// frame of its own: neither the cancel nor the nacks below. A
-		// publication that fills the socket's buffers under the alarm waits
-		// inside the socket write holding the library's connection-wide write
-		// lock, so every frame on the connection waits behind it, and the
-		// consumer's Close lasted as long as the alarm
+		// publication the alarm caught inside its write can wait there for the
+		// socket holding the library's connection-wide write lock, so every
+		// frame on the connection waits behind it, and the consumer's Close
+		// lasted as long as the alarm
 		// (TestAConsumerClosedBehindAFullSocketReturns). Nothing is lost by
 		// it: the broker reads the channel's close, or the connection's
 		// ([Backend.dropChannel]), where it would have read them, and either

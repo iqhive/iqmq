@@ -78,13 +78,12 @@ func closeBehindAFullSocket(t *testing.T, publish func(cl *mq.Client, pub *mq.Pu
 	t.Cleanup(writes.Wait)
 	conn.Alarm("low on disk")
 	t.Cleanup(conn.ClearAlarm)
-	pctx, pcancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	_ = pub.Publish(pctx, &mq.Message{Body: []byte("caught")})
-	pcancel()
-	waitFor(t, 5*time.Second, b.Blocked)
+	// It is the publication the alarm stops the broker inside. One made once
+	// the driver has heard the alarm is not written.
 	published := make(chan error, 1)
 	writes.Go(func() { published <- publish(cl, pub, make([]byte, 128<<10)) })
 	waitFor(t, 5*time.Second, conn.WriteBlocked)
+	waitFor(t, 5*time.Second, b.Blocked)
 
 	start := time.Now()
 	closed := make(chan error, 1)
@@ -159,13 +158,10 @@ func TestAnAlarmHeardAfterBeginCloseEndsAPublicationParkedInAFullSocket(t *testi
 	t.Cleanup(writes.Wait)
 	arm()
 	conn.Alarm("low on disk")
-	pctx, pcancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
-	_ = pub.Publish(pctx, &mq.Message{Body: []byte("caught")})
-	pcancel()
-	waitFor(t, 5*time.Second, b.Blocked)
 	published := make(chan error, 1)
 	writes.Go(func() { published <- pub.Publish(context.Background(), &mq.Message{Body: make([]byte, 128<<10)}) })
 	waitFor(t, 5*time.Second, conn.WriteBlocked)
+	waitFor(t, 5*time.Second, b.Blocked)
 
 	closed := make(chan error, 1)
 	go func() { closed <- pub.Close() }()

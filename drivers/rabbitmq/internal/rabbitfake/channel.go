@@ -550,6 +550,7 @@ func (ch *fakeChan) PublishWithContext(
 	}
 	// The frame goes into the socket first, which may be full (see
 	// [Config.SocketBuffer]); the library checks the context only before it.
+	ch.conn.stopInside(frameBytes + len(msg.Body))
 	release, err := ch.conn.write(frameBytes + len(msg.Body))
 	if err != nil {
 		return err

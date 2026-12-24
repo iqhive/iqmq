@@ -97,8 +97,9 @@ const (
 	DefaultHeartbeat = 10 * time.Second
 	// DefaultDialTimeout bounds one dial attempt.
 	DefaultDialTimeout = 15 * time.Second
-	// DefaultPublishTimeout bounds a publication's wait for its confirm and
-	// a settlement's round trip when the caller's context has no deadline.
+	// DefaultPublishTimeout bounds a publication's wait to be written, its
+	// wait for its confirm and a settlement's round trip when the caller's
+	// context has no deadline.
 	// A publication that waited for ever on a live and silent link would be
 	// a goroutine nothing can reclaim.
 	DefaultPublishTimeout = 30 * time.Second
@@ -293,8 +294,11 @@ type Config struct {
 	// is what `rabbitmqctl list_connections` shows. A deployment that sets
 	// it can find one application's connections among a hundred.
 	ConnectionName string
-	// PublishTimeout bounds a publication's wait for its confirm and a
-	// settlement's round trip when the caller's context has no deadline.
+	// PublishTimeout bounds a publication's wait to be written, its wait for
+	// its confirm and a settlement's round trip, each by itself, when the
+	// caller's context has no deadline. A publication waits to be written
+	// behind another on its channel, and while the broker has blocked the
+	// connection ([Backend.Blocked]).
 	PublishTimeout time.Duration
 	// ConsumerTimeout is the broker's consumer timeout, which the driver
 	// reports as each delivery's lease: DeliveryInfo.LeaseExpires is the

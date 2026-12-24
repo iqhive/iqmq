@@ -812,15 +812,32 @@ func (c *fakeConn) deferLocked(publish bool, read func()) bool {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 	if c.stopped == nil && c.armed && publish {
-		c.armed = false
-		c.stopped = make(chan struct{})
-		c.enqueue(frame{kind: frBlocking, blocking: amqp.Blocking{Active: true, Reason: c.alarm}})
+		c.stopLocked()
 	}
 	if c.stopped == nil {
 		return false
 	}
 	c.deferred = append(c.deferred, read)
 	return true
+}
+
+// stopLocked is a raised alarm stopping the reading: the broker says so and
+// reads nothing more. The connection's readMu is held.
+func (c *fakeConn) stopLocked() {
+	c.armed = false
+	c.stopped = make(chan struct{})
+	c.enqueue(frame{kind: frBlocking, blocking: amqp.Blocking{Active: true, Reason: c.alarm}})
+}
+
+// stopInside is a raised alarm meeting a publication of n bytes that the socket
+// cannot hold. The broker stops at the publication's header, with most of it
+// still to be written, so its own write is the one that waits.
+func (c *fakeConn) stopInside(n int) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.stopped == nil && c.armed && c.limit > 0 && n > c.limit {
+		c.stopLocked()
+	}
 }
 
 // resume makes the broker read this connection again: everything written
@@ -991,7 +1008,9 @@ func (h *ConnHandle) Unblock() {
 // A write returns at once only while the socket has room. With
 // [Config.SocketBuffer] set, a write that does not fit waits inside the
 // socket, and every frame after it waits behind it, as on RabbitMQ 4.3.5 once
-// a few megabytes of publications have filled the buffers.
+// a few megabytes of publications have filled the buffers. The publication the
+// alarm meets is one of those when it does not fit by itself: RabbitMQ stops
+// reading at its header.
 func (h *ConnHandle) Alarm(reason string) {
 	h.c.readMu.Lock()
 	defer h.c.readMu.Unlock()

@@ -37,9 +37,13 @@ func (c *publishCounter) PublishWithContext(context.Context, string, string, boo
 func TestAParkOnAReplacedChannelIsRefusedBeforeItIsNumbered(t *testing.T) {
 	old, cur := &publishCounter{}, &publishCounter{}
 	src := &source{b: &Backend{}, ch: cur, tr: confirm.NewTracker(4), parks: map[uint64]*parkWait{}}
-	err := (*settler)(src).park(t.Context(), old, &amqp.Delivery{}, &delay.Plan{}, 1)
+	gave := 0
+	err := (*settler)(src).park(t.Context(), old, &amqp.Delivery{}, &delay.Plan{}, 1, func() { gave++ })
 	if !errors.Is(err, mq.ErrLeaseLost) {
 		t.Fatalf("a park on a replaced channel returned %v, want ErrLeaseLost", err)
+	}
+	if gave != 1 {
+		t.Fatalf("a refused park gave its turn back %d times, want once", gave)
 	}
 	if n := old.n.Load() + cur.n.Load(); n != 0 {
 		t.Fatalf("a refused park wrote %d publications, want 0", n)

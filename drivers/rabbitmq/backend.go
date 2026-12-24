@@ -85,11 +85,8 @@ type Backend struct {
 	// declCh. declCh is the channel they are declared on, opened on declConn
 	// when a delayed nack first needs it and again after a refusal closed it
 	// or the connection was replaced; both are guarded by the turn. See
-	// [settler.ensureDelay]. The turn is a one-slot channel and not a mutex
-	// because the wait for it has to give up on the caller's context, on the
-	// client closing, on the alarm and on the nack's delivery going, and a
-	// mutex cannot be waited for in a select.
-	declTurn chan struct{}
+	// [settler.ensureDelay].
+	declTurn turn
 	declCh   client.Channel
 	declConn client.Conn
 
@@ -159,9 +156,12 @@ type Backend struct {
 	reading  chan struct{}
 	// halted is the other edge: it is closed once the driver reads the
 	// connection as blocked, and replaced by an open one when it reads it as
-	// unblocked again. A delayed nack waiting for its turn to declare a delay
-	// queue gives up on it ([settler.ensureDelay]).
+	// unblocked again. A delayed nack waiting for a turn gives up on it
+	// ([Backend.takeOrRefuse]).
 	halted chan struct{}
+	// asked is the blockGen of the alarm [Backend.untilRead] has a round trip
+	// waiting for the end of.
+	asked uint64
 	// restoring says the dial loop is restoring the client on the current
 	// connection ([Backend.redial]). The health state is the dial loop's
 	// then, so an alarm heard meanwhile changes `blocked` and reaches the
@@ -285,7 +285,7 @@ func newBackend(cfg Config) (*Backend, error) {
 		sinks: map[*sink]struct{}{},
 		srcs:  map[*source]struct{}{},
 
-		declTurn: make(chan struct{}, 1),
+		declTurn: newTurn(),
 		halted:   make(chan struct{}),
 	}
 	if b.clock == nil {
@@ -563,9 +563,9 @@ func (b *Backend) Facts() string {
 //
 // It is exported because it is the only explanation a stalled publisher has.
 // RabbitMQ under a memory or disk alarm stops READING from a publishing
-// connection, so a publication blocks in the socket with no error and no
-// timeout of its own; without this a caller sees a hung Publish and nothing
-// else. The specification asks for that to surface, and the hook fires on the transition.
+// connection, so a publication waits until the alarm clears or its context
+// ends; without this a caller sees a slow Publish and nothing else. The
+// specification asks for that to surface, and the hook fires on the transition.
 func (b *Backend) Blocked() bool { return b.blocked.Load() }
 
 // MovesAbandoned is how many deliveries this client could not decode and
@@ -804,10 +804,10 @@ var _ mq.ClosingBackend = (*Backend)(nil)
 // An iqmq root older than v1.1.2 never calls it. It may run while handles are
 // still publishing and settling, and nothing reconnects after it.
 //
-// While the broker has blocked the connection, a publication can be parked
-// inside a socket the alarm has filled. It holds the client library's
-// connection-wide write lock, and only the broker reading again or the
-// connection closing ends it. A publisher's Close waits for its publications,
+// While the broker has blocked the connection, a publication whose write began
+// before the driver heard can be parked inside a full socket. It holds the
+// client library's connection-wide write lock, and only the broker reading
+// again or the connection closing ends it. A publisher's Close waits for its publications,
 // and the client closes every publisher before the backend, so Client.Close
 // waited for as long as the alarm lasted: behind an ordinary publisher's write
 // (TestClientCloseEndsAPublicationParkedInAFullSocket) and behind a reply's,

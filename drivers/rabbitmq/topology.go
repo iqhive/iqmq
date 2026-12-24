@@ -553,10 +553,10 @@ func (s *settler) ensureDelay(ctx context.Context, d *mq.DriverDelivery, p *dela
 	if err != nil {
 		return err
 	}
-	if err := b.takeDeclTurn(ctx, lost); err != nil {
+	if err := b.takeOrRefuse(ctx, b.declTurn, lost); err != nil {
 		return err
 	}
-	defer func() { <-b.declTurn }()
+	defer b.declTurn.give()
 	if b.ctx.Err() != nil {
 		return mq.ErrClosed
 	}
@@ -575,38 +575,6 @@ func (s *settler) ensureDelay(ctx context.Context, d *mq.DriverDelivery, p *dela
 	}
 	b.topo.record(q)
 	return nil
-}
-
-// takeDeclTurn waits for the turn to declare a delay queue, and gives up on
-// ctx, on the backend closing, on lost, which is closed once the delivery the
-// nack is for has gone ([settler.held]), when it returns ErrLeaseLost, and on
-// the driver hearing that the broker has blocked the connection, when it
-// returns the alarm.
-func (b *Backend) takeDeclTurn(ctx context.Context, lost <-chan struct{}) error {
-	for {
-		select {
-		case b.declTurn <- struct{}{}:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-b.ctx.Done():
-			return mq.ErrClosed
-		case <-lost:
-			// lost is a pump context's, and a pump's context derives from
-			// the backend's: once the backend's context is done (the
-			// teardown, or BeginClose under an alarm), the answer is
-			// ErrClosed. After BeginClose with no alarm it is still live,
-			// and a lost channel is ErrLeaseLost.
-			if b.ctx.Err() != nil {
-				return mq.ErrClosed
-			}
-			return mq.ErrLeaseLost
-		case <-b.haltedNow():
-			if err := b.alarm(); err != nil {
-				return err
-			}
-		}
-	}
 }
 
 // declChannel is the channel delay queues are declared on, opened on the
@@ -639,7 +607,7 @@ func (b *Backend) closeDeclChannel() {
 	b.declTurn <- struct{}{}
 	ch, cn := b.declCh, b.declConn
 	b.declCh, b.declConn = nil, nil
-	<-b.declTurn
+	b.declTurn.give()
 	if ch != nil {
 		_ = b.dropChannel(ch, cn, nil, nil)
 	}

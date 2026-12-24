@@ -214,7 +214,8 @@ func TestADelayedNackWaitingBehindADeclarationIsRefusedOnceTheBrokerBlocks(t *te
 			"one at a time, on one channel", n)
 	}
 
-	blockConnection(t, broker.LastConnection(), b, "low on disk")
+	conn := broker.LastConnection()
+	blockConnection(t, conn, b, "low on disk")
 	var err error
 	select {
 	case err = <-queued:
@@ -227,6 +228,9 @@ func TestADelayedNackWaitingBehindADeclarationIsRefusedOnceTheBrokerBlocks(t *te
 	if mq.CodeOf(err) != mq.CodeBackpressure || mq.IsAmbiguous(err) {
 		t.Fatalf("the second delayed nack reported %v, want a definite Backpressure", err)
 	}
+	// The broker says it reads again before it answers what it had not read.
+	conn.Unblock()
+	waitFor(t, 5*time.Second, func() bool { return !b.Blocked() })
 	gate.Release()
 	if err := <-held; err != nil {
 		t.Fatalf("the first delayed nack, once its declaration was answered: %v", err)

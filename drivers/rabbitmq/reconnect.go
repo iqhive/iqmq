@@ -618,9 +618,9 @@ func (b *Backend) supervise() {
 // onBlocked records `connection.blocked` and `connection.unblocked`.
 //
 // RabbitMQ under a memory or disk alarm stops READING from a publishing
-// connection, so a publication blocks in the socket with no error of its own.
-// Recording it is what turns an unexplained stall into a reportable condition
-// (NotifyBlocked): the health state goes Degraded with the
+// connection. Recording it is what holds publications back while it does
+// ([Backend.takeToPublish]), and what turns an unexplained stall into a
+// reportable condition (NotifyBlocked): the health state goes Degraded with the
 // broker's own reason, and Ready again when the alarm clears, and the
 // OnReconnect hook hears both ([Backend.reportBlocked]).
 //
@@ -748,11 +748,13 @@ func (b *Backend) detachChildren(cause error) {
 // re-entrant, and it returns once the client works again or the client is
 // closing.
 func (b *Backend) repair(cause error) {
-	// A round trip a closer saw answered on the lost connection says nothing
-	// about the health the dial loop is about to report (see
-	// [Backend.readAgain]).
+	// The alarm went with the connection, and so did what the publications
+	// waiting for its end were to be written on ([Backend.takeToPublish]). The
+	// new blockGen is for [Backend.readAgain]: a round trip a closer saw
+	// answered on the lost connection says nothing about the health the dial
+	// loop is about to report.
 	b.blockMu.Lock()
-	b.blockGen++
+	b.setBlockedLocked(nil)
 	b.blockMu.Unlock()
 	b.connMu.Lock()
 	b.cn = nil

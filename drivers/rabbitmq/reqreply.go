@@ -386,6 +386,8 @@ type requester struct {
 	// does not open a second one.
 	started bool
 	seq     uint64
+	// turn is the turn to publish a request on ch. Taken before mu.
+	turn turn
 	// routed holds the topics whose exchange [requester.routable] has found
 	// since ch was opened. It is emptied with ch, so that a topic whose
 	// exchange went away, and took ch with it, is asked about again.
@@ -435,7 +437,7 @@ func (b *Backend) requesterFor(ctx context.Context) (*requester, error) {
 // endpoint is the backend's reply endpoint, started or not.
 func (b *Backend) endpoint() *requester {
 	b.rqOnce.Do(func() {
-		b.rq = &requester{b: b, waiting: map[string]chan *mq.Message{}, routed: map[string]struct{}{}}
+		b.rq = &requester{b: b, turn: newTurn(), waiting: map[string]chan *mq.Message{}, routed: map[string]struct{}{}}
 	})
 	return b.rq
 }
@@ -680,6 +682,11 @@ func (r *requester) request(ctx context.Context, topic string, m *mq.Message) (*
 		}
 	}
 
+	if err := r.b.takeToPublish(ctx, r.turn, topic, nil, nil); err != nil {
+		return nil, err
+	}
+	written := sync.OnceFunc(r.turn.give)
+	defer written()
 	r.mu.Lock()
 	r.seq++
 	id := "rr-" + strconv.FormatUint(r.seq, 36)
@@ -715,7 +722,9 @@ func (r *requester) request(ctx context.Context, topic string, m *mq.Message) (*
 	if err := fitsFrame(&buf.pub, cn); err != nil {
 		return nil, r.b.errs.Map(mq.OpPublish, topic, "", err)
 	}
-	if err := ch.PublishWithContext(ctx, rt.exchange, rt.key, true, false, buf.pub); err != nil {
+	err = ch.PublishWithContext(ctx, rt.exchange, rt.key, true, false, buf.pub)
+	written()
+	if err != nil {
 		return nil, r.b.errs.MapNet(mq.OpPublish, topic, "", err, true)
 	}
 
