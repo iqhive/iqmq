@@ -373,10 +373,11 @@ type conn struct {
 	dead bool
 	once sync.Once
 	// gone is the same fact as dead, recorded under the SERVER's lock so
-	// that a selection made while holding it needs no second lock. The two
-	// are separate fields rather than one because the lock order is wmu
-	// then mu -- [conn.shutdown] takes both, in that order -- so a chooser
-	// holding mu must never reach for wmu.
+	// that a selection made while holding it needs no second lock, and it is
+	// true from the client's DISCONNECT on. The two are separate fields
+	// rather than one because the lock order is wmu then mu --
+	// [conn.shutdown] takes both, in that order -- so a chooser holding mu
+	// must never reach for wmu.
 	gone bool
 	// deaf is non-nil while this connection's reader is stopped
 	// ([Server.StopReading]), and is closed to start it again. Guarded by
@@ -751,6 +752,11 @@ func (c *conn) handle(f *frame.Frame) bool {
 	case frame.ACK, frame.NACK:
 		return c.settle(f, rec.Seq)
 	case frame.DISCONNECT:
+		// Gone before the client has its receipt. It goes on from there, and a
+		// test that then picks the newest live connection means another one.
+		c.srv.mu.Lock()
+		c.gone = true
+		c.srv.mu.Unlock()
 		c.receipt(f)
 		return false
 	case frame.BEGIN, frame.COMMIT, frame.ABORT:
