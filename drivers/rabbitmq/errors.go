@@ -302,14 +302,15 @@ var (
 	// `sink.attach` is called from the open, from the repair and from the dial
 	// loop, and Publish is none of those. So the only honest advice is the one
 	// the driver page used to give and gives again: close this publisher and
-	// open a new one.
+	// open a new one. mq.Client.Publish takes it for the publisher it keeps,
+	// which its caller cannot close.
 	//
 	// NOT Retryable. Retryable means a retry may succeed, and a retry
 	// here fails identically until the connection happens to be replaced --
 	// which on a channel exception may be never. Marking it retryable is how
 	// the original defect told a caller to spin for ever.
 	errRepairFailed = errcode.New(errcode.Unavailable,
-		"iqmq/rabbitmq: this publisher's channel closed and the driver's one re-attach attempt failed; nothing will attach another until the connection is replaced, so close this publisher and open a new one")
+		"iqmq/rabbitmq: this publisher's channel closed and the driver's one re-attach attempt failed; nothing will attach another until the connection is replaced, so close this publisher and open a new one, as Client.Publish does with its own")
 	// errRedialsSpent is a client whose dial loop stopped at
 	// Config.MaxReconnects. Nothing restarts it, so nothing will attach a
 	// channel to any handle again, and the only advice that can work is a new

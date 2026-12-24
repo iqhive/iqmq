@@ -63,7 +63,13 @@ type Client struct {
 	// as an immutable map behind an atomic pointer: a publication reads it
 	// without a lock (rule 5) and only a first publication to a new
 	// topic writes.
-	pubs atomic.Pointer[map[string]*PublisherHandle]
+	pubs atomic.Pointer[map[string]*keptPublisher]
+	// dropCtx bounds the close of each publisher keptPublisher.drop drops.
+	// endDrops ends it as the client's own close stops waiting for its
+	// publishers (closeNative), so that no dropped one has a longer bound than
+	// theirs.
+	dropCtx  context.Context
+	endDrops context.CancelFunc
 
 	// unfinished are the handles whose shutdown the drain left still going,
 	// for closeNative to wait for before the backend closes. Only the run's
@@ -204,8 +210,9 @@ func NewClient(backend Backend, opts ...ClientOption) *Client {
 			c.closing = cb
 		}
 	}
-	empty := map[string]*PublisherHandle{}
+	empty := map[string]*keptPublisher{}
 	c.pubs.Store(&empty)
+	c.dropCtx, c.endDrops = context.WithCancel(context.Background())
 	c.life = lifecycle.New(lifecycle.Config{
 		Clock:          c.clock,
 		DrainTimeoutOf: c.drainTimeout,
@@ -277,6 +284,14 @@ func (c *Client) Consumer(ctx context.Context, cfg ConsumerConfig) (*ConsumerHan
 //
 // An empty topic falls back to m.Topic, which is what makes Message.Topic
 // meaningful on this path and ignored on a bound publisher's.
+//
+// A publisher can finish for good, such as one its driver could not attach
+// again after a reconnection: it refuses every message with CodeUnavailable,
+// and IsRetryable is false. Nobody but the client can close the one Publish
+// keeps, so the client does, and a later Publish to the topic opens another.
+// The message that was refused is not sent again. While no publisher can be
+// opened, Publish reports the last failure and tries again after a wait of
+// 100 ms that doubles up to 1 s.
 func (c *Client) Publish(ctx context.Context, topic string, m *Message, opts ...PublishOption) error {
 	if err := c.ready(); err != nil {
 		return err
@@ -327,11 +342,11 @@ func (c *Client) publishFailedBeforeTheDriver(ctx context.Context, topic string,
 
 // publisherFor returns the client's bound publisher for a topic, opening one
 // the first time.
-func (c *Client) publisherFor(ctx context.Context, topic string) (*PublisherHandle, error) {
+func (c *Client) publisherFor(ctx context.Context, topic string) (*keptPublisher, error) {
 	if p := (*c.pubs.Load())[topic]; p != nil {
 		return p, nil
 	}
-	p, err := newPublisher(ctx, c, PublisherConfig{Topic: topic})
+	p, err := c.keepPublisher(ctx, PublisherConfig{Topic: topic})
 	if err != nil {
 		return nil, err
 	}
@@ -346,19 +361,12 @@ func (c *Client) publisherFor(ctx context.Context, topic string) (*PublisherHand
 		_ = p.Close()
 		return existing, nil
 	}
-	if c.life.Closing() {
-		c.mu.Unlock()
-		//nolint:contextcheck // the publisher was never used; a prompt Close is all it needs
-		_ = p.Close()
-		return nil, ErrClosed
-	}
-	next := make(map[string]*PublisherHandle, len(old)+1)
+	next := make(map[string]*keptPublisher, len(old)+1)
 	for k, v := range old {
 		next[k] = v
 	}
 	next[topic] = p
 	c.pubs.Store(&next)
-	c.children = append(c.children, p)
 	c.mu.Unlock()
 	return p, nil
 }
@@ -613,18 +621,6 @@ func (c *Client) forget(h childHandle) {
 			break
 		}
 	}
-	if p, ok := h.(*PublisherHandle); ok {
-		old := *c.pubs.Load()
-		if old[p.cfg.Topic] == p {
-			next := make(map[string]*PublisherHandle, len(old))
-			for k, v := range old {
-				if v != p {
-					next[k] = v
-				}
-			}
-			c.pubs.Store(&next)
-		}
-	}
 	c.mu.Unlock()
 }
 
@@ -653,7 +649,7 @@ func (c *Client) takeChildren() []childHandle {
 	c.mu.Lock()
 	children := c.children
 	c.children = nil
-	empty := map[string]*PublisherHandle{}
+	empty := map[string]*keptPublisher{}
 	c.pubs.Store(&empty)
 	c.mu.Unlock()
 	return children
@@ -1037,6 +1033,7 @@ func (c *Client) closeNative() error {
 	if c.closing != nil {
 		c.closing.BeginClose()
 	}
+	c.endDrops()
 	// behind is every handle the backend closes under, still closing.
 	var behind []childHandle
 	var first error
