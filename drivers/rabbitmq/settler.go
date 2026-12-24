@@ -298,7 +298,8 @@ func (s *settler) requeueLater(ctx context.Context, d *mq.DriverDelivery, o mq.N
 		return s.declareError(d, err)
 	}
 	return s.settle(ctx, d, mq.OpNack, func(ref *deliveryRef) error {
-		if err := s.park(ctx, ref.ch, native, &plan, d.Info.Attempt, written); err != nil {
+		pub := s.parkedCopy(native, &plan, d.Info.Attempt)
+		if err := s.park(ctx, ref.ch, native, &plan, &pub, written, s.closed); err != nil {
 			return err
 		}
 		return ref.ch.Ack(ref.tag, false)
@@ -423,8 +424,8 @@ func parkExchangeMissing(cause error, plan *delay.Plan) bool {
 // with the fake taught the plugin's answer).
 func parkMandatory(plan *delay.Plan) bool { return plan.Header == "" }
 
-// park re-publishes the message through the delay plan and waits for its
-// confirm.
+// park publishes pub, the copy of d ([settler.parkedCopy]), through the delay
+// plan and waits for its confirm.
 //
 // The republication carries the message's own properties and body unchanged,
 // including the header table — which is what makes the delivery that comes
@@ -439,11 +440,11 @@ func parkMandatory(plan *delay.Plan) bool { return plan.Header == "" }
 // [parkExpiration] explains why.
 //
 // The caller holds the source's turn, and written gives it back: park calls it
-// once the copy has been written or refused, before it waits for the confirm.
-func (s *settler) park(ctx context.Context, ch client.Channel, d *amqp.Delivery, plan *delay.Plan, attempt uint32, written func()) error {
-	pub := s.parkedCopy(d, plan, attempt)
+// once the copy has been written or refused, before it waits for the confirm. That
+// wait gives up on end.
+func (s *settler) park(ctx context.Context, ch client.Channel, d *amqp.Delivery, plan *delay.Plan, pub *amqp.Publishing, written func(), end <-chan struct{}) error {
 	w := &parkWait{done: make(chan struct{}, 1)}
-	tag, err := s.writePark(ctx, ch, plan, &pub, w)
+	tag, err := s.writePark(ctx, ch, plan, pub, w)
 	written()
 	if err != nil {
 		return err
@@ -514,7 +515,7 @@ func (s *settler) park(ctx context.Context, ch client.Channel, d *amqp.Delivery,
 		s.mu.Unlock()
 		_ = ch.Nack(d.DeliveryTag, false, true)
 		return errParkAmbiguous
-	case <-s.closed:
+	case <-end:
 		return mq.ErrClosed
 	}
 }
@@ -550,6 +551,15 @@ func (s *settler) parkedCopy(d *amqp.Delivery, plan *delay.Plan, attempt uint32)
 		due = s.b.clock.Now().Add(plan.Granted)
 	}
 	parkExpiration(&pub, d, s.names.Queue, plan, due)
+	return pub
+}
+
+// movedCopy is d as [source.parkUnmappable] moves it to the back of its queue:
+// a parked copy with no delay that counts the move and says when it was made.
+func (s *settler) movedCopy(d *amqp.Delivery, plan *delay.Plan) amqp.Publishing {
+	pub := s.parkedCopy(d, plan, 0)
+	pub.Headers[movesHeader] = movesBefore(d.Headers) + 1
+	pub.Headers[dueHeader] = s.b.clock.Now().UnixMilli()
 	return pub
 }
 
@@ -650,6 +660,10 @@ func (s *settler) writePark(ctx context.Context, ch client.Channel, plan *delay.
 // longstr, which RabbitMQ refused on the copy with 406 and the channel
 // (TestAParkedCopyLeavesTheOriginalRoutingHeadersOut).
 //
+// [movesHeader] comes out as well: only a move goes on counting
+// ([settler.movedCopy]), and a delayed nack is a consumer's that decoded the
+// message.
+//
 // The attempt floors at one. A classic queue reports attempt zero -- "the
 // broker is not counting" -- and a parked copy of such a delivery has still
 // been delivered once, so carrying zero would say it had not.
@@ -664,7 +678,7 @@ func parkHeaders(src amqp.Table, plan *delay.Plan, attempt uint32) amqp.Table {
 	out := make(amqp.Table, len(src)+2)
 	for k, v := range src {
 		switch k {
-		case DeliveryCountHeader, AcquiredCountHeader, ccHeader, bccHeader:
+		case DeliveryCountHeader, AcquiredCountHeader, ccHeader, bccHeader, movesHeader:
 			continue
 		}
 		out[k] = v

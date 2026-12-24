@@ -223,8 +223,10 @@ type Backend struct {
 	// for one each time it opens another.
 	absences atomic.Int32
 
-	// movesAbandoned is [Backend.MovesAbandoned].
+	// movesAbandoned is [Backend.MovesAbandoned], and movesRepeated
+	// [Backend.MovesRepeated].
 	movesAbandoned atomic.Uint64
+	movesRepeated  atomic.Uint64
 
 	// mu guards the open children and the closed flag. A backend closes what
 	// it opened, which is the obligation and the reason a parked Fetch is
@@ -248,6 +250,10 @@ type Backend struct {
 	// [Backend.closing]).
 	loops     context.Context
 	stopLoops context.CancelFunc
+	// closeBy is when the closes of the consumers stop waiting for the moves of
+	// undecodable messages ([source.awaitMoves]), and nil until
+	// [Backend.BeginClose].
+	closeBy atomic.Pointer[time.Time]
 
 	// seq numbers the consumer tags and the confirm correlation tokens, so
 	// that two sinks of one client cannot collide.
@@ -591,6 +597,17 @@ func (b *Backend) Blocked() bool { return b.blocked.Load() }
 // the dead-letter queue.
 func (b *Backend) MovesAbandoned() uint64 { return b.movesAbandoned.Load() }
 
+// MovesRepeated is how many deliveries this client could not decode of messages
+// that had been moved to the back of their queue before, by this client or by
+// another consumer.
+//
+// Such a message goes round its queue until a dead-letter route, an operator or
+// a consumer that can decode it takes it, and it waits longer before each move,
+// up to 5 seconds. So a count that goes on rising says that there is one, and
+// nothing else does. With [Config.DeadLetter] on nothing is moved and this stays
+// zero.
+func (b *Backend) MovesRepeated() uint64 { return b.movesRepeated.Load() }
+
 // Ping is the liveness check it consumes no message and creates no
 // topology.
 //
@@ -841,7 +858,14 @@ var _ mq.ClosingBackend = (*Backend)(nil)
 // reading, so a write parked before that word arrives waits until it does.
 // The connection the caller lent under ClientBorrowed stays open: the driver
 // hears no alarm on it ([Backend.redial]).
+//
+// The consumers, which the client closes one after another, have one
+// Config.DialTimeout from here for what they are still moving. With one each, 10
+// consumers of a broker that confirms nothing would hold the close for 150 s
+// (TestAClientHasOneBoundForTheMovesOfAllItsConsumers).
 func (b *Backend) BeginClose() {
+	by := b.clock.Now().Add(b.cfg.DialTimeout)
+	b.closeBy.CompareAndSwap(nil, &by)
 	b.stopLoops()
 	if b.blocked.Load() {
 		b.shutBlocked()

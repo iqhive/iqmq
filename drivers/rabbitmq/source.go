@@ -190,13 +190,17 @@ type source struct {
 	repairing   atomic.Bool
 	repairCause atomic.Pointer[repairFailure]
 
-	// moveMu keeps the moves made alone to one at a time, so a source has at
-	// most one channel open for them ([source.moveAlone]).
-	moveMu sync.Mutex
+	// alone is the turn of the moves made on a channel of their own, so a
+	// source has at most one open for them ([source.moveAlone]).
+	alone turn
 	// denied records that the broker last refused this client's user the
 	// default exchange, which every move needs. A move is then made alone, and
 	// its first refusal is final ([source.parkUnmappable]).
 	denied atomic.Bool
+	// moves are the moves Close waits for ([source.awaitMoves]). cut is closed
+	// once it has stopped waiting, and ends those that are left.
+	moves sync.WaitGroup
+	cut   chan struct{}
 
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -224,6 +228,10 @@ type store struct {
 	flds []protocol.Fields
 	// counts is how the broker this attachment is on counts its deliveries.
 	counts counting
+	// crowded ends the long waits of the undecodable deliveries once every
+	// slot of the prefetch is taken ([source.awaitMove]): it is closed then,
+	// and nil until a delivery needs the next one. Only the pump touches it.
+	crowded chan struct{}
 }
 
 // newStore is the storage of an attachment on cn, sized to the prefetch because
@@ -288,7 +296,9 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, n rabbit.N
 		tokens:   tokens,
 		tag:      b.cfg.ConsumerTagPrefix + "-" + strconv.FormatUint(b.nextSeq(), 36),
 		turn:     newTurn(),
+		alone:    newTurn(),
 		parks:    make(map[uint64]*parkWait, 4),
+		cut:      make(chan struct{}),
 		closed:   make(chan struct{}),
 	}
 	if err := s.declare(ctx); err != nil {
@@ -629,9 +639,13 @@ func (s *source) attachLocked(ctx context.Context) error {
 // this channel's other notifications.
 //
 // It is one goroutine per attached channel, and it exits when the channel goes
-// or the source closes. The generation it was started with is what it stamps
+// or the source has closed. The generation it was started with is what it stamps
 // on every delivery, so a delivery that was in flight when the channel was
 // replaced is recognisable afterwards.
+//
+// While the source closes, the pump takes in no more deliveries. It reads the
+// broker's other answers until Close has stopped waiting for the moves that need
+// them ([source.awaitMoves]).
 //
 // It is also the ONLY reader of the channel's close notification, and so the
 // only thing that repairs a channel exception. Every exit is therefore one of
@@ -642,6 +656,7 @@ func (s *source) attachLocked(ctx context.Context) error {
 // that nothing will ever replace.
 func (s *source) pump(ctx context.Context, gen uint32, st *store, deliveries <-chan amqp.Delivery, confirms <-chan amqp.Confirmation, returns <-chan amqp.Return, cancels <-chan string, lost, dead <-chan *amqp.Error) {
 	defer s.wg.Done()
+	closed, cut := s.closed, chan struct{}(nil)
 	for {
 		select {
 		case d, ok := <-deliveries:
@@ -672,10 +687,17 @@ func (s *source) pump(ctx context.Context, gen uint32, st *store, deliveries <-c
 				// `basic.nack` of an unmappable delivery meets a channel that
 				// has just closed, and returning then was the second way the
 				// pump left without reading `lost`: a poison message arriving
-				// as its channel took an exception stranded the source.
-				if ctx.Err() != nil || s.isClosed() {
+				// as its channel took an exception stranded the source. A
+				// closing source refuses every delivery, and a move may still
+				// need the pump then.
+				if ctx.Err() != nil {
 					return
 				}
+			}
+			if st.crowded != nil && s.tokens.Live() >= s.prefetch {
+				// The broker sends nothing more until a slot is free.
+				close(st.crowded)
+				st.crowded = nil
 			}
 		case c, ok := <-confirms:
 			if !ok {
@@ -733,7 +755,9 @@ func (s *source) pump(ctx context.Context, gen uint32, st *store, deliveries <-c
 			return
 		case <-ctx.Done():
 			return
-		case <-s.closed:
+		case <-closed:
+			deliveries, cancels, closed, cut = nil, nil, nil, s.cut
+		case <-cut:
 			return
 		}
 	}
@@ -787,20 +811,17 @@ func (s *source) admit(ctx context.Context, gen uint32, st *store, dead <-chan *
 		// A delivery this driver cannot map is a poison message: it is in
 		// the queue and nothing can read it. It is rejected onto the
 		// dead-letter route when there is one and moved to the back of the
-		// queue when there is not (see rejectUnmappable), and the slot is
-		// released either way.
-		_ = s.tokens.Release(token)
+		// queue when there is not (see rejectUnmappable).
 		//nolint:contextcheck // a move outlives the pump that met the delivery; the backend's context bounds it
-		return s.rejectUnmappable(ch, d, err)
+		return s.rejectUnmappable(st, ch, d, token)
 	}
 	if lease := s.b.fx.lease; lease > 0 {
 		info.LeaseExpires = info.ReceivedAt.Add(lease)
 	}
 	if s.env.Mode() != mq.MetadataNativeStrict {
 		if uerr := s.env.Unwrap(msg, msg); uerr != nil {
-			_ = s.tokens.Release(token)
 			//nolint:contextcheck // a move outlives the pump that met the delivery; the backend's context bounds it
-			return s.rejectUnmappable(ch, d, uerr)
+			return s.rejectUnmappable(st, ch, d, token)
 		}
 	}
 	dd := mq.DriverDelivery{
@@ -981,9 +1002,14 @@ func (s *source) slotWaitContext(ctx context.Context, dead <-chan *amqp.Error) (
 // consumer receives nothing else, as fast as the broker can send. So the
 // message is parked at the queue's TAIL ([source.parkUnmappable]) and the
 // messages behind it are delivered.
-func (s *source) rejectUnmappable(ch client.Channel, d *amqp.Delivery, cause error) error {
-	_ = cause
+//
+// token is the delivery's slot. The delivery keeps it until it is settled or its
+// channel goes, as one a caller holds does, so that the token table says what
+// the broker counts against the prefetch, and so that a consumer timeout on the
+// delivery is told apart from a deleted queue ([source.mayHaveTimedOut]).
+func (s *source) rejectUnmappable(st *store, ch client.Channel, d *amqp.Delivery, token uint64) error {
 	if s.b.cfg.DeadLetter {
+		_ = s.tokens.Release(token)
 		return ch.Nack(d.DeliveryTag, false, false)
 	}
 	// The park waits for a confirm, and confirms reach it through this
@@ -991,19 +1017,132 @@ func (s *source) rejectUnmappable(ch client.Channel, d *amqp.Delivery, cause err
 	// one critical section for [source.attachLocked]'s reason: a `wg.Add`
 	// may not race Close's `wg.Wait`.
 	s.mu.Lock()
-	if s.isClosed() {
-		// Close returns what the channel holds to the broker.
+	if s.isClosed() || s.ch != ch {
+		// Close returns what the channel holds to the broker, which has the
+		// delivery back already when the channel was replaced.
 		s.mu.Unlock()
+		_ = s.tokens.Release(token)
 		return nil
 	}
+	gone, must := s.pumpDone, mustMove(d)
 	s.wg.Add(1)
+	if must {
+		s.moves.Add(1)
+	}
 	s.mu.Unlock()
-	native := *d
+	if st.crowded == nil {
+		st.crowded = make(chan struct{})
+	}
+	native, crowded := *d, st.crowded
 	go func() {
 		defer s.wg.Done()
-		s.parkUnmappable(ch, &native)
+		if must {
+			defer s.moves.Done()
+		}
+		settled := s.awaitMove(&native, crowded, gone) && s.parkUnmappable(ch, &native)
+		if cur, _ := s.current(); settled || cur != ch {
+			_ = s.tokens.Release(token)
+		}
 	}()
 	return nil
+}
+
+// awaitMove holds the undecodable delivery d until it may be moved to the back of
+// its queue again, and reports false when there is nothing left to move, because
+// the source closed or gave up the channel (gone).
+//
+// The first move is not held. A message that no consumer of its queue can decode
+// is back as soon as it has been moved, and one that was alone in its queue went
+// round at the broker's speed: 574 times a second on a quorum queue and 3,450 on
+// a classic one (measured on RabbitMQ 4.3.5). So each later move waits for longer
+// than the one before ([movePause]). The wait runs from the last move, whichever
+// consumer made it, so the time a message spends behind others in the queue
+// counts, and consumers that each live for less than the wait still move it.
+//
+// The delivery keeps its slot of the prefetch while it waits, because AMQP 0-9-1
+// frees one only for a settlement. Once every slot is taken (crowded) the broker
+// has stopped sending, and a message this consumer can decode may be next, so the
+// wait is cut to [moveRetryEvery] since the last move. Under a prefetch of one it
+// always is: a shorter wait would hold the next message up for less and move this
+// one round faster.
+//
+// A consumer that closes during the wait returns the message to its queue, so one
+// that has come back too often is not held ([mustMove]): consumers opened for each
+// poll, 100 to 230 ms apart, lost it in 6 to 12 s (measured on RabbitMQ 4.2.9 and
+// 4.3.5).
+func (s *source) awaitMove(d *amqp.Delivery, crowded, gone <-chan struct{}) bool {
+	moves := movesBefore(d.Headers)
+	if moves == 0 {
+		return true
+	}
+	s.b.movesRepeated.Add(1)
+	if mustMove(d) {
+		return true
+	}
+	last, pause := movedAt(d.Headers, s.b.clock.Now()), movePause(moves)
+	for {
+		left := last.Add(pause).Sub(s.b.clock.Now())
+		if left <= 0 {
+			return true
+		}
+		t := s.b.clock.NewTimer(left)
+		select {
+		case <-t.C():
+			return true
+		case <-crowded:
+			t.Stop()
+			pause, crowded = moveRetryEvery, nil
+		case <-gone:
+			t.Stop()
+			return false
+		}
+	}
+}
+
+// The pace of the moves of one undecodable message. drivers/amqp10 keeps the
+// same one.
+const (
+	firstMovePause = 100 * time.Millisecond
+	maxMovePause   = 5 * time.Second
+	// returnsBeforeMove is half the default delivery limit, so that a message
+	// whose move fails is still returned as often again.
+	returnsBeforeMove = defaultDeliveryLimit / 2
+)
+
+// mustMove reports whether the undecodable delivery d has come back to its queue
+// [returnsBeforeMove] times or more. A quorum queue drops a message that has come
+// back too often, and counts the copy a move makes from zero. So d is moved without
+// a wait, and a close waits for its move from the moment d arrives, because a
+// consumer can close before the move has begun. A classic queue counts no returns
+// and drops no message for them.
+func mustMove(d *amqp.Delivery) bool {
+	return d.Redelivered && countIn(d, DeliveryCountHeader) >= returnsBeforeMove
+}
+
+// movePause is how long an undecodable message stays where it is after so many
+// moves: [firstMovePause] after the first, and twice as long after each later
+// one, up to [maxMovePause].
+func movePause(moves int64) time.Duration {
+	return min(firstMovePause<<min(moves-1, 6), maxMovePause)
+}
+
+// movesBefore is how many times the message with headers h has been moved to the
+// back of its queue. Another client can write anything under the header, and it
+// sets nothing but the pace of this message's own moves.
+func movesBefore(h amqp.Table) int64 {
+	n, _ := asInt(h[movesHeader])
+	return min(max(n, 0), maxAttempt)
+}
+
+// movedAt is when the message with headers h was last moved, on the clock of the
+// consumer that moved it, or now when h does not say, as after a move through
+// AMQP 1.0, or gives a time still to come.
+func movedAt(h amqp.Table, now time.Time) time.Time {
+	at, ok := asInt(h[dueHeader])
+	if !ok || at > now.UnixMilli() {
+		return now
+	}
+	return time.UnixMilli(at)
 }
 
 // parkUnmappable moves a delivery this driver cannot map to the tail of its
@@ -1036,29 +1175,25 @@ func (s *source) rejectUnmappable(ch client.Channel, d *amqp.Delivery, cause err
 // The copy is a new queue entry, so a quorum queue's delivery limit does not
 // see it come round: it circulates until a dead-letter route or an operator
 // takes it, which is what [Config.DeadLetter] is for.
-func (s *source) parkUnmappable(ch client.Channel, d *amqp.Delivery) {
+//
+// It reports whether the original was settled.
+func (s *source) parkUnmappable(ch client.Channel, d *amqp.Delivery) (settled bool) {
 	plan, err := s.delay.Plan(delay.Request{Target: delay.RedeliveryTarget(s.names.Queue)})
 	if err != nil {
-		return
+		return false
+	}
+	end := s.closed
+	if mustMove(d) {
+		end = s.cut
 	}
 	for refusals := 0; ; {
-		if !s.awaitRead() {
-			return
+		if !s.awaitRead(end) {
+			return false
 		}
-		var res moveResult
-		alone := d.Redelivered || s.denied.Load()
-		if alone {
-			res = s.moveAlone(ch, d, &plan)
-		} else {
-			res = s.moveHere(ch, d, &plan)
-		}
+		res := s.tryMove(ch, d, &plan, end)
 		switch res {
-		case moveDone:
-			if alone {
-				s.denied.Store(false)
-			}
-			_ = ch.Ack(d.DeliveryTag, false)
-			return
+		case moveDone, moveInDoubt, moveReturned:
+			return true
 		case moveRefused:
 			refusals++
 		case moveDenied:
@@ -1066,23 +1201,20 @@ func (s *source) parkUnmappable(ch client.Channel, d *amqp.Delivery) {
 				refusals = moveAttempts
 			}
 		case moveNotTried:
-		case moveInDoubt:
-			_ = ch.Nack(d.DeliveryTag, false, true)
-			return
 		case moveOver:
-			return
+			return false
 		}
 		if refusals >= moveAttempts {
 			s.denied.Store(res == moveDenied)
 			s.abandonMove(ch, d)
-			return
+			return true
 		}
 		if !s.waitToMove() {
-			return
+			return false
 		}
 		if cur, _ := s.current(); cur != ch || ch.IsClosed() {
 			// The broker has the original back.
-			return
+			return false
 		}
 	}
 }
@@ -1103,7 +1235,7 @@ type moveResult uint8
 
 const (
 	// moveOver is a try after which there is nothing more to do: the original
-	// is the broker's again, or stays unsettled.
+	// stays unsettled, or went with its channel.
 	moveOver moveResult = iota
 	// moveDone is a copy the broker confirmed.
 	moveDone
@@ -1117,31 +1249,82 @@ const (
 	moveNotTried
 	// moveInDoubt is a copy the broker may have stored.
 	moveInDoubt
+	// moveReturned is [moveInDoubt] with the original handed back already.
+	moveReturned
 )
 
-// moveHere is one try at moving d on ch, the consume channel that holds it.
-func (s *source) moveHere(ch client.Channel, d *amqp.Delivery, plan *delay.Plan) moveResult {
-	if err := s.b.takeOrRefuse(s.b.ctx, s.turn, s.closed); err != nil {
-		if s.isClosed() || s.b.ctx.Err() != nil {
+// tryMove is one try at moving d, which ch holds, and settles d once its copy is in
+// the queue or may be. A close waits for both, because it would otherwise return d as
+// well ([source.awaitMoves]).
+func (s *source) tryMove(ch client.Channel, d *amqp.Delivery, plan *delay.Plan, end <-chan struct{}) moveResult {
+	alone, t := d.Redelivered || s.denied.Load(), s.turn
+	if alone {
+		t = s.alone
+	}
+	if err := s.b.takeOrRefuse(s.b.ctx, t, end); err != nil {
+		if isDone(end) || s.b.ctx.Err() != nil {
 			return moveOver
 		}
 		return moveNotTried
 	}
-	return parkResult((*settler)(s).park(s.b.ctx, ch, d, plan, 0, s.turn.give))
+	if !s.beginMove(ch, d) {
+		t.give()
+		return moveOver
+	}
+	defer s.moves.Done()
+	var res moveResult
+	if alone {
+		res = s.moveAlone(ch, d, plan)
+	} else {
+		pub := (*settler)(s).movedCopy(d, plan)
+		res = parkResult((*settler)(s).park(s.b.ctx, ch, d, plan, &pub, t.give, s.cut))
+	}
+	switch {
+	case res == moveDone:
+		if alone {
+			s.denied.Store(false)
+		}
+		_ = ch.Ack(d.DeliveryTag, false)
+	case s.isClosed():
+		return moveOver
+	case res == moveInDoubt:
+		_ = ch.Nack(d.DeliveryTag, false, true)
+	}
+	return res
+}
+
+// beginMove counts a try at moving d, which ch holds, among the moves Close waits
+// for. It reports false when the source closes or has given ch up, because the broker
+// then has d back or is about to, and a copy would be a duplicate. One that has come
+// back too often ([mustMove]) is moved while the source closes as well.
+//
+// The check and the count are one critical section for [source.rejectUnmappable]'s
+// reason.
+func (s *source) beginMove(ch client.Channel, d *amqp.Delivery) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ch != ch || (s.isClosed() && !mustMove(d)) {
+		return false
+	}
+	s.moves.Add(1)
+	return true
 }
 
 // parkResult reads the error of a park on the consume channel. Only a nack or a
 // `basic.return` is about this copy. A park that timed out has handed the
 // original back already, and a channel that closed has too.
 func parkResult(err error) moveResult {
-	var coded *errcode.Error
-	switch {
-	case err == nil:
+	if err == nil {
 		return moveDone
-	case errors.As(err, &coded) && coded == errParkRefused:
-		// The identity and not errors.Is, which compares codes: a handle with
-		// no channel is Unavailable as well.
+	}
+	// The identity and not errors.Is, which compares codes: a handle with no
+	// channel is Unavailable as well.
+	coded, _ := errors.AsType[*errcode.Error](err)
+	switch coded {
+	case errParkRefused:
 		return moveRefused
+	case errParkAmbiguous:
+		return moveReturned
 	}
 	return moveOver
 }
@@ -1151,44 +1334,44 @@ func parkResult(err error) moveResult {
 // the broker's refusal of this copy, and it costs the consumer nothing.
 //
 // The try runs on one of the backend's closers, because opening a channel waits
-// for the broker and a closing source must not ([source.repairAside]). A source
-// that closes under it leaves the original to the close, which gives it back,
-// and the try may leave a copy behind.
+// for the broker, and a closing source waits for that only so long
+// ([source.awaitMoves]). A move that ends under it leaves the original to the close,
+// which gives it back, and the try may leave a copy behind. The caller holds the
+// turn, which the try gives back once its channel has closed.
 func (s *source) moveAlone(ch client.Channel, d *amqp.Delivery, plan *delay.Plan) moveResult {
+	ctx, cancel := context.WithCancel(s.b.ctx)
+	defer cancel()
 	done := make(chan moveResult, 1)
-	if !s.b.aside(func() { done <- s.tryAlone(ch, d, plan) }) {
+	if !s.b.aside(func() {
+		defer s.alone.give()
+		done <- s.tryAlone(ctx, ch, d, plan)
+	}) {
+		s.alone.give()
 		return moveOver
 	}
 	select {
 	case res := <-done:
-		if s.isClosed() && res != moveDone {
-			return moveOver
-		}
 		return res
-	case <-s.closed:
-	case <-s.b.ctx.Done():
+	case <-s.cut:
+	case <-ctx.Done():
 	}
 	return moveOver
 }
 
-// tryAlone is [source.moveAlone]'s try.
-func (s *source) tryAlone(ch client.Channel, d *amqp.Delivery, plan *delay.Plan) moveResult {
-	s.moveMu.Lock()
-	defer s.moveMu.Unlock()
+// tryAlone is [source.moveAlone]'s try, which ctx ends.
+func (s *source) tryAlone(ctx context.Context, ch client.Channel, d *amqp.Delivery, plan *delay.Plan) moveResult {
 	s.mu.Lock()
 	cur, cn := s.ch, s.chConn
 	s.mu.Unlock()
-	if cur != ch || cn == nil || s.isClosed() {
+	if cur != ch || cn == nil {
 		return moveOver
 	}
-	pub := (*settler)(s).parkedCopy(d, plan, 0)
+	pub := (*settler)(s).movedCopy(d, plan)
 	if parkFits(&pub, plan, cn, s.b.fx.version) != nil {
 		return moveOver
 	}
-	ctx, cancel := s.b.waitDeadline(s.b.ctx)
+	ctx, cancel := s.b.waitDeadline(ctx)
 	defer cancel()
-	ctx, stop := s.slotWaitContext(ctx, nil)
-	defer stop()
 	own, err := s.b.channelOnWithin(ctx, cn)
 	if err != nil {
 		return moveNotTried
@@ -1257,16 +1440,16 @@ func closedOver(aerr *amqp.Error) moveResult {
 }
 
 // awaitRead waits while the broker has blocked the connection, and reports
-// false when the source or its backend closed instead.
-func (s *source) awaitRead() bool {
+// false when the move's end came or its backend closed instead.
+func (s *source) awaitRead(end <-chan struct{}) bool {
 	for {
 		reading := s.b.untilRead()
 		if reading == nil {
-			return true
+			return !isDone(end)
 		}
 		select {
 		case <-reading:
-		case <-s.closed:
+		case <-end:
 			return false
 		case <-s.b.ctx.Done():
 			return false
@@ -2069,6 +2252,9 @@ func (s *source) Settler() mq.Settler { return (*settler)(s) }
 // explicit nack is the same outcome a round trip sooner. While the broker has
 // blocked the connection it is not done, and nor is the cancel: see below.
 //
+// The one thing it may wait for besides its own round trips is the move of an
+// undecodable message to the back of its queue ([source.awaitMoves]).
+//
 // `s.closed` is closed BEFORE the first `s.mu` section and `s.wg` is waited on
 // after the last one, which is the interlock with [source.attachLocked]: an
 // attach either completes before this close reads `s.ch` -- so the channel it
@@ -2080,7 +2266,7 @@ func (s *source) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closed)
 		s.mu.Lock()
-		ch, cn, confirms, returns := s.ch, s.chConn, s.confirms, s.returns
+		ch, cn, confirms, returns, gone := s.ch, s.chConn, s.confirms, s.returns, s.pumpDone
 		s.mu.Unlock()
 
 		// While the broker has blocked the connection the close writes no
@@ -2124,8 +2310,11 @@ func (s *source) Close() error {
 		s.tokens.InvalidateAll()
 
 		if ch != nil {
-			// The pump stopped reading as the source closed, and the close
-			// reads on in its place.
+			s.awaitMoves(gone)
+		}
+		close(s.cut)
+		if ch != nil {
+			// The pump stops reading now, and the close reads on in its place.
 			if err := s.b.dropChannel(ch, cn, confirms, returns); err != nil && !isBenignClose(err) && first == nil {
 				first = s.b.errs.Map(mq.OpClose, s.topic, s.sub, err)
 			}
@@ -2141,6 +2330,43 @@ func (s *source) Close() error {
 		s.b.forget(nil, s)
 	})
 	return first
+}
+
+// awaitMoves waits for the moves of undecodable deliveries that are under way, and
+// for those of the deliveries that have come back too often ([mustMove]), begun or
+// not. The close returns every other delivery to the head of the queue, and there an
+// undecodable message stayed for as long as each consumer closed before it had
+// moved it, as consumers opened for short polls do. Those with a
+// prefetch of one received nothing else
+// (TestShortPollsGetPastAnUndecodableMessageOnABroker), and a quorum queue dropped
+// the message once 21 to 35 of them had returned it
+// (TestConsumersThatCloseAtOnceLoseNoMessageOnABroker).
+//
+// It waits for as long as the broker may take over one of the close's own round
+// trips ([Backend.closeConn]), or for what is left of that since the client began to
+// close ([Backend.BeginClose]). It ends at once when the broker blocks the
+// connection, because no move is answered then until the alarm clears, and when the
+// consume channel goes (gone), because the broker has the messages back. A move
+// needs neither the supervision loop nor a handler, so a Close called inside the
+// OnReconnect hook or a handler does not wait for itself.
+func (s *source) awaitMoves(gone <-chan struct{}) {
+	moved := make(chan struct{})
+	s.wg.Go(func() {
+		s.moves.Wait()
+		close(moved)
+	})
+	wait := s.b.cfg.DialTimeout
+	if by := s.b.closeBy.Load(); by != nil {
+		wait = by.Sub(s.b.clock.Now())
+	}
+	bound := s.b.clock.NewTimer(wait)
+	defer bound.Stop()
+	select {
+	case <-moved:
+	case <-gone:
+	case <-s.b.haltedNow():
+	case <-bound.C():
+	}
 }
 
 // detached reports whether this consumer has started and has no channel, which
@@ -2183,9 +2409,12 @@ func (s *source) gone() error {
 }
 
 // isClosed reports whether Close has run.
-func (s *source) isClosed() bool {
+func (s *source) isClosed() bool { return isDone(s.closed) }
+
+// isDone reports whether c is closed.
+func isDone(c <-chan struct{}) bool {
 	select {
-	case <-s.closed:
+	case <-c:
 		return true
 	default:
 		return false

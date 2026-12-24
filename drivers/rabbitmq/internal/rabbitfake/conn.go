@@ -374,19 +374,22 @@ func (c *fakeConn) Channel() (client.Channel, error) {
 	if err := c.await(nil); err != nil {
 		return nil, err
 	}
+	// Read before stateMu is taken: where both mutexes are held, the broker's
+	// comes first ([Broker.InFlight]).
+	maxCh, script := c.b.channelConfig()
 	c.stateMu.Lock()
 	if c.closed {
 		c.stateMu.Unlock()
 		return nil, amqp.ErrClosed
 	}
-	if maxCh := c.b.channelMax(); maxCh > 0 && len(c.chans) >= maxCh {
+	if maxCh > 0 && len(c.chans) >= maxCh {
 		c.stateMu.Unlock()
 		// The library's own refusal, not a broker frame: it runs out of
 		// channel ids before it writes anything.
 		return nil, amqp.ErrChannelMax
 	}
 	c.nextCh++
-	ch := newChannel(c, c.nextCh)
+	ch := newChannel(c, c.nextCh, script)
 	c.chans = append(c.chans, ch)
 	c.stateMu.Unlock()
 	if hook := c.b.channelHook(); hook != nil {
@@ -872,11 +875,12 @@ func (c *fakeConn) resume(notify bool) {
 	}
 }
 
-// channelMax reads the per-connection channel bound.
-func (b *Broker) channelMax() int {
+// channelConfig reads the per-connection channel bound and the confirm framing
+// new channels get.
+func (b *Broker) channelConfig() (maxChannels int, script ConfirmScript) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.cfg.MaxChannels
+	return b.cfg.MaxChannels, b.cfg.Confirms
 }
 
 // channelHook reads the per-channel hook.

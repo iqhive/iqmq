@@ -83,9 +83,17 @@ const (
 	ttlHeader = protocol.ReservedHeaderPrefix + "ttl"
 	// dueHeader is when the copy leaves its delay queue, in Unix
 	// milliseconds on the clock of the client that parked it. The TTL runs
-	// from then.
+	// from then. A copy moved to the back of its queue with no delay carries
+	// the time of the move ([settler.movedCopy]).
 	dueHeader = protocol.ReservedHeaderPrefix + "due"
 )
+
+// movesHeader is how many times a message has been moved to the back of its
+// queue because the consumer that received it could not decode it
+// ([source.awaitMove]). drivers/amqp10 keeps the same count in a message
+// annotation of this name, which RabbitMQ 4 hands an AMQP 0-9-1 consumer as this
+// header, and an AMQP 1.0 one the header as the annotation.
+const movesHeader = protocol.ReservedHeaderPrefix + "undecodable-moves"
 
 // The broker's own record of a dead-lettered message, which says whether the
 // two entries above apply (see [carriedTTL]).

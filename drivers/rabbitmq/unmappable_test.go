@@ -73,14 +73,20 @@ func TestUnmappableDeliveriesDoNotStopTheConsumer(t *testing.T) {
 // unmappable is a delivery an enveloping consumer cannot map.
 var unmappable = amqp.Publishing{Body: []byte("not an envelope")}
 
-// startedEnvelopeConsumer is an enveloping consumer of orders.workers with a
-// prefetch of one that has received and settled a first message, so that its
-// queue is declared and consumed from, and a publisher for its topic.
+// startedEnvelopeConsumer is [envelopeConsumer] with a prefetch of one.
 func startedEnvelopeConsumer(t *testing.T, cl *mq.Client) (*mq.ConsumerHandle, *mq.PublisherHandle) {
+	t.Helper()
+	return envelopeConsumer(t, cl, 1)
+}
+
+// envelopeConsumer is an enveloping consumer of orders.workers that has received
+// and settled a first message, so that its queue is declared and consumed from,
+// and a publisher for its topic.
+func envelopeConsumer(t *testing.T, cl *mq.Client, prefetch int) (*mq.ConsumerHandle, *mq.PublisherHandle) {
 	t.Helper()
 	cons := consumeOnWith(t, cl, "orders", "workers", func(c *mq.ConsumerConfig) {
 		c.Metadata = mq.MetadataPortableEnvelope
-		c.Prefetch = 1
+		c.Prefetch = prefetch
 	})
 	pub, err := cl.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders", Metadata: mq.MetadataPortableEnvelope})
 	if err != nil {
@@ -290,22 +296,11 @@ func TestAForeignChannelExceptionDropsNoMove(t *testing.T) {
 	}
 }
 
-// wideEnvelopeConsumer is [startedEnvelopeConsumer] with a prefetch of 64, so
-// that many moves are in flight at once.
+// wideEnvelopeConsumer is [envelopeConsumer] with a prefetch of 64, so that
+// many moves are in flight at once.
 func wideEnvelopeConsumer(t *testing.T, cl *mq.Client) (*mq.ConsumerHandle, *mq.PublisherHandle) {
 	t.Helper()
-	cons := consumeOnWith(t, cl, "orders", "workers", func(c *mq.ConsumerConfig) {
-		c.Metadata = mq.MetadataPortableEnvelope
-		c.Prefetch = 64
-	})
-	pub, err := cl.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders", Metadata: mq.MetadataPortableEnvelope})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = pub.Close() })
-	publishGood(t, pub, "first")
-	receiveGood(t, cons, "first")
-	return cons, pub
+	return envelopeConsumer(t, cl, 64)
 }
 
 // distinctReady is the bodies waiting in orders.workers. A move cut short can

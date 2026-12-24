@@ -38,7 +38,7 @@ func TestAParkOnAReplacedChannelIsRefusedBeforeItIsNumbered(t *testing.T) {
 	old, cur := &publishCounter{}, &publishCounter{}
 	src := &source{b: &Backend{}, ch: cur, tr: confirm.NewTracker(4), parks: map[uint64]*parkWait{}}
 	gave := 0
-	err := (*settler)(src).park(t.Context(), old, &amqp.Delivery{}, &delay.Plan{}, 1, func() { gave++ })
+	err := (*settler)(src).park(t.Context(), old, &amqp.Delivery{}, &delay.Plan{}, &amqp.Publishing{}, func() { gave++ }, nil)
 	if !errors.Is(err, mq.ErrLeaseLost) {
 		t.Fatalf("a park on a replaced channel returned %v, want ErrLeaseLost", err)
 	}
@@ -74,7 +74,7 @@ func TestAConfirmFromAReplacedConsumeChannelIsIgnored(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &source{
 				b: &Backend{}, tr: confirm.NewTracker(4), parks: map[uint64]*parkWait{}, gen: 2,
-				closed: make(chan struct{}),
+				closed: make(chan struct{}), cut: make(chan struct{}),
 			}
 			tag, err := src.tr.Submit("park")
 			if err != nil {
@@ -93,6 +93,7 @@ func TestAConfirmFromAReplacedConsumeChannelIsIgnored(t *testing.T) {
 				}
 			}
 			close(src.closed)
+			close(src.cut)
 			src.wg.Wait()
 
 			resolved := false
@@ -286,5 +287,262 @@ func TestOnlyTheLatestDeadLetteringDecidesWhetherACopyIsBackFromADelay(t *testin
 				t.Errorf("expiredFromDelay = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestAnUndecodableDeliveryFreesItsSlotWithItsChannel: a channel that goes has
+// its slots freed at once, and a delivery the pump was taking in at that moment
+// can claim one after that. Nothing else would free it, and the consumer would be
+// a slot short of its prefetch for good.
+func TestAnUndecodableDeliveryFreesItsSlotWithItsChannel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// replacedFirst has the channel replaced before the delivery is found
+		// to be undecodable, and not while it waits for its next move.
+		replacedFirst bool
+	}{
+		{"before the delivery is moved", true},
+		{"while it waits for its next move", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tokens, err := driverkit.NewTokenTable(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch, gone := &publishCounter{}, make(chan struct{})
+			src := &source{b: &Backend{clock: wallClock{}}, ch: ch, tokens: tokens, pumpDone: gone, closed: make(chan struct{})}
+			token, _ := tokens.Claim(&deliveryRef{})
+			lose := func() {
+				src.mu.Lock()
+				src.ch = nil
+				src.mu.Unlock()
+				close(gone)
+			}
+			if tc.replacedFirst {
+				lose()
+			}
+			d := &amqp.Delivery{Headers: amqp.Table{movesHeader: int64(7)}}
+			if err := src.rejectUnmappable(&store{}, ch, d, token); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.replacedFirst {
+				lose()
+			}
+			src.wg.Wait()
+			if n := tokens.Live(); n != 0 {
+				t.Errorf("%d slot(s) still taken", n)
+			}
+			if n := ch.n.Load(); n != 0 {
+				t.Errorf("%d copies written on the channel that went", n)
+			}
+		})
+	}
+}
+
+// returnedTo is an undecodable delivery that has come back to its queue so many
+// times.
+func returnedTo(returns int64) *amqp.Delivery {
+	return &amqp.Delivery{Redelivered: true, Headers: amqp.Table{DeliveryCountHeader: returns}}
+}
+
+// TestNoMoveBeginsBehindAClose: a move can have its turn and find the consumer
+// closing. The close has counted the moves it waits for by then, and returns every
+// other message, so a copy of one would be a duplicate. A message near the delivery
+// limit is the exception, because the close waits for it from its arrival.
+func TestNoMoveBeginsBehindAClose(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		returns          int64
+		closed, replaced bool
+		want             bool
+	}{
+		{"an open consumer", 9, false, false, true},
+		{"a closing consumer", 9, true, false, false},
+		{"a closing consumer, near the delivery limit", 10, true, false, true},
+		{"a channel that has been replaced", 10, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch, d := &publishCounter{}, returnedTo(tc.returns)
+			src := &source{b: &Backend{ctx: t.Context()}, ch: ch, alone: newTurn(), closed: make(chan struct{})}
+			if tc.replaced {
+				src.ch = &publishCounter{}
+			}
+			if tc.closed {
+				close(src.closed)
+			}
+			if got := src.beginMove(ch, d); got != tc.want {
+				t.Fatalf("the move began: %v, want %v", got, tc.want)
+			}
+			if tc.want {
+				// It panics for a move that Close would not wait for.
+				src.moves.Done()
+				return
+			}
+			if res := src.tryMove(ch, d, &delay.Plan{}, nil); res != moveOver || len(src.alone) != 0 {
+				t.Errorf("the move ended with %d and the turn taken %d time(s), want %d and none", res, len(src.alone), moveOver)
+			}
+		})
+	}
+}
+
+// TestACloseWaitsForAMoveNearTheDeliveryLimitFromItsArrival: a consumer can close
+// before the goroutine that moves an undecodable message has run, and a program that
+// takes one message and exits does so each time on one processor. A quorum queue
+// drops the message after ten more of them.
+func TestACloseWaitsForAMoveNearTheDeliveryLimitFromItsArrival(t *testing.T) {
+	strategy, err := delay.New(delay.TTLDLX, delay.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		returns int64
+		waits   bool
+	}{
+		{"after nine", 9, false},
+		{"after ten", 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tokens, err := driverkit.NewTokenTable(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ch := &publishCounter{}
+			src := &source{
+				b:  &Backend{ctx: t.Context(), clock: wallClock{}, cfg: Config{DialTimeout: time.Minute}},
+				ch: ch, tokens: tokens, delay: strategy, alone: newTurn(),
+				closed: make(chan struct{}), cut: make(chan struct{}),
+			}
+			src.names.Queue = "q"
+			// The move of another message has the turn, so this one has not begun.
+			src.alone <- struct{}{}
+			token, _ := tokens.Claim(&deliveryRef{})
+			if err := src.rejectUnmappable(&store{}, ch, returnedTo(tc.returns), token); err != nil {
+				t.Fatal(err)
+			}
+			close(src.closed)
+			waited := make(chan struct{})
+			go func() {
+				defer close(waited)
+				src.awaitMoves(nil)
+			}()
+			if tc.waits {
+				select {
+				case <-waited:
+					t.Error("the close did not wait for the move")
+				case <-time.After(20 * time.Millisecond):
+				}
+				close(src.cut)
+			}
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the close still waits for the move")
+			}
+			src.wg.Wait()
+		})
+	}
+}
+
+// anySizeConn is a connection on which a frame of any size may be sent.
+type anySizeConn struct{ client.Conn }
+
+func (anySizeConn) FrameSize() int { return 0 }
+
+// slowAckChannel takes a publication, and holds an ack until the test lets it go on.
+type slowAckChannel struct {
+	publishCounter
+	acking, goOn chan struct{}
+}
+
+func (c *slowAckChannel) Ack(uint64, bool) error {
+	close(c.acking)
+	<-c.goOn
+	return nil
+}
+
+// TestACloseWaitsForTheAckOfAMove: a close closes the channel as soon as it has
+// stopped waiting. The broker returns every original it has no ack for by then, so a
+// message whose copy it had confirmed was in the queue twice.
+func TestACloseWaitsForTheAckOfAMove(t *testing.T) {
+	ch := &slowAckChannel{acking: make(chan struct{}), goOn: make(chan struct{})}
+	src := &source{
+		b:  &Backend{ctx: t.Context(), clock: wallClock{}, cfg: Config{DialTimeout: time.Minute, PublishTimeout: time.Minute}},
+		ch: ch, chConn: anySizeConn{}, turn: newTurn(), tr: confirm.NewTracker(1), parks: map[uint64]*parkWait{},
+		closed: make(chan struct{}), cut: make(chan struct{}),
+	}
+	moved := make(chan moveResult, 1)
+	go func() { moved <- src.tryMove(ch, &amqp.Delivery{}, &delay.Plan{RoutingKey: "q"}, src.closed) }()
+	for deadline := time.Now().Add(5 * time.Second); ch.n.Load() == 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the copy was never published")
+		}
+	}
+	close(src.closed)
+	waited := make(chan struct{})
+	go func() {
+		defer close(waited)
+		src.awaitMoves(nil)
+	}()
+	src.confirmTag(0, 1, true)
+	<-ch.acking
+	select {
+	case <-waited:
+		t.Error("the close did not wait for the ack")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(ch.goOn)
+	if res := <-moved; res != moveDone {
+		t.Errorf("the move ended with %d, want %d", res, moveDone)
+	}
+	select {
+	case <-waited:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the close still waits for the move")
+	}
+}
+
+// closedChannel refuses a settlement as a channel that has closed does.
+type closedChannel struct{ client.Channel }
+
+func (closedChannel) Nack(uint64, bool, bool) error { return amqp.ErrClosed }
+
+// TestAPumpReadsOnWhileACloseWaitsForAMove: the client library hands each confirm
+// and return over from the goroutine that reads the connection, and waits five
+// seconds for somebody to take it. The confirm of a move can be behind others, so
+// the pump of a closing consumer takes them all until the close has stopped waiting.
+// A delivery that arrives as the consumer closes is refused, and ended the pump.
+// Twenty rounds, because it takes that delivery first in half of them.
+func TestAPumpReadsOnWhileACloseWaitsForAMove(t *testing.T) {
+	expired := amqp.Delivery{RoutingKey: "q", Headers: amqp.Table{
+		ttlHeader: int64(1), dueHeader: int64(1),
+		deathHeader: []any{amqp.Table{"reason": "expired", "queue": "q.delay.100"}},
+	}}
+	for round := range 20 {
+		src := &source{
+			b: &Backend{clock: wallClock{}}, ch: closedChannel{}, gen: 1,
+			closed: make(chan struct{}), cut: make(chan struct{}),
+		}
+		src.names.Queue = "q"
+		deliveries := make(chan amqp.Delivery, 1)
+		deliveries <- expired
+		confirms, returns := make(chan amqp.Confirmation), make(chan amqp.Return)
+		close(src.closed)
+		src.wg.Add(1)
+		go src.pump(context.Background(), 1, &store{}, deliveries, confirms, returns, nil, nil, nil)
+		for range 2 {
+			select {
+			case confirms <- amqp.Confirmation{}:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("round %d: nobody took a confirm", round)
+			}
+			select {
+			case returns <- amqp.Return{}:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("round %d: nobody took a return", round)
+			}
+		}
+		close(src.cut)
+		src.wg.Wait()
 	}
 }

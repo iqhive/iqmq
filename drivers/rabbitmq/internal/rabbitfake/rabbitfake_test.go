@@ -1640,3 +1640,41 @@ func TestACCHeaderThatIsNotAnArrayClosesTheChannel(t *testing.T) {
 		})
 	}
 }
+
+// TestInFlightWhileChannelsOpen reads the deliveries in flight while channels
+// are opened. Opening one took the connection's mutex and then the broker's,
+// and InFlight takes them the other way round, so a test that polled InFlight
+// could stop for good.
+func TestInFlightWhileChannelsOpen(t *testing.T) {
+	b := rabbitfake.New(rabbitfake.Config{})
+	conn := dial(t, b)
+	opened := make(chan error, 1)
+	go func() {
+		for range 2000 {
+			if _, err := conn.Channel(); err != nil {
+				opened <- err
+				return
+			}
+		}
+		opened <- nil
+	}()
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		for len(opened) == 0 {
+			b.InFlight()
+		}
+	}()
+	select {
+	case <-read:
+	case <-time.After(10 * time.Second):
+		// Closing the broker would wait for the same mutex.
+		t.Fatal("reading the deliveries in flight and opening a channel wait for each other")
+	}
+	if err := <-opened; err != nil {
+		t.Errorf("opening a channel: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Errorf("closing the broker: %v", err)
+	}
+}

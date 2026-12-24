@@ -211,7 +211,9 @@ func TestClosingAHandleUnderWritesKeepsTheConnectionOnABroker(t *testing.T) {
 		close func(*testing.T, *mq.Client)
 	}{
 		{"moves", func(t *testing.T, _ *mq.PublisherHandle, raw *amqp.Channel, queue string) {
-			for range prefetch {
+			// More than the consumer has moved by its close: only the first
+			// move of a message goes out as soon as the message is there.
+			for range 32 * prefetch {
 				if err := raw.PublishWithContext(t.Context(), "", queue, false, false, unmappable); err != nil {
 					t.Fatal(err)
 				}

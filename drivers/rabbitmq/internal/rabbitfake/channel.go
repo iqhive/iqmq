@@ -106,12 +106,9 @@ var (
 	_ amqp.Acknowledger = (*fakeChan)(nil)
 )
 
-// newChannel opens a channel on a connection. The connection's own mutex is
-// held.
-func newChannel(c *fakeConn, id int) *fakeChan {
-	c.b.mu.Lock()
-	script := c.b.cfg.Confirms
-	c.b.mu.Unlock()
+// newChannel opens a channel on a connection, with this confirm framing. The
+// connection's own mutex is held.
+func newChannel(c *fakeConn, id int, script ConfirmScript) *fakeChan {
 	return &fakeChan{
 		conn:      c,
 		id:        id,

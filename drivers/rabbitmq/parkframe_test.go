@@ -124,8 +124,8 @@ func TestADelayedNackThatWouldComeBackTooLargeIsRefused(t *testing.T) {
 
 // TestAnUnmappableDeliveryThatWouldComeBackTooLargeIsNotParked is the other
 // park, of a delivery the consumer cannot map, which goes to the tail of its
-// own queue with the driver's attempt header and confirm token
-// (TestUnmappableDeliveriesDoNotStopTheConsumer). One near the frame bound came
+// own queue with the driver's attempt header, confirm token, count of moves and
+// time of the move (TestUnmappableDeliveriesDoNotStopTheConsumer). One near the frame bound came
 // back in a frame its consumer could not read, which closed the connection on
 // every delivery. It is now held unsettled, as a park that fails leaves it,
 // and the broker takes it back with the channel; one further from the bound is
@@ -150,7 +150,7 @@ func TestAnUnmappableDeliveryThatWouldComeBackTooLargeIsNotParked(t *testing.T) 
 	}
 	restores := rq.RestoresForTest(b)
 	// A plain body is a delivery this consumer cannot map. The first is
-	// within the 38 octets of the bound the park adds; the second is not.
+	// within the 92 octets of the bound the park adds; the second is not.
 	for _, n := range []int{frameMax - 8 - 52 - 25 - 30, frameMax - 8 - 52 - 25 - 100} {
 		if _, err := broker.Publish("", "orders.workers", amqp.Publishing{
 			Body: []byte("not an envelope"), Headers: amqp.Table{"h": make([]byte, n)},
@@ -197,7 +197,7 @@ func TestAnUnmappableDeliveryThatWouldComeBackTooLargeIsNotParked(t *testing.T) 
 			t.Fatalf("the unmappable delivery with a %d-octet header was parked, want only the one of %d", got, far)
 		}
 	}
-	if got, want := copies[0].HeaderFrame, far+25+38; got != want {
+	if got, want := copies[0].HeaderFrame, far+25+92; got != want {
 		t.Errorf("the parked copy arrived in a %d-octet frame, want %d", got, want)
 	}
 	held := false
