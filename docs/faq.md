@@ -105,6 +105,37 @@ to deploy. See the [performance guide](performance/index.md) and
 [methodology](performance/methodology.md). Budget thresholds describe
 targets; they are not measurements or evidence that a target was met.
 
+## Why does Java refuse the Avro bodies I publish?
+
+Because the schema has a logical type (a date, time, timestamp, decimal, uuid
+or duration) and `codec/avro` has written its own fingerprint of it. Under
+`avro.FramingSingleObject` every body starts with a fingerprint of the schema.
+For such a schema the default one is not the one the Avro specification
+defines, so Java's `BinaryMessageDecoder` throws `MissingSchemaException`. The
+`schema-id` header carries the same fingerprint under either framing, so a
+Java `SchemaStore` finds nothing under it.
+
+Set `SpecFingerprint: true` in the `avro.Config` of the publisher, and both
+carry the specification's. It is off by default because it has three costs:
+
+* consumers on iqmq v1.1.3 or older refuse the specification's fingerprint with
+  `ErrSchemaMismatch`, so upgrade them first. Later ones read both, whatever
+  their own setting is.
+* the `schema-id` of such a schema changes, so one that you store or compare
+  has to change with it.
+* a change of a logical type alone, such as a decimal's scale, is no longer
+  refused with `ErrSchemaMismatch`. The old and the new schema have the same
+  fingerprint, so a consumer that still has the old one reads a wrong value and
+  gets no error: 123.45, sent at scale 4, is 12345.00 to a consumer at scale 2.
+  Give the changed schema another record name, or publish it to another queue.
+
+The hex in `schema-id` has the lowest byte of the fingerprint first, so read it
+as little-endian for a `SchemaStore` lookup: `f3945e7b1583bece` there is
+`cebe83157b5e94f3` from Java's `SchemaNormalization.parsingFingerprint64`.
+
+An error type in the schema has the same effect as a logical type, except that
+v1.1.4 is also too old to read the specification's fingerprint of it.
+
 ## Which driver should I use?
 
 The one your broker is. [The selection guide](drivers/index.md) compares them,

@@ -67,23 +67,50 @@
 //     datum framing cannot do: the decoder verifies the fingerprint and
 //     reports ErrSchemaMismatch, so a sender that changed its schema is an
 //     error instead of silent corruption. The fingerprint written is
-//     SchemaID's, taken over the library's canonical form, which keeps
-//     logical types. Java's SchemaNormalization computes the Parsing
-//     Canonical Form without them, and Java writes the fingerprint of that,
-//     so the decoder accepts it as well. That form is the same for a schema
-//     whose logical types differ (a decimal of another scale, say, or none),
-//     so a body written under such a schema is accepted too, as Java accepts
-//     it. Python's avro and goavro write a primitive with a logical type as
-//     {"type":"long"} in that form, so for a schema with one their
-//     fingerprint is neither, and a body that carries it (goavro writes
-//     single-object bodies; Python's avro only computes the fingerprint) is
-//     refused.
+//     SchemaID's.
 //
 // Either way the codec implements codec.Schemer, so a publisher stamps
 // `schema-id` with the fingerprint and a receiver can detect a mismatch from
 // the header even under datum framing. That is the one place the root Codec
 // contract already had a hook for a schema-bearing codec, and this is its
 // first user.
+//
+// # Java refuses the default fingerprint of a schema with a logical type
+//
+// A schema with a logical type (a date, a time, a timestamp, a decimal, a uuid
+// or a duration) has two fingerprints. The Avro specification takes its one
+// over the Parsing Canonical Form, which leaves logical types out, and that is
+// the one Java computes. This codec by default writes one taken over the
+// library's form of the schema, which keeps them. Java then refuses every
+// single-object body: BinaryMessageDecoder throws MissingSchemaException, and
+// a SchemaStore finds nothing under the fingerprint, nor under a `schema-id`
+// header, whatever the framing. It refuses those of a schema that holds an
+// error type too, which the library's form calls "error" and the
+// specification's "record". For every other schema the two are the same.
+//
+// Config.SpecFingerprint writes the specification's fingerprint, in the body
+// and in SchemaID. Set it when a Java consumer, or any other that follows the
+// specification, reads the bodies or looks schemas up by `schema-id`. It is not
+// the default, because it has three costs:
+//
+//   - Consumers on iqmq v1.1.3 or older refuse the specification's fingerprint
+//     with ErrSchemaMismatch, and those on v1.1.4 do for a schema that holds an
+//     error type. Upgrade them first.
+//   - The SchemaID of such a schema changes, so one that is stored, or compared
+//     elsewhere, has to change with it.
+//   - A change of a logical type alone, such as a decimal's scale, is no longer
+//     refused. The two schemas have one fingerprint and one SchemaID, so a
+//     consumer that still has the old one, whatever its own setting, reads a
+//     wrong value and gets no error: 123.45, sent at scale 4, is 12345.00 to a
+//     consumer at scale 2. Java accepts such a body too. Give the changed schema
+//     another record name, or publish it to another queue.
+//
+// Unmarshal accepts both fingerprints, whichever the codec writes. Python's
+// avro and goavro write a primitive with a logical type as {"type":"long"} in
+// the canonical form, so for a schema with one their fingerprint is neither of
+// the two: a body that carries it is refused (goavro writes single-object
+// bodies; Python's avro only computes the fingerprint), and SpecFingerprint
+// does not write it.
 //
 // # What this package does NOT do
 //
@@ -347,7 +374,9 @@ const (
 	// FramingDatum is a bare Avro binary datum and is the default.
 	FramingDatum Framing = iota
 	// FramingSingleObject is Avro's single-object encoding: C3 01, the
-	// eight-byte CRC-64-AVRO fingerprint, then the datum.
+	// eight-byte CRC-64-AVRO fingerprint, then the datum. Java refuses the
+	// bodies of a schema with a logical type, such as a timestamp or a decimal,
+	// unless Config.SpecFingerprint is set.
 	FramingSingleObject
 )
 
@@ -366,7 +395,8 @@ var (
 	ErrTooLarge = errcode.New(errcode.MessageTooLarge, "codec/avro: body exceeds the configured maximum")
 	// ErrSchemaMismatch (CorruptMessage) reports a single-object body whose
 	// fingerprint is neither of the two this codec takes for its schema (see
-	// FramingSingleObject). It is the one thing datum framing cannot tell you.
+	// Config.SpecFingerprint). It is the one thing datum framing cannot tell
+	// you.
 	ErrSchemaMismatch = errcode.New(errcode.CorruptMessage, "codec/avro: body was written by a different schema")
 	// ErrFraming (CorruptMessage) reports a body that does not carry the
 	// single-object header its codec is configured for: a missing or wrong
@@ -427,6 +457,24 @@ type Config struct {
 	MaxStringBytes int
 	// TagKey is the struct tag key. Empty means the library's own "avro".
 	TagKey string
+	// SpecFingerprint makes the codec write the fingerprint that the Avro
+	// specification defines, which is the one Java computes, in a single-object
+	// body and in SchemaID. Without it Java refuses the bodies, and finds
+	// nothing under the SchemaID, of a schema with a logical type (a date,
+	// time, timestamp, decimal, uuid or duration) or an error type. For any
+	// other schema it changes nothing.
+	//
+	// Set it when a Java consumer, or any other that follows the specification,
+	// reads the bodies or looks schemas up by SchemaID. Upgrade the consumers
+	// on iqmq v1.1.4 or older first: up to v1.1.3 they refuse this fingerprint
+	// with ErrSchemaMismatch, and v1.1.4 does for an error type. Setting it
+	// changes the SchemaID of such a schema, so a stored one has to change too.
+	// Unmarshal accepts both fingerprints either way.
+	//
+	// With it set, a change of a logical type alone, such as a decimal's scale,
+	// is no longer refused with ErrSchemaMismatch but read as a wrong value: give
+	// the changed schema another record name, or publish it to another queue.
+	SpecFingerprint bool
 }
 
 // New returns the codec for c's schema, or an error when the schema is missing,
@@ -451,6 +499,10 @@ func New(c Config) (codec.Codec, error) {
 	fp, err := soe.ComputeFingerprint(schema)
 	if err != nil {
 		return nil, errcode.New(errcode.InvalidConfig, "codec/avro: "+err.Error())
+	}
+	alsoRead := canonicalFingerprint(schema)
+	if c.SpecFingerprint {
+		fp, alsoRead = alsoRead, fp
 	}
 	header, err := soe.BuildHeaderForFingerprint(fp)
 	if err != nil {
@@ -496,7 +548,7 @@ func New(c Config) (codec.Codec, error) {
 		tagKey:       tagKeyOf(c.TagKey),
 		framing:      c.Framing,
 		header:       header,
-		canonical:    canonicalFingerprint(schema),
+		alsoRead:     alsoRead,
 		fingerprint:  hex.EncodeToString(fp),
 		limit:        limit,
 		walk:         compileWalk(schema),
@@ -551,9 +603,9 @@ type avroCodec struct {
 	schema  avro.Schema
 	framing Framing
 	header  []byte // the ten-byte single-object header, precomputed
-	// canonical is Java's fingerprint of the schema, which Unmarshal accepts
-	// in a single-object header as well as header's.
-	canonical   []byte
+	// alsoRead is the one of the schema's two fingerprints that header does not
+	// hold (see Config.SpecFingerprint). Unmarshal accepts it as well.
+	alsoRead    []byte
 	fingerprint string
 	limit       int
 	// topContainer is true when the schema's top level is an array or a map.
@@ -593,13 +645,15 @@ type avroCodec struct {
 // ContentType implements codec.Codec.
 func (*avroCodec) ContentType() string { return ContentType }
 
-// SchemaID implements codec.Schemer: the CRC-64-AVRO fingerprint, in hex, of
-// the schema in the library's canonical form (Schema), which is also what a
-// single-object body carries. That form keeps logical types, so for a schema
-// with one it is not the fingerprint of the Parsing Canonical Form Java
-// computes (see FramingSingleObject). A publisher stamps it into
-// codec.HeaderSchemaID, so a receiver can detect a schema mismatch from the
-// header even when the body is a bare datum.
+// SchemaID implements codec.Schemer: the CRC-64-AVRO fingerprint of the schema
+// that a single-object body carries, in hex and in the same byte order. A
+// publisher stamps it into codec.HeaderSchemaID, so a receiver can detect a
+// schema mismatch from the header even when the body is a bare datum.
+//
+// By default it is taken over the library's form of the schema (Schema), which
+// keeps logical types, so for a schema with one Java does not compute it and
+// finds no schema under it. With Config.SpecFingerprint it is the one that the
+// Avro specification defines and Java computes.
 func (c *avroCodec) SchemaID() string { return c.fingerprint }
 
 // Schema returns the schema text in its parsed, canonical form. It is here so
@@ -701,9 +755,8 @@ func (c *avroCodec) Unmarshal(data []byte, v any) error {
 		if err != nil {
 			return &codec.DecodeError{ContentType: ContentType, Err: ErrFraming}
 		}
-		// The fingerprint this codec writes, or the one Java writes (see
-		// FramingSingleObject).
-		if !bytes.Equal(fp, c.header[2:]) && !bytes.Equal(fp, c.canonical) {
+		// Either of the schema's fingerprints, whichever this codec writes.
+		if !bytes.Equal(fp, c.header[2:]) && !bytes.Equal(fp, c.alsoRead) {
 			return &codec.DecodeError{ContentType: ContentType, Err: ErrSchemaMismatch}
 		}
 		data = rest

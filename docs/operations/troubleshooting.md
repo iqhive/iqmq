@@ -36,6 +36,7 @@ are not.
 | `mq.ErrAlreadySettled` | your handler settled and the runner also tried, or the handler settled twice | it is non-fatal; if it surprises you, the double-settle is in your code and this error is how you found it |
 | the runner stopped and returned a `*mq.PoisonError` | attempts exhausted with `mq.FailureHalt` (the default with no dead-letter destination), or a `mq.Halt(err)` from the handler | configure a dead-letter destination, or handle the class of failure |
 | `ConsumerStats.DeadLetterFailures` rising | dead-letter publications the runner could not confirm. The originals were requeued, not lost. | the dead-letter destination is broken; the messages are alive and will be retried |
+| a Java consumer throws `MissingSchemaException` on an Avro body that iqmq published | the schema has a logical type, and `codec/avro` by default writes a fingerprint that Java does not compute | set `SpecFingerprint` in the publisher's `avro.Config`, after reading [what it changes](../faq.md#why-does-java-refuse-the-avro-bodies-i-publish) |
 | nothing is consumed and no error | the subscription started at `mq.StartLatest` and nothing has been published since; or a position already existed and a `Start` change did nothing | `mq.StartEarliest` needs `FeatureReplay`; a restart resumes rather than re-reads |
 | a goroutine leak after `Close` | on some drivers a client library's own goroutine outlives the close by up to one of its timeouts | the driver pages record the ones that are known, with the upstream cause |
 

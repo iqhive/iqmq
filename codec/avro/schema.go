@@ -110,11 +110,12 @@ func intProp(p avro.PropertySchema, name string) (int, bool) {
 
 // canonicalFingerprint is the little-endian CRC-64-AVRO fingerprint of s's
 // Parsing Canonical Form as Java's SchemaNormalization computes it, which is
-// what Java writes in a single-object header. SchemaID's fingerprint is taken
-// over the library's canonical form instead, which keeps logical types; for a
-// schema with none, the two are the same. Python's avro and goavro write a
-// primitive with a logical type as {"type":"long"} in the form, so for such
-// a schema theirs is a third fingerprint.
+// what Java writes in a single-object header, and this codec when
+// Config.SpecFingerprint is set. The default fingerprint is taken over the
+// library's form instead, which keeps logical types and calls an error type
+// "error"; for a schema with neither, the two are the same. Python's avro and
+// goavro write a primitive with a logical type as {"type":"long"} in the form,
+// so for such a schema theirs is a third fingerprint.
 func canonicalFingerprint(s avro.Schema) []byte {
 	var b strings.Builder
 	writeCanonical(&b, s, map[string]bool{})

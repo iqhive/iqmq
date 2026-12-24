@@ -954,6 +954,99 @@ func TestJavasFingerprintOfAnErrorTypeIsAccepted(t *testing.T) {
 	}
 }
 
+// TestSpecFingerprintIsTheOneJavaComputes: by default the single-object header
+// and SchemaID carry the fingerprint of the library's form of the schema, which
+// keeps logical types, and Java refuses such a body: its BinaryMessageDecoder
+// throws MissingSchemaException, and a SchemaStore has nothing under a SchemaID.
+// With Config.SpecFingerprint both carry the fingerprint that the Avro
+// specification defines. The ones here are what Apache Avro 1.12.0 computes for
+// the schemas (SchemaNormalization.parsingFingerprint64), in the header's byte
+// order. The default ones are v1.1.6's: they must not change, as consumers on
+// v1.1.3 accept no others.
+func TestSpecFingerprintIsTheOneJavaComputes(t *testing.T) {
+	at := time.Date(2026, 12, 25, 1, 2, 3, 0, time.UTC)
+	record := func(fields string) string {
+		return `{"type":"record","name":"Order","namespace":"shop","fields":[` + fields + `]}`
+	}
+	foreign := javaFingerprint(`"bytes"`)
+	for _, tc := range []struct {
+		name, schema string
+		value        map[string]any
+		def, java    string
+	}{
+		{
+			"no logical type", record(`{"name":"id","type":"string"},{"name":"at","type":"long"}`),
+			map[string]any{"id": "o1", "at": at.UnixMilli()},
+			"f3945e7b1583bece", "f3945e7b1583bece",
+		},
+		{
+			"timestamp-millis",
+			record(`{"name":"id","type":"string"},{"name":"at","type":{"type":"long","logicalType":"timestamp-millis"}}`),
+			map[string]any{"id": "o1", "at": at},
+			"1bc18ddecfee1b2a", "f3945e7b1583bece",
+		},
+		{
+			"date", record(`{"name":"on","type":{"type":"int","logicalType":"date"}}`),
+			map[string]any{"on": at.Truncate(24 * time.Hour)},
+			"144c9660b9c4724a", "7f4a22c4c4c6acea",
+		},
+		{
+			"decimal", record(`{"name":"sum","type":{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}}`),
+			map[string]any{"sum": big.NewRat(12345, 100)},
+			"d4b2bc8d3064e0c8", "aceb56a9d1c54e60",
+		},
+		{
+			"uuid", record(`{"name":"uid","type":{"type":"string","logicalType":"uuid"}}`),
+			map[string]any{"uid": "0a1b2c3d-0000-4000-8000-000000000001"},
+			"a2a1dba7f489b62c", "525c872de04b5856",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			def := newCodec(t, iqavro.Config{Schema: tc.schema, Framing: iqavro.FramingSingleObject})
+			spec := newCodec(t, iqavro.Config{Schema: tc.schema, Framing: iqavro.FramingSingleObject, SpecFingerprint: true})
+			for _, w := range []struct {
+				name string
+				c    codec.Codec
+				want string
+			}{{"default", def, tc.def}, {"SpecFingerprint", spec, tc.java}} {
+				if got := w.c.(codec.Schemer).SchemaID(); got != w.want {
+					t.Errorf("%s: SchemaID() = %s, want %s", w.name, got, w.want)
+				}
+				body, err := w.c.Marshal(tc.value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := hexOf(body[:10]); got != "c301"+w.want {
+					t.Errorf("%s: the body's header = %s, want c301%s", w.name, got, w.want)
+				}
+				for _, r := range []struct {
+					name string
+					c    codec.Codec
+				}{{"default", def}, {"SpecFingerprint", spec}} {
+					var got map[string]any
+					if err := r.c.Unmarshal(body, &got); err != nil {
+						t.Errorf("the %s codec's body, read by the %s one: %v", w.name, r.name, err)
+						continue
+					}
+					if again, err := w.c.Marshal(got); err != nil || !bytes.Equal(again, body) {
+						t.Errorf("the %s codec's body, read by the %s one, encodes as %x, %v; want %x",
+							w.name, r.name, again, err, body)
+					}
+					other := slices.Concat(body[:2], foreign, body[10:])
+					if err := r.c.Unmarshal(other, &got); !reasonIs(err, iqavro.ErrSchemaMismatch) {
+						t.Errorf("the %s codec, given another schema's fingerprint: %v, want ErrSchemaMismatch", r.name, err)
+					}
+				}
+			}
+
+			datum := newCodec(t, iqavro.Config{Schema: tc.schema, SpecFingerprint: true})
+			if got := datum.(codec.Schemer).SchemaID(); got != tc.java {
+				t.Errorf("under FramingDatum: SchemaID() = %s, want %s", got, tc.java)
+			}
+		})
+	}
+}
+
 // TestABadTargetIsReportedBeforeTheBody: a target that is not a non-nil
 // pointer is the caller's error (codec.ErrNilTarget, InvalidArgument), and it
 // is reported as one whatever the body holds. A body over the limit or one
