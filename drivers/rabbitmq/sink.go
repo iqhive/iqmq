@@ -178,9 +178,17 @@ type sink struct {
 	// holds only the turn, and Health still takes neither. Written only where
 	// `ch` is, under `mu`.
 	stranded atomic.Bool
-	// repairing is set while this publisher's one repair attempt is in flight.
-	// It is set and cleared by the repair goroutine itself, through a defer,
-	// so it is never stale and no other path has to clear it.
+	// repairing is set from the moment this publisher loses a channel its own
+	// loop has to replace, until that one repair is over. It was set only once
+	// the repair had started, and a publication just before that was told that
+	// the repair had failed
+	// (TestAPublisherWhoseRepairIsComingDoesNotSayItHasFinished).
+	//
+	// It is written under `mu`: set where the channel goes, by the loop
+	// ([sink.detachGen]) or by the publication that met the closed channel
+	// first ([sink.publishFailedLocked]), and cleared by the attach that
+	// installs another, by the dial loop when it takes the repair over
+	// ([sink.detach]) and by the loop when it is done ([sink.repaired]).
 	repairing atomic.Bool
 	// repairCause is the last repair failure's reason, kept for the MESSAGE
 	// and never for the decision. See [sink.detachedError] for why that
@@ -436,6 +444,7 @@ func (s *sink) attach(ctx context.Context) error {
 	gen := s.gen
 	s.ch, s.chConn, s.tr, s.confirms, s.returns = ch, cn, tr, confirms, returns
 	s.stranded.Store(false)
+	s.repairing.Store(false)
 	s.wg.Add(1)
 	s.mu.Unlock()
 	s.finish(resolved, out)
@@ -552,6 +561,7 @@ func (s *sink) onChannelLost(gen uint64, cause error) {
 	if !s.detachGen(gen, cause) {
 		return
 	}
+	defer s.repaired(gen)
 	if s.isClosed() || s.b.closing() {
 		return
 	}
@@ -568,13 +578,6 @@ func (s *sink) onChannelLost(gen uint64, cause error) {
 		return
 	}
 	s.b.channelRepairs.Add(1)
-	// In flight from here until the attach returns, which is what
-	// [sink.detachedError] reads to tell "a channel is coming" from "no
-	// channel is coming". The defer is the whole of its lifetime: nothing
-	// else sets it, nothing else clears it, and no later route can leave it
-	// saying something that is no longer true.
-	s.repairing.Store(true)
-	defer s.repairing.Store(false)
 	// One attempt, and no loop, which is [source.onChannelLost]'s rule: a
 	// channel exception that repeats is a topology problem the caller has to
 	// fix, and a driver that re-attached for ever would hide it behind a
@@ -1298,6 +1301,8 @@ func (s *sink) publishFailedLocked(tr *confirm.Tracker, tag uint64, p *pending, 
 		out      []confirm.Outcome
 	)
 	if !left {
+		// The repair is the loop's, once it has read the close.
+		s.repairing.Store(true)
 		resolved, out = s.detachLocked(err)
 	}
 	if unwritten(err) {
@@ -1614,6 +1619,7 @@ func (s *sink) checkOptions(o *mq.PublishOptions) error {
 func (s *sink) detach(cause error) {
 	s.mu.Lock()
 	s.lostGen = s.gen
+	s.repairing.Store(false)
 	resolved, out := s.detachLocked(cause)
 	s.mu.Unlock()
 	s.finish(resolved, out)
@@ -1659,7 +1665,7 @@ func (s *sink) takeBufferedLocked() []confirm.Outcome {
 
 // detachGen is [sink.detach] for one generation's loop: it detaches only if
 // that generation is still the installed one, and reports whether THIS caller
-// made the transition.
+// made the transition. That caller owes [sink.repaired].
 //
 // A close notification names the channel it came from, and by the time the
 // loop reads it that channel may already have been replaced -- see [sink.gen]
@@ -1693,10 +1699,22 @@ func (s *sink) detachGen(gen uint64, cause error) bool {
 		return false
 	}
 	s.lostGen = gen
+	s.repairing.Store(true)
 	resolved, out := s.detachLocked(cause)
 	s.mu.Unlock()
 	s.finish(resolved, out)
 	return true
+}
+
+// repaired ends [sink.repairing] for the loop of generation gen, which has
+// attached another channel, failed to, or had no repair to make. One that
+// attached a channel ended it already, and the next loss may have begun.
+func (s *sink) repaired(gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gen == gen {
+		s.repairing.Store(false)
+	}
 }
 
 // detachLocked is [sink.detach] for a caller that already holds the lock. It
@@ -1836,8 +1854,8 @@ func (s *sink) detached() bool { return !s.isClosed() && s.stranded.Load() }
 // detachedError is what a publication meets while this publisher has no
 // channel, and the two answers are different in the one way a caller acts on.
 //
-// A repair in flight or a redial is Retryable: something is attaching a
-// channel. A repair that FAILED is not: the repair is one-shot, `Publish`
+// A repair to come or in flight, or a redial, is Retryable: something is
+// attaching a channel. A repair that FAILED is not: the repair is one-shot, `Publish`
 // never attaches, and nothing else will until the connection is replaced --
 // so a retry loop here is the spin the specification set out to remove. Nor
 // is a dial loop that has given up, which says so in place of the repair's

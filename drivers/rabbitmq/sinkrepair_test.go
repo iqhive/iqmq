@@ -915,6 +915,116 @@ func TestCriticalAPublicationThatMetADeadChannelStillLeavesTheRepairToTheLoop(t 
 	}
 }
 
+// TestAPublisherWhoseRepairIsComingDoesNotSayItHasFinished publishes between
+// the loss of a publisher's channel and the start of its repair.
+//
+// The publisher knew of its repair only once the repair had started, so a
+// publication just before that was told that the repair had failed, not
+// retryably, and to close the publisher. Health said the same. Client.Publish
+// goes by that answer, and closed a publisher that was about to work again.
+func TestAPublisherWhoseRepairIsComingDoesNotSayItHasFinished(t *testing.T) {
+	lost := &amqp.Error{Code: amqp.PreconditionFailed, Reason: "test: the channel is lost", Server: true}
+	check := func(t *testing.T, cl *mq.Client, err error) {
+		t.Helper()
+		if !mq.IsRetryable(err) || mq.IsAmbiguous(err) {
+			t.Errorf("a publication before the repair started = %v (retryable %v), want a retryable refusal", err, mq.IsRetryable(err))
+		}
+		if h := cl.Health(); h.Err == nil || contains(h.Err.Error(), "failed") {
+			t.Errorf("Health before the repair started = %v (%v), want degraded with a repair to come", h.State, h.Err)
+		}
+	}
+
+	t.Run("a publication has met the closed channel first", func(t *testing.T) {
+		broker := rabbitfake.New(rabbitfake.Config{})
+		t.Cleanup(func() { _ = broker.Close() })
+		dialer, deliverCloses := holdChannelCloses(broker.Dialer())
+		cfg := base()
+		declaring(&cfg)
+		cl, err := rq.OpenWithDialer(t.Context(), dialer, cfg)
+		if err != nil {
+			t.Fatalf("opening a client over the fake broker: %v", err)
+		}
+		t.Cleanup(func() { _ = cl.Close() })
+		t.Cleanup(deliverCloses)
+		pub := publishOn(t, cl, "orders")
+		publisherChannel(t, broker).CloseWith(lost)
+		broker.Sync()
+		if err := pub.Publish(t.Context(), &mq.Message{Body: []byte("first")}); !mq.IsRetryable(err) {
+			t.Fatalf("the publication that met the closed channel = %v, want a retryable refusal", err)
+		}
+		check(t, cl, pub.Publish(t.Context(), &mq.Message{Body: []byte("second")}))
+		deliverCloses()
+		if err := publishRetrying(t.Context(), pub, "third"); err != nil {
+			t.Fatalf("publishing once the channel was repaired: %v", err)
+		}
+	})
+
+	t.Run("the loss is answering the publications it caught", func(t *testing.T) {
+		broker, cl := openFakeWith(t, rabbitfake.Config{Confirms: rabbitfake.ConfirmScript{Style: rabbitfake.ConfirmManual}}, declaring)
+		pub := publishOn(t, cl, "orders")
+		answered := make(chan struct{})
+		err := pub.PublishAsync(t.Context(), &mq.Message{Body: []byte("first")}, func(r mq.PublishResult) {
+			defer close(answered)
+			if !mq.IsAmbiguous(r.Err) {
+				t.Errorf("the publication the loss caught = %v, want ambiguous", r.Err)
+			}
+			check(t, cl, pub.Publish(t.Context(), &mq.Message{Body: []byte("second")}))
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		publisherChannel(t, broker).CloseWith(lost)
+		select {
+		case <-answered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the publication the loss caught was not answered")
+		}
+	})
+}
+
+// TestAReconnectionThatCannotRestoreAPublisherEndsItsRepair loses the connection
+// while a publisher waits for the repair of its channel, and has the new one
+// refuse the publisher, because somebody has declared the exchange with another
+// type. Nothing repairs the publisher after that, and a publication that was
+// told to try again would be told so for good.
+func TestAReconnectionThatCannotRestoreAPublisherEndsItsRepair(t *testing.T) {
+	broker := rabbitfake.New(rabbitfake.Config{})
+	t.Cleanup(func() { _ = broker.Close() })
+	dialer, deliverCloses := holdChannelCloses(broker.Dialer())
+	cfg := base()
+	declaring(&cfg)
+	cl, err := rq.OpenWithDialer(t.Context(), dialer, cfg)
+	if err != nil {
+		t.Fatalf("opening a client over the fake broker: %v", err)
+	}
+	t.Cleanup(func() { _ = cl.Close() })
+	t.Cleanup(deliverCloses)
+	pub := publishOn(t, cl, "orders")
+	conn, op := broker.LastConnection(), operatorOn(t, broker)
+	publisherChannel(t, broker).CloseWith(&amqp.Error{Code: amqp.PreconditionFailed, Reason: "test: the channel is lost", Server: true})
+	broker.Sync()
+	if err := pub.Publish(t.Context(), &mq.Message{Body: []byte("first")}); !mq.IsRetryable(err) {
+		t.Fatalf("the publication that met the closed channel = %v, want a retryable refusal", err)
+	}
+	if err := op.ExchangeDelete("orders", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := op.ExchangeDeclare("orders", amqp.ExchangeFanout, true, false, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	conn.CloseWith(&amqp.Error{Code: amqp.ConnectionForced, Reason: "the node restarted", Server: true})
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		err := pub.Publish(t.Context(), &mq.Message{Body: []byte("second")})
+		if mq.CodeOf(err) == mq.CodeUnavailable && !mq.IsRetryable(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a publication 5 s after the connection was lost = %v (retryable %v), want one that says the publisher "+
+				"has finished", err, mq.IsRetryable(err))
+		}
+	}
+}
+
 // TestCriticalAPublisherWhoseRepairFailedSaysSoAndStopsBlaming is the state the one-shot repair leaves behind when it does not work.
 //
 // `sink.attach` is called from the open, from this repair and from the dial
@@ -1222,8 +1332,8 @@ func TestCriticalAConsumerTheBrokerCancelledStaysReady(t *testing.T) {
 // advice to throw it away (seeds `12dfa8e3ef11d855` and `dca0feaa105c4983`).
 //
 // Neither race is reachable now, because there is nothing to corrupt: the
-// answer is read from a flag the repair goroutine owns for exactly its own
-// lifetime, set and cleared by one defer. This test stands on the near side of
+// answer is read from a flag that says a repair is owed or under way, which
+// changes only with the channel itself. This test stands on the near side of
 // that flag, and `TestCriticalAPublisherWhoseRepairFailedSaysSoAndStopsBlaming`
 // stands on the far side.
 func TestCriticalARepairInFlightIsStillRetryable(t *testing.T) {
