@@ -43,6 +43,8 @@ import (
 // `redial`'s own throwaway one for the topology replay and is let through; the
 // test asserts it has been closed again before it accepts that the next one
 // belongs to an attach, so the test cannot pass by pinning the wrong channel.
+//
+// The dial loop is the only one opening channels by then ([redialAlone]).
 func TestRedialDoesNotAttachASinkTheCoreIsClosing(t *testing.T) {
 	var (
 		mu    sync.Mutex
@@ -73,24 +75,19 @@ func TestRedialDoesNotAttachASinkTheCoreIsClosing(t *testing.T) {
 
 	broker, client := openFakeWith(t, bcfg, func(c *rq.Config) {
 		c.Declare = true
-		// A microsecond so that a second dial attempt, if the driver ever
-		// needs one, does not make this test a hundred milliseconds slower.
-		c.ReconnectBase = time.Microsecond
+		// Short, because the broker refuses every dial for a moment.
+		c.ReconnectBase, c.ReconnectMax = time.Microsecond, time.Millisecond
 	})
 	pub := publishOn(t, client, "orders")
 	if err := pub.Publish(t.Context(), &mq.Message{Body: []byte("m1")}); err != nil {
 		t.Fatalf("publishing before the fault: %v", err)
 	}
 
-	mu.Lock()
-	armed = true
-	mu.Unlock()
-
-	cn := broker.LastConnection()
-	if cn == nil {
-		t.Fatal("the broker has no connection to close")
-	}
-	cn.CloseWith(&amqp.Error{Code: amqp.ConnectionForced, Reason: "restart", Server: true})
+	redialAlone(t, broker, client, func() {
+		mu.Lock()
+		armed = true
+		mu.Unlock()
+	})
 
 	// Wait until the re-attach is parked inside `sink.attach`.
 	waitUntil(t, "the re-attach to open a channel", func() bool {
@@ -165,7 +162,7 @@ func TestRedialDoesNotAttachASourceTheCoreIsClosing(t *testing.T) {
 
 	broker, client := openFakeWith(t, bcfg, func(c *rq.Config) {
 		c.Declare = true
-		c.ReconnectBase = time.Microsecond
+		c.ReconnectBase, c.ReconnectMax = time.Microsecond, time.Millisecond
 	})
 	cons := consumeOn(t, client, "orders", "workers")
 	// The first Fetch is what starts the consumer, and therefore what gives
@@ -176,15 +173,11 @@ func TestRedialDoesNotAttachASourceTheCoreIsClosing(t *testing.T) {
 		t.Fatal("the empty queue produced a delivery")
 	}
 
-	mu.Lock()
-	armed = true
-	mu.Unlock()
-
-	cn := broker.LastConnection()
-	if cn == nil {
-		t.Fatal("the broker has no connection to close")
-	}
-	cn.CloseWith(&amqp.Error{Code: amqp.ConnectionForced, Reason: "restart", Server: true})
+	redialAlone(t, broker, client, func() {
+		mu.Lock()
+		armed = true
+		mu.Unlock()
+	})
 
 	waitUntil(t, "the re-attach to open a channel", func() bool {
 		mu.Lock()
@@ -209,6 +202,29 @@ func TestRedialDoesNotAttachASourceTheCoreIsClosing(t *testing.T) {
 	if n := settledOpenChannels(broker); n != 0 {
 		t.Fatalf("%d channel(s) are still open after the consumer closed and the reconnection finished: `redial` re-attached a source whose Close had already returned ", n)
 	}
+}
+
+// redialAlone closes the client's connection and calls arm at a moment when
+// the only channels the client opens from then on are the dial loop's.
+//
+// A handle's loop hears a lost connection as the loss of its own channel, and
+// attaches a new one itself when it finds a connection to do it on. It can
+// find the dial loop's new one, and its attach then opened channels beside the
+// redial's: the two tests that pin a redial by the order its channels open in
+// failed about once in thirty runs with nothing wrong in the driver. So the
+// broker refuses every dial until the handles' loops have ended.
+func redialAlone(t *testing.T, broker *rabbitfake.Broker, client *mq.Client, arm func()) {
+	t.Helper()
+	b := backendOf(t, client)
+	cn := broker.LastConnection()
+	if cn == nil {
+		t.Fatal("the broker has no connection to close")
+	}
+	broker.SetDown(true)
+	cn.CloseWith(&amqp.Error{Code: amqp.ConnectionForced, Reason: "restart", Server: true})
+	rq.AwaitHandleLoopsForTest(b)
+	arm()
+	broker.SetDown(false)
 }
 
 // openChannels is how many channels the broker still holds open.
