@@ -210,6 +210,16 @@ borrowed until its callback runs. Earlier versions sent whatever the caller's
 buffer held by the time the bundler read it, and `PublishOwned` handed the
 storage back to its owner while the library still read it.
 
+**A publisher's `Close` ends the borrow of `PublishAsync`.** By the time
+`Close` returns, the library has sent or failed everything it held, so it reads
+no body afterwards, and the driver writes no receipt afterwards either. `Close`
+does not wait for the completion workers, because another publisher's callback
+may hold them all. A publication they have not come round to is reported with
+an unknown outcome (`CodeSettlementUnknown`, ambiguous) and without its
+receipt, although the service may have stored it. Call `Flush` or `Shutdown`
+first to get every outcome. Earlier versions wrote the receipt whenever a
+worker came round, by then into a message you might have been publishing again.
+
 Under `Config.Ordering`, a `Publish`, `PublishBatch` or `PublishOwned` with an
 ordering key and a context that can end takes one place in the completion
 queue before the library sees it. A publication whose wait ends is still

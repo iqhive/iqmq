@@ -1,6 +1,7 @@
 package gcppubsub_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ import (
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
 	gps "github.com/iqhive/iqmq/drivers/gcppubsub"
+	"github.com/iqhive/iqmq/drivers/gcppubsub/internal/psapi"
+	"github.com/iqhive/iqmq/drivers/gcppubsub/internal/psfake"
 )
 
 // closeRaces is how many times each publication races its sink's Close. A
@@ -230,4 +233,252 @@ func TestAPublicationOrFlushBesideAWaitingCloseIsRefusedAtOnce(t *testing.T) {
 		}
 	}
 	_ = b.Close()
+}
+
+// TestAClosedPublisherLeavesItsAsynchronousMessagesAlone: once a publisher's
+// Close has returned, the messages of its asynchronous publications are their
+// caller's again, reported or not. The library's Stop has sent them by then,
+// but the completion workers may still be waiting for another publisher's
+// publication, and a worker that came round afterwards wrote the receipt of
+// the old publication into a message the caller was using for the next one.
+func TestAClosedPublisherLeavesItsAsynchronousMessagesAlone(t *testing.T) {
+	live := newLive(t)
+	// The library holds what it is given until its publisher closes, and
+	// the one completion worker waits for the first publication it holds.
+	c := live.open(t, func(cfg *gps.Config) {
+		cfg.CompletionWorkers = 1
+		cfg.PublishCountThreshold = 100
+		cfg.PublishDelayThreshold = time.Hour
+	})
+	busy, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: newTopic("busy")})
+	if err != nil {
+		t.Fatalf("Publisher: %v", err)
+	}
+	if err := busy.PublishAsync(t.Context(), &mq.Message{Body: []byte("held")}, func(mq.PublishResult) {}); err != nil {
+		t.Fatalf("PublishAsync: %v", err)
+	}
+	pub, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: newTopic("closed"), Receipts: true})
+	if err != nil {
+		t.Fatalf("Publisher: %v", err)
+	}
+	next := mq.PublishReceipt{MessageID: "the next publication's"}
+	ms := make([]*mq.Message, 3)
+	for i := range ms {
+		ms[i] = &mq.Message{Body: []byte("first use"), Receipt: &mq.PublishReceipt{}}
+		if err := pub.PublishAsync(t.Context(), ms[i], func(r mq.PublishResult) {
+			copy(r.Message.Body, "next use!")
+			*r.Message.Receipt = next
+		}); err != nil {
+			t.Fatalf("PublishAsync: %v", err)
+		}
+	}
+	if err := pub.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	// The worker is free now, and has finished once the client is closed.
+	_ = busy.Close()
+	if err := c.Close(); err != nil {
+		t.Errorf("closing the client: %v", err)
+	}
+	for i, m := range ms {
+		if *m.Receipt != next {
+			t.Errorf("message %d: after its publisher closed, the receipt its caller had taken back became %+v", i, *m.Receipt)
+		}
+	}
+	for _, m := range live.srv.Messages() {
+		if bytes.Contains(m.Data, []byte("next")) {
+			t.Errorf("the service stored %q, which the caller wrote after its callback", m.Data)
+		}
+	}
+}
+
+// receiptSinks opens sinks below the core over one backend with one
+// completion worker, so that a test can hold that worker.
+func receiptSinks(t *testing.T, cfg gps.Config) (*psfake.Server, func(receipts bool) mq.Sink) {
+	t.Helper()
+	cfg.ProjectID, cfg.AutoCreate, cfg.CompletionWorkers = "iqmq-test", true, 1
+	srv := psfake.New(cfg.ProjectID)
+	b, err := gps.BackendWithAPI(context.Background(), srv, driverkit.ClientOwned, cfg)
+	if err != nil {
+		t.Fatalf("BackendWithAPI: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	return srv, func(receipts bool) mq.Sink {
+		t.Helper()
+		snk, err := b.OpenSink(context.Background(), mq.SinkConfig{Topic: newTopic("receipts"), Receipts: receipts})
+		if err != nil {
+			t.Fatalf("OpenSink: %v", err)
+		}
+		return snk
+	}
+}
+
+// publishAsync publishes m on snk and returns where its outcome arrives.
+func publishAsync(t *testing.T, snk mq.Sink, m *mq.Message) <-chan error {
+	t.Helper()
+	outcome := make(chan error, 1)
+	if err := snk.(mq.AsyncSink).PublishAsync(t.Context(), m, &mq.PublishOptions{}, func(err error) { outcome <- err }); err != nil {
+		t.Fatalf("PublishAsync: %v", err)
+	}
+	return outcome
+}
+
+// TestAnOutcomeAfterCloseIsUnknownWhereItsReceiptIsMissing: the core gives an
+// unknown outcome to the publications a close left outstanding, one after
+// another, and until it has reached one it still takes the driver's own
+// answer. The driver may no longer write that publication's receipt, so nil
+// would be a success with an empty receipt. Where a receipt was due the driver
+// answers as the core does; where none was, the success stands.
+func TestAnOutcomeAfterCloseIsUnknownWhereItsReceiptIsMissing(t *testing.T) {
+	srv, open := receiptSinks(t, gps.Config{})
+	srv.GatePublishResults()
+	busy := publishAsync(t, open(false), &mq.Message{Body: []byte("held")})
+	lates := []struct {
+		name     string
+		receipts bool
+		receipt  *mq.PublishReceipt
+		outcome  <-chan error
+	}{
+		{name: "a receipt was due", receipts: true, receipt: &mq.PublishReceipt{}},
+		{name: "the message has no receipt", receipts: true},
+		{name: "the publisher has no receipts", receipt: &mq.PublishReceipt{}},
+	}
+	for i := range lates {
+		snk := open(lates[i].receipts)
+		lates[i].outcome = publishAsync(t, snk, &mq.Message{Body: []byte("x"), Receipt: lates[i].receipt})
+		if err := snk.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+	srv.ReleasePublishResults()
+	if err := <-busy; err != nil {
+		t.Errorf("setup: the publication that held the worker = %v", err)
+	}
+	for _, l := range lates {
+		err := <-l.outcome
+		if l.receipt != nil && *l.receipt != (mq.PublishReceipt{}) {
+			t.Errorf("%s: written after Close: %+v", l.name, *l.receipt)
+		}
+		if !l.receipts || l.receipt == nil {
+			if err != nil {
+				t.Errorf("%s: %v, want nil: the service stored it", l.name, err)
+			}
+			continue
+		}
+		if mq.CodeOf(err) != mq.CodeSettlementUnknown || !mq.IsAmbiguous(err) {
+			t.Errorf("%s: %v (code %v, ambiguous %v), want an unknown outcome: the receipt was never written",
+				l.name, err, mq.CodeOf(err), mq.IsAmbiguous(err))
+		}
+	}
+}
+
+// heldStop is the fake with publishers that say on stopping when their Stop has
+// begun, and hold it until stop is closed.
+type heldStop struct {
+	*psfake.Server
+	stopping, stop chan struct{}
+}
+
+// Publisher is the fake's publisher with that Stop.
+func (h heldStop) Publisher(cfg psapi.PublisherConfig) (psapi.Publisher, error) {
+	p, err := h.Server.Publisher(cfg)
+	return heldStopPublisher{Publisher: p, held: h}, err
+}
+
+// heldStopPublisher is a publisher of [heldStop].
+type heldStopPublisher struct {
+	psapi.Publisher
+	held heldStop
+}
+
+// Stop waits for the test and is then the fake's.
+func (p heldStopPublisher) Stop() {
+	close(p.held.stopping)
+	<-p.held.stop
+	p.Publisher.Stop()
+}
+
+// TestAnOutcomeThatArrivesDuringStopHasItsReceipt: the library's Stop publishes
+// what it still holds, so outcomes arrive while a publisher closes. The messages
+// are lent to the driver until Close returns, so each of these outcomes is a
+// success with its receipt, and not the unknown one of a publication whose
+// receipt can no longer be written.
+func TestAnOutcomeThatArrivesDuringStopHasItsReceipt(t *testing.T) {
+	held := heldStop{Server: psfake.New("iqmq-test"), stopping: make(chan struct{}), stop: make(chan struct{})}
+	b, err := gps.BackendWithAPI(t.Context(), held, driverkit.ClientOwned, gps.Config{ProjectID: "iqmq-test", AutoCreate: true})
+	if err != nil {
+		t.Fatalf("BackendWithAPI: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	snk, err := b.OpenSink(t.Context(), mq.SinkConfig{Topic: newTopic("stopping"), Receipts: true})
+	if err != nil {
+		t.Fatalf("OpenSink: %v", err)
+	}
+	held.GatePublishResults()
+	receipt := &mq.PublishReceipt{}
+	outcome := publishAsync(t, snk, &mq.Message{Body: []byte("x"), Receipt: receipt})
+	closed := make(chan error, 1)
+	go func() { closed <- snk.Close() }()
+	<-held.stopping
+	held.ReleasePublishResults()
+	if err := <-outcome; err != nil {
+		t.Errorf("a publication the library sent while it stopped = %v, want nil", err)
+	}
+	if receipt.MessageID == "" {
+		t.Errorf("its receipt = %+v, want it written", *receipt)
+	}
+	close(held.stop)
+	if err := <-closed; err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}
+
+// heldClock holds a reading of the time until release is closed, and says on
+// reading that one has begun.
+type heldClock struct {
+	*testClock
+	reading chan struct{}
+	release chan struct{}
+}
+
+// Now waits for release.
+func (c heldClock) Now() time.Time {
+	select {
+	case c.reading <- struct{}{}:
+		<-c.release
+	case <-c.release:
+	}
+	return c.testClock.Now()
+}
+
+// TestCloseWaitsForAReceiptBeingWritten: a receipt is written field by field,
+// its time read from the driver's clock last, so a worker can be half way
+// through one when the publisher closes. Close waits for it: returning beside
+// it would hand the message back with the rest of the receipt still to come.
+func TestCloseWaitsForAReceiptBeingWritten(t *testing.T) {
+	clk := heldClock{testClock: &testClock{}, reading: make(chan struct{}), release: make(chan struct{})}
+	clk.set(time.Unix(1, 0))
+	_, open := receiptSinks(t, gps.Config{Clock: clk})
+	snk := open(true)
+	receipt := &mq.PublishReceipt{}
+	outcome := publishAsync(t, snk, &mq.Message{Body: []byte("x"), Receipt: receipt})
+	<-clk.reading // the worker is writing the receipt
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = snk.Close()
+	}()
+	select {
+	case <-closed:
+		t.Error("Close returned while a completion was writing its message's receipt")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(clk.release)
+	<-closed
+	if err := <-outcome; err != nil {
+		t.Errorf("the outcome = %v, want nil", err)
+	}
+	if receipt.MessageID == "" || !receipt.ConfirmedAt.Equal(time.Unix(1, 0)) {
+		t.Errorf("the receipt after Close = %+v, want it whole", *receipt)
+	}
 }

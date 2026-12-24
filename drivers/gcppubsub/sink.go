@@ -54,6 +54,12 @@ type sink struct {
 	flushes sync.WaitGroup
 	once    sync.Once
 	closed  atomic.Bool
+
+	// lent guards returned, which Close sets once the messages of the
+	// asynchronous publications are their caller's again
+	// ([sink.fillBorrowed]).
+	lent     sync.Mutex
+	returned bool
 }
 
 // Publish admits one message and waits for the service's answer.
@@ -94,7 +100,7 @@ func (s *sink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions)
 	if perr != nil {
 		return s.mapPublish(perr)
 	}
-	s.writeReceipt(m, id)
+	s.writeReceipt(m.Receipt, id)
 	return nil
 }
 
@@ -190,7 +196,7 @@ func (s *sink) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.Publish
 			errs[i] = s.mapPublish(err)
 			continue
 		}
-		s.writeReceipt(ms[i], id)
+		s.writeReceipt(ms[i].Receipt, id)
 	}
 	if place {
 		s.answerLater(later, results, keys)
@@ -207,7 +213,10 @@ func (s *sink) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.Publish
 // without the core having to guess whether the driver took the callback.
 //
 // The body is not copied: the message is borrowed until done runs, and done
-// runs once the library has answered, when it no longer reads the body.
+// runs once the library has answered, when it no longer reads the body. Close
+// ends the borrow of whatever is still outstanding, after the library has
+// answered that too, and a completion that comes later leaves the message
+// alone ([sink.fillBorrowed]).
 func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOptions, done func(error)) error {
 	if s.closed.Load() {
 		return mq.ErrClosed
@@ -221,7 +230,7 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 	if err := s.b.pool.reserve(ctx); err != nil {
 		return err
 	}
-	key := out.Out.OrderingKey
+	key, receipt := out.Out.OrderingKey, m.Receipt
 	res, err := s.handOver(ctx, &out.Out)
 	if err != nil {
 		s.b.pool.unreserve()
@@ -235,8 +244,7 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 				done(s.mapPublish(perr))
 				return
 			}
-			s.writeReceipt(m, id)
-			done(nil)
+			done(s.fillBorrowed(receipt, id))
 		},
 	})
 	return nil
@@ -293,7 +301,7 @@ func (s *sink) PublishOwned(ctx context.Context, om mq.OwnedMessage, o *mq.Publi
 	}
 	// The receipt is in the message's storage, so it is written before the
 	// release hands that storage back.
-	s.writeReceipt(om.Message, id)
+	s.writeReceipt(om.Message.Receipt, id)
 	release()
 	return nil
 }
@@ -366,6 +374,14 @@ func (s *sink) Close() error {
 		// or fails what was admitted", and the reason the completion pool is
 		// closed after every sink.
 		s.pub.Stop()
+		// The core hands back the messages of the asynchronous publications
+		// still outstanding once this returns, and some of their completions
+		// may not have run. Close does not wait for those, because another
+		// publisher's callback may hold every worker. It waits for a receipt
+		// being written, and no other is written after it.
+		s.lent.Lock()
+		s.returned = true
+		s.lent.Unlock()
 		s.b.forget(nil, s)
 	})
 	return nil
@@ -560,21 +576,50 @@ func (s *sink) notAttempted(err error) error {
 	}
 }
 
+// fillBorrowed writes an asynchronous publication's receipt while its message
+// is still borrowed, and is the answer to give its done.
+//
+// The borrow ends with Close, and a completion can come later than that. It
+// used to write the receipt even so, into a message its caller was using
+// again. It now writes nothing and answers an unknown outcome, as the core
+// does for every publication a close left outstanding: nil would be a success
+// with an empty receipt, because the core takes the driver's answer until it
+// has given its own. The error says that the service stored the message.
+func (s *sink) fillBorrowed(r *mq.PublishReceipt, id string) error {
+	if !s.cfg.Receipts || r == nil {
+		return nil
+	}
+	s.lent.Lock()
+	defer s.lent.Unlock()
+	if s.returned {
+		return &mq.OpError{
+			Driver:    DriverName,
+			Operation: mq.OpPublish,
+			Topic:     s.cfg.Topic,
+			Code:      mq.CodeSettlementUnknown,
+			Ambiguous: true,
+			Err:       errReceiptTooLate,
+		}
+	}
+	s.writeReceipt(r, id)
+	return nil
+}
+
 // writeReceipt fills the caller's receipt, in place, on success.
 //
 // Nothing is allocated for it: the storage is the caller's, and a sink that
 // was not configured with Receipts never touches it.
-func (s *sink) writeReceipt(m *mq.Message, id string) {
-	if !s.cfg.Receipts || m == nil || m.Receipt == nil {
+func (s *sink) writeReceipt(r *mq.PublishReceipt, id string) {
+	if !s.cfg.Receipts || r == nil {
 		return
 	}
-	m.Receipt.MessageID = id
+	r.MessageID = id
 	// PublishResult.Get answers once the service has stored the message in
 	// at least two zones, so the boundary really is the durable one whatever
 	// the publisher asked for — and the specification wants the boundary the publication
 	// REACHED rather than the one it wanted.
-	m.Receipt.Confirmation = mq.ConfirmDurable
-	m.Receipt.ConfirmedAt = s.b.now()
+	r.Confirmation = mq.ConfirmDurable
+	r.ConfirmedAt = s.b.now()
 }
 
 // mapPublish maps a publication failure to the model.

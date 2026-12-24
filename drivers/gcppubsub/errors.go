@@ -207,6 +207,8 @@ var (
 		"iqmq/gcppubsub: the header key collides with one of this driver's reserved iqmq- attributes, or with the goog- prefix the service reserves for itself")
 	errMessageTooLarge = errcode.New(errcode.MessageTooLarge,
 		"iqmq/gcppubsub: the message is larger than the service's ten megabytes")
+	errReceiptTooLate = errcode.New(errcode.SettlementUnknown,
+		"iqmq/gcppubsub: the service stored the message, but its publisher had closed before the outcome was reported, so the receipt was not written")
 	errIncompleteTable = errcode.New(errcode.InvalidConfig,
 		"iqmq/gcppubsub: the capability table does not mention every feature of the inventory")
 	errWildcard = errcode.New(errcode.Unsupported,
