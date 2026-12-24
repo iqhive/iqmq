@@ -255,6 +255,15 @@ func WithRetryBackoff(b Backoff) RunOption {
 // longer than 1,024 bytes is cut at a character boundary and ends in "...",
 // so that the publication is not refused on a broker with a short header
 // value, as Pub/Sub's is.
+//
+// The copy keeps the message's own headers. A header under
+// ReservedHeaderPrefix that is not one of the five, such as one a newer iqmq
+// or another driver wrote, can be one the dead-letter topic's driver refuses
+// to publish. When the driver refuses the copy for an invalid argument, the
+// runner publishes it once more without every such header. No counter
+// reports what it left out: Hooks.OnPublishDone sees the refusal and then the
+// second publication. A handler that needs such a header reads it from the
+// delivery.
 func WithDeadLetter(topic string) RunOption {
 	return RunOption{field: runFieldDeadLetter, str: topic}
 }

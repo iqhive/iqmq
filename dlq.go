@@ -2,10 +2,13 @@ package iqmq
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/iqhive/iqmq/internal/payload"
 )
 
 // The provenance headers a dead-lettered message carries.
@@ -20,6 +23,8 @@ import (
 // an iqmq-dead-letter- header the JetStream or ActiveMQ STOMP driver's own
 // dead-letter route wrote, or the iqmq-dlq-origin and iqmq-dlq-reason of the
 // SQS driver's, is left out, because it describes that hop and not this one.
+// Any other header under the prefix stays on the copy unless the dead-letter
+// topic's driver refuses it (deadLetter).
 //
 // # Every driver has to carry these five
 //
@@ -128,13 +133,29 @@ const (
 // usually refuses the next one too, and an immediate redelivery ran the
 // handler and the refused publication again as fast as the broker could hand
 // the message over, for as long as the destination stayed broken.
+//
+// A copy refused for its arguments that holds a reserved header other than
+// the route's five is published once more without every such header
+// (otherReserved). The drivers of Kafka, NATS, JetStream, Pulsar and AMQP 1.0
+// hand a header under the prefix that they do not know to the consumer, and
+// refuse the same key from a publisher: a message with one, written by a
+// newer iqmq, another driver (JetStream's iqmq-reply-to, read over NATS core)
+// or a raw client, had every copy refused, and its handler ran again after
+// every backoff for ever. The first copy keeps the header, because a driver
+// that knows it maps it to a native field (earlierHop), and nothing here can
+// ask which names a driver knows. Only a definite refusal is answered with a
+// second copy: after an open outcome the broker may hold the first.
 func (r *runner) deadLetter(it *runItem, d *Delivery, cause error) {
 	if r.cfg.nativeDLQ {
 		r.nativeDeadLetter(it, d)
 		return
 	}
-	m := r.deadLetterMessage(it, d, cause)
-	if err := r.dlq.Publish(r.dlqCtx, m); err != nil && !partlyAccepted(err) {
+	m := r.deadLetterMessage(it, d, cause, earlierHop)
+	err := r.dlq.Publish(r.dlqCtx, m)
+	if CodeOf(err) == CodeInvalidArgument && !IsAmbiguous(err) && hasOtherReserved(&m.Headers) {
+		err = r.dlq.Publish(r.dlqCtx, r.deadLetterMessage(it, d, cause, otherReserved))
+	}
+	if err != nil && !partlyAccepted(err) {
 		// NOT acked. The delivery goes back to the broker so that the
 		// message is redeliverable rather than sitting on a lease nobody
 		// will settle.
@@ -198,12 +219,13 @@ func (r *runner) deadLetterRefused(it *runItem, d *Delivery) {
 // dead-letter topic never holds a plaintext the publisher sealed, nor a
 // payload larger than the broker accepted in the first place.
 //
-// The copy keeps the message's headers but not an earlier hop's provenance
-// (earlierHop), which the route's own replaces.
-func (r *runner) deadLetterMessage(it *runItem, d *Delivery, cause error) *Message {
+// The copy keeps the message's headers but not those drop names: an earlier
+// hop's provenance (earlierHop), which the route's own replaces, or every
+// reserved header that is not the route's (otherReserved).
+func (r *runner) deadLetterMessage(it *runItem, d *Delivery, cause error, drop func(key string) bool) *Message {
 	m := d.CloneMessage()
 	m.Topic = r.cfg.deadLetter
-	dropEarlierHops(&m.Headers)
+	dropHeaders(&m.Headers, drop)
 	info := d.Info()
 	topic := info.Topic
 	if topic == "" {
@@ -286,6 +308,7 @@ func (r *runner) fitHeaderCount(m *Message) {
 // dead-lettered anything. Every other key under the prefix stays, because
 // some drivers map reserved names of their own to native fields and read
 // them back when the copy is published (drivers/amqp10's iqmq-amqp- names).
+// They go only when the driver refuses the copy that has them (otherReserved).
 func earlierHop(key string) bool {
 	rest, ok := strings.CutPrefix(key, ReservedHeaderPrefix)
 	if !ok || key == HeaderOriginTopic || key == HeaderOriginSubscription {
@@ -295,13 +318,28 @@ func earlierHop(key string) bool {
 		strings.HasPrefix(rest, "dlq-")
 }
 
-// dropEarlierHops removes every pair whose key is an earlier hop's
-// provenance (earlierHop), keeping the order of the rest. h is the copy's
-// own storage.
-func dropEarlierHops(h *Headers) {
+// otherReserved reports whether key is under ReservedHeaderPrefix and is not
+// one of the five the route writes: a name the dead-letter topic's driver may
+// refuse from a publisher. An earlier hop's provenance is among them.
+func otherReserved(key string) bool {
+	switch key {
+	case HeaderOriginTopic, HeaderOriginSubscription, HeaderAttempts, HeaderFailure, HeaderFirstDeliveredAt:
+		return false
+	}
+	return strings.HasPrefix(key, ReservedHeaderPrefix)
+}
+
+// hasOtherReserved reports whether a header of h is one otherReserved names.
+func hasOtherReserved(h *Headers) bool {
+	return slices.ContainsFunc(h.pairs, func(p payload.KV) bool { return otherReserved(p.Key) })
+}
+
+// dropHeaders removes every pair whose key drop names, keeping the order of
+// the rest. h is the copy's own storage.
+func dropHeaders(h *Headers, drop func(key string) bool) {
 	out := h.pairs[:0]
 	for _, p := range h.pairs {
-		if !earlierHop(p.Key) {
+		if !drop(p.Key) {
 			out = append(out, p)
 		}
 	}

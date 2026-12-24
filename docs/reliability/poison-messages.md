@@ -321,6 +321,22 @@ subject or an SQS dead-letter queue could have every copy refused, and the
 message was requeued instead. Every other header stays, the reserved names a
 driver maps to native fields among them (the AMQP 1.0 driver's `iqmq-amqp-*`).
 
+One refusal takes more off the copy. The drivers for Kafka, NATS, JetStream,
+Pulsar and AMQP 1.0 hand your handler any `iqmq-` header a message carries, and
+refuse to publish one that is neither one of the five nor a name of their own.
+A newer iqmq, another driver or a raw client can have written it: the JetStream
+driver sends `Properties.ReplyTo` as `iqmq-reply-to`, which a NATS Core
+consumer reads as an ordinary header. When the driver refuses the copy for an
+invalid argument, the runner publishes it once more without any `iqmq-` header
+but the five, so the names the driver maps to native fields go as well. The copy
+carries no sign that headers were left out, so whoever reads the dead-letter
+topic cannot tell, and no counter reports them. `Hooks.OnPublishDone` sees the
+refusal and then the second publication, and a handler that needs such a header
+reads it from the delivery. Up to v1.1.6 every copy of such a message was
+refused: it went back to the broker and through its handler again after every
+backoff, on Kafka it blocked its partition, and on NATS Core, which redelivers
+nothing, it was lost.
+
 A driver with a small header limit can leave some of the five out. When the copy
 would carry more headers than the driver's `Limits.MaxHeaderCount`, the route
 gives up `iqmq-first-delivered-at`, then `iqmq-failure`, `iqmq-attempts`,

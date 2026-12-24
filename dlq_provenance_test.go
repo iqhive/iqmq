@@ -6,9 +6,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
+	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/memory"
 )
 
@@ -193,5 +195,141 @@ func TestTheAttemptsHeaderCountsTheRunnersOwnRetries(t *testing.T) {
 	if string(v) != "3" {
 		t.Fatalf("%s = %q, want %q: the header is the broker's counter rather than the count the "+
 			"attempt bound was applied to", mq.HeaderAttempts, v, "3")
+	}
+}
+
+// reservedHeaderRule is the admission rule the drivers of Kafka, NATS,
+// JetStream, Pulsar and AMQP 1.0 share: a key under the reserved prefix is
+// refused before any I/O unless it is one of the five the route writes.
+func reservedHeaderRule(_ int, m *mq.Message) error {
+	for k := range m.Headers.All() {
+		if strings.HasPrefix(k, mq.ReservedHeaderPrefix) && !driverkit.ReservedHeaderAllowed(k) {
+			return errcode.New(errcode.InvalidArgument, "fake: a header key uses the reserved prefix: "+k)
+		}
+	}
+	return nil
+}
+
+// TestADeadLetterCopyGoesWithoutTheReservedHeadersItsDriverRefuses: a driver
+// hands a header under the reserved prefix that it does not know to the
+// consumer, one a newer iqmq, another driver or a raw client wrote, and
+// refuses the same key from a publisher. The route's copy kept it, so every
+// copy was refused before any I/O, and the message went back to the broker
+// and through its handler again for ever: on Kafka it blocked its partition.
+// The route now publishes such a copy once more without the reserved headers
+// that are not its own.
+func TestADeadLetterCopyGoesWithoutTheReservedHeadersItsDriverRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// limit is the MaxHeaderCount the broker advertises.
+		limit int
+	}{
+		{name: "no header limit"},
+		// The message's own three headers and the five are more than the
+		// limit, and the own one that is left and the five are not.
+		{name: "a limit the reserved headers took the copy past", limit: 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl, b := openFakeWith(t, fakeConfig{maxHeaders: tc.limit}, "orders", "orders.dlq")
+			c := consume(t, cl, mq.ConsumerConfig{})
+			dlq := consumeOn(t, cl, "orders.dlq", "audit")
+			unknown := []string{mq.ReservedHeaderPrefix + "reply-to", mq.ReservedHeaderPrefix + "shard"}
+			m := &mq.Message{Key: []byte("customer-7"), Body: []byte("body")}
+			m.Headers.Set(unknown[0], []byte("answers"))
+			m.Headers.Set("content-kind", []byte("order"))
+			m.Headers.Set(unknown[1], []byte("7"))
+			if err := cl.Publish(t.Context(), "orders", m); err != nil {
+				t.Fatalf("Publish: %v", err)
+			}
+			b.setRefuse(reservedHeaderRule)
+			var calls atomic.Int64
+			run := startRun(t, c, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+				calls.Add(1)
+				return errors.New("undecodable")
+			}), mq.WithMaxAttempts(1), mq.WithRetryBackoff(mq.ConstantBackoff(0)), mq.WithDeadLetter("orders.dlq"))
+			waitFor(t, "the original to be acked or the route to count a failure", func() bool {
+				st := c.Stats()
+				return st.Acked > 0 || st.DeadLetterFailures > 0
+			})
+			st := c.Stats()
+			if st.Acked != 1 || st.DeadLetterPublished != 1 || st.DeadLetterFailures != 0 || calls.Load() != 1 {
+				t.Fatalf("Acked = %d, DeadLetterPublished = %d and DeadLetterFailures = %d after %d handler calls: "+
+					"want the copy published and the original acked after one call",
+					st.Acked, st.DeadLetterPublished, st.DeadLetterFailures, calls.Load())
+			}
+			d := receiveOne(t, dlq)
+			if err := run.stop(); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run = %v, want context.Canceled", err)
+			}
+			for _, k := range unknown {
+				if v, ok := d.Headers.Get(k); ok {
+					t.Errorf("the copy carries %s=%q, which its driver refuses", k, v)
+				}
+			}
+			if v, _ := d.Headers.Get("content-kind"); string(v) != "order" || string(d.Key) != "customer-7" || string(d.Body) != "body" {
+				t.Errorf("the copy has key %q, body %q and content-kind %q, want the message's own", d.Key, d.Body, v)
+			}
+			for _, k := range driverkit.ProvenanceHeaders() {
+				if _, ok := d.Headers.Get(k); !ok {
+					t.Errorf("the copy carries no %s", k)
+				}
+			}
+			if err := d.Ack(); err != nil {
+				t.Fatalf("acking the dead-lettered message: %v", err)
+			}
+		})
+	}
+}
+
+// TestADeadLetterCopyIsPublishedAgainOnlyForAReservedHeader: the second
+// publication, without the reserved headers that are not the route's, is for
+// a copy that was refused for its arguments and has such a header. Another
+// refusal says nothing about the headers, and an answer that leaves the
+// outcome open may mean that the broker has the first copy already.
+func TestADeadLetterCopyIsPublishedAgainOnlyForAReservedHeader(t *testing.T) {
+	invalid := errcode.New(errcode.InvalidArgument, "fake: refused")
+	shard := mq.ReservedHeaderPrefix + "shard"
+	for _, tc := range []struct {
+		name    string
+		header  string
+		answer  error
+		publish int
+	}{
+		{"no reserved header to leave out", "content-kind", invalid, 1},
+		{"a refusal that is not about the arguments", shard, mq.ErrMessageTooLarge, 1},
+		{"an open outcome", shard, &mq.OpError{Code: mq.CodeInvalidArgument, Ambiguous: true, Err: invalid}, 1},
+		{"a copy refused without them too", shard, invalid, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl, b := openFakeWith(t, fakeConfig{}, "orders", "orders.dlq")
+			c := consume(t, cl, mq.ConsumerConfig{})
+			m := &mq.Message{Body: []byte("body")}
+			m.Headers.Set(tc.header, []byte("7"))
+			if err := cl.Publish(t.Context(), "orders", m); err != nil {
+				t.Fatalf("Publish: %v", err)
+			}
+			b.setRefuse(func(int, *mq.Message) error { return tc.answer })
+			before := b.nativeCalls()
+			// The backoff outlasts the test, so the message is dead-lettered
+			// once: the runner holds it until the run stops.
+			run := startRun(t, c, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+				return errors.New("undecodable")
+			}), mq.WithMaxAttempts(1), mq.WithRetryBackoff(mq.ConstantBackoff(time.Hour)), mq.WithDeadLetter("orders.dlq"))
+			waitFor(t, "the route to count a failure", func() bool { return c.Stats().DeadLetterFailures > 0 })
+			if err := run.stop(); !errors.Is(err, context.Canceled) {
+				t.Fatalf("Run = %v, want context.Canceled", err)
+			}
+			if n := b.nativeCalls() - before; n != tc.publish {
+				t.Errorf("the route published %d copies, want %d", n, tc.publish)
+			}
+			st := c.Stats()
+			if st.DeadLetterFailures != 1 || st.DeadLetterPublished != 0 || st.Acked != 0 {
+				t.Errorf("DeadLetterFailures = %d, DeadLetterPublished = %d and Acked = %d, want the one failure and no ack",
+					st.DeadLetterFailures, st.DeadLetterPublished, st.Acked)
+			}
+			if got := b.counts("orders", "billing"); !got.conserved() || got.requeued != 1 {
+				t.Errorf("the message was not given back once: %+v", got)
+			}
+		})
 	}
 }
