@@ -145,8 +145,19 @@ skipped.
 `acks=all`. A record's reply arrives when every in-sync replica has it in the
 log, so **`ConfirmAccepted` and `ConfirmDurable` are the same boundary** and
 neither costs an extra round trip or is refused. `ConfirmNone` returns as soon
-as the record is in the writer's batch, and the message's storage is copied
-first (lets a caller reuse its buffers the instant `Publish` returns).
+as the record is in the writer's batch.
+
+Every publication but a `PublishOwned` **copies** the key, body and header
+values into a pooled buffer, because the caller can have its message back while
+kafka-go still holds the record. That is so at once under `ConfirmNone` and on a
+borrowed writer whose `Async` is true, and in every mode when the caller's
+context ends or the publisher closes before the reply: closing a publisher runs
+the callback of every `PublishAsync` still unanswered. The pool means the steady
+state allocates nothing. `PublishOwned` copies nothing: the message is the
+driver's until the release, which runs once kafka-go is done with the record.
+Only the `ConfirmNone` path used to copy, so a caller that reused its buffers
+after an ambiguous `Publish`, or in such a callback, could have the new bytes
+stored in place of the ones it had published.
 
 **There is no idempotent producer.** kafka-go's writer sends no producer id and
 no sequence numbers, so the broker cannot de-duplicate the writer's own
@@ -173,9 +184,12 @@ bytes, and a publication made from a callback waited until its context ended.
 The receipt is filled only for a publication that succeeded. kafka-go's
 completion can run after a `Publish` whose context ended has returned, so it
 records the broker's answer in the driver's own storage and the publication
-copies it into `Message.Receipt` on success. A `Publish` on a borrowed writer
-whose `Async` is true returns on admission, so it fills the receipt only when
-the broker had already answered, which it seldom has.
+copies it into `Message.Receipt` on success. Once a publisher has begun to close,
+no answer to a `PublishAsync` is copied, because the close gives the messages
+back: a record accepted at that moment can be reported as a success with an
+empty receipt. A `Publish` on a borrowed writer whose `Async` is true returns on
+admission, so it fills the receipt only when the broker had already answered,
+which it seldom has.
 
 **Batching.** kafka-go produces a batch when it is FULL or when its timer
 fires; there is no "the caller has stopped publishing, send what you have".
@@ -201,9 +215,10 @@ bounds the records a `ConfirmNone` `Publish`, a `PublishOwned` and a
 across the client. At the bound a publication waits for room. One whose
 context ends first returns the context's error, and one whose publisher
 closes returns `ErrClosed`; neither was sent. The bound counts records, not
-bytes. A publication made from a callback waits for room like any other, so
-with the buffer full of records queued behind the callback's own partition it
-waits until its context ends.
+bytes, and the driver holds a copy of each but a `PublishOwned`'s. A publication
+made from a callback waits for room like any other, so with the buffer full of
+records queued behind the callback's own partition it waits until its context
+ends.
 
 **`Flush` is the driver's own.** `kafka.Writer` has no flush: its only flush is
 `Close`, which is terminal and would end every other sink on the backend. So
@@ -759,15 +774,12 @@ error built from a configuration can carry it.
     outlives the fetch it came from. `MessageFrom` is where that copy is made,
     and it is what preserves the nil-versus-empty distinction as well.
 11. **A cancelled `Publish` does not cancel the produce**, and neither does
-    closing its publisher, so the record's storage is still being read after
-    `Publish` has returned. The driver
-    reference-counts the pooled buffer for that reason;
-    a caller reusing its own key or body buffer immediately after an
-    AMBIGUOUS `Publish` is writing storage kafka-go may still be
-    serialising, so a caller that pools its own payloads should treat an
-    ambiguous outcome as "still in flight" rather than "done". The driver
-    itself writes nothing into the message after such a `Publish` returns:
-    its receipt stays zeroed.
+    closing its publisher: kafka-go goes on sending the record after `Publish`
+    has returned, or a `PublishAsync`'s callback has run, so an ambiguous
+    outcome means "still in flight" and not "done". What it sends is the
+    driver's copy, so the key, body and header buffers are the caller's to reuse
+    at once. The driver writes nothing into the message from then on either: its
+    receipt stays zeroed.
 12. **There is no pattern subscription at all**, where franz-go has one this
     repository does not wire. `CheckTopic` refuses a name carrying a
     regular-expression metacharacter with `ErrUnsupported` rather than

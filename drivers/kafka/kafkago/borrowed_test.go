@@ -41,8 +41,9 @@ func borrowedWriter(t *testing.T, cl *kfake.Cluster, mutate ...func(*segkafka.Wr
 	return w
 }
 
-// readLog reads a topic's first n record values with a client of its own.
-func readLog(t *testing.T, cl *kfake.Cluster, topic string, n int) []string {
+// readRecords reads a topic's first n records with a client of its own, and
+// returns what there is when there are fewer after 10 seconds.
+func readRecords(t *testing.T, cl *kfake.Cluster, topic string, n int) []*kgo.Record {
 	t.Helper()
 	rd, err := kgo.NewClient(kgo.SeedBrokers(cl.ListenAddrs()...), kgo.ConsumeTopics(topic), kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
 	if err != nil {
@@ -51,21 +52,31 @@ func readLog(t *testing.T, cl *kfake.Cluster, topic string, n int) []string {
 	defer rd.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	var got []string
+	var got []*kgo.Record
 	for len(got) < n && ctx.Err() == nil {
-		rd.PollFetches(ctx).EachRecord(func(r *kgo.Record) { got = append(got, string(r.Value)) })
+		got = append(got, rd.PollFetches(ctx).Records()...)
+	}
+	return got
+}
+
+// readLog reads a topic's first n record values.
+func readLog(t *testing.T, cl *kfake.Cluster, topic string, n int) []string {
+	t.Helper()
+	got := make([]string, 0, n)
+	for _, r := range readRecords(t, cl, topic, n) {
+		got = append(got, string(r.Value))
 	}
 	return got
 }
 
 // TestABorrowedWriterKeepsAnOwnedMessageUntilTheBrokerAnswers is kf-12.
 //
-// PublishOwned copies nothing, and PublishAsync borrows the message until its
-// callback runs. On a synchronous writer, WriteMessages returns the caller's
-// ctx.Err() while the writer still holds the record and will retry it, and
-// the driver took that return as the end: it released the owned message, or
-// ran the callback, and the owner reused its storage. The retry then sent the
-// owner's new bytes, so the log held a publication nobody made.
+// PublishOwned copies nothing, and neither did PublishAsync at the time. On a
+// synchronous writer, WriteMessages returns the caller's ctx.Err() while the
+// writer still holds the record and will retry it, and the driver took that
+// return as the end: it released the owned message, or ran the callback, and
+// the owner reused its storage. The retry then sent the owner's new bytes, so
+// the log held a publication nobody made.
 func TestABorrowedWriterKeepsAnOwnedMessageUntilTheBrokerAnswers(t *testing.T) {
 	t.Parallel()
 	for _, surface := range []string{"PublishOwned", "PublishAsync"} {
@@ -215,6 +226,58 @@ func TestAPublicationFromACallbackOnABorrowedWriterDoesNotWait(t *testing.T) {
 			if got := readLog(t, cl, topic, 3); len(got) != 3 || got[2] != "inner" {
 				t.Errorf("the log holds %q, want [warm outer inner]", got)
 			}
+		})
+	}
+}
+
+// TestABorrowedAsynchronousWriterStoresWhatItWasGiven: on a borrowed writer
+// whose Async is true a Publish and a PublishBatch return nil once the writer
+// has queued the records, before kafka-go has encoded them, and the caller may
+// put its buffers to another use at once. The records pointed at those
+// buffers, so with no fault and no deadline anywhere the log held bytes that
+// were never published. The first publication is held at the broker, so the
+// others are still queued behind it when their buffers are overwritten.
+func TestABorrowedAsynchronousWriterStoresWhatItWasGiven(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		n       int
+		publish func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error
+	}{
+		{"Publish", 1, func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error {
+			return pub.Publish(ctx, ms[0])
+		}},
+		{"PublishBatch", 3, func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error {
+			return pub.PublishBatch(ctx, ms)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			topic := newTopic("borrowed-async")
+			cl := cluster(t, 1, []string{topic})
+			w := borrowedWriter(t, cl, func(w *segkafka.Writer) { w.Async, w.WriteTimeout = true, 30*time.Second })
+			c, err := kq.OpenWithWriter(t.Context(), w, driverkit.ClientOwned, config(cl))
+			if err != nil {
+				t.Fatalf("OpenWithWriter: %v", err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			pub, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: topic})
+			if err != nil {
+				t.Fatalf("Publisher: %v", err)
+			}
+			reached, release := holdProduce(t, cl, topic, 0)
+			if err := pub.Publish(t.Context(), &mq.Message{Body: []byte("held")}); err != nil {
+				t.Fatalf("the held publication: %v", err)
+			}
+			<-reached
+
+			ms, want := storedMessages(tc.n)
+			if err := tc.publish(t.Context(), pub, ms); err != nil {
+				t.Fatalf("the publication on an asynchronous writer = %v, want nil on admission", err)
+			}
+			overwrite(ms)
+			release()
+			expectStored(t, cl, topic, 1, want)
 		})
 	}
 }

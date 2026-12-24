@@ -1,8 +1,11 @@
 package kafkago_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -278,6 +281,202 @@ func TestCallerDeadlineAfterSubmissionIsAmbiguous(t *testing.T) {
 	}
 	if b.AmbiguousPublications() == 0 {
 		t.Error("AmbiguousPublications is zero")
+	}
+}
+
+// storedMessages are n messages whose key, body and header each name the
+// message they belong to, and what the log holds of each once it is stored.
+func storedMessages(n int) (ms []*mq.Message, want []string) {
+	for i := range n {
+		m := &mq.Message{Key: fmt.Appendf(nil, "key-%d", i), Body: fmt.Appendf(nil, "body-%d", i)}
+		m.Headers.Add("kind", fmt.Appendf(nil, "kind-%d", i))
+		ms = append(ms, m)
+		want = append(want, fmt.Sprintf("key-%d body-%d kind-%d", i, i, i))
+	}
+	return ms, want
+}
+
+// overwrite puts other bytes in the key, body and header storage of ms, as a
+// caller that has its buffers back may.
+func overwrite(ms []*mq.Message) {
+	for _, m := range ms {
+		owned := [][]byte{m.Key, m.Body}
+		for _, v := range m.Headers.All() {
+			owned = append(owned, v)
+		}
+		for _, b := range owned {
+			copy(b, bytes.Repeat([]byte("!"), len(b)))
+		}
+	}
+}
+
+// unwrapped is the message a portable envelope holds, in braces, as
+// storedMessages names one.
+func unwrapped(t *testing.T, value []byte) string {
+	t.Helper()
+	env, err := driverkit.NewEnvelope(driverkit.EnvelopeConfig{Mode: mq.MetadataPortableEnvelope})
+	if err != nil {
+		t.Fatalf("NewEnvelope: %v", err)
+	}
+	var m mq.Message
+	if err := env.Unwrap(&m, &mq.Message{Body: value}); err != nil {
+		return fmt.Sprintf("{%q: %v}", value, err)
+	}
+	s := string(m.Key) + " " + string(m.Body)
+	for _, v := range m.Headers.All() {
+		s += " " + string(v)
+	}
+	return "{" + s + "}"
+}
+
+// expectStored fails unless the records of topic after the first skip are
+// want, in order, as storedMessages wrote them. A record whose value is the
+// portable envelope is its own key and what the envelope holds.
+func expectStored(t *testing.T, cl *kfake.Cluster, topic string, skip int, want []string) {
+	t.Helper()
+	got := make([]string, 0, len(want))
+	stored := readRecords(t, cl, topic, skip+len(want))
+	for _, r := range stored[min(skip, len(stored)):] {
+		s := string(r.Key) + " " + string(r.Value)
+		for _, h := range r.Headers {
+			if h.Key == kq.HeaderEnvelope {
+				s = string(r.Key) + " " + unwrapped(t, r.Value)
+				break
+			}
+			s += " " + string(h.Value)
+		}
+		got = append(got, s)
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the log holds %q, want %q, as it was published before the caller overwrote its buffers", got, want)
+	}
+}
+
+// asyncThenClose hands ms to PublishAsync, closes the publisher while they are
+// unanswered, and is one of their outcomes, a definite one if there is any.
+func asyncThenClose(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message, wait time.Duration) error {
+	outcomes := make(chan error, len(ms))
+	for _, m := range ms {
+		if err := pub.PublishAsync(ctx, m, func(r mq.PublishResult) { outcomes <- r.Err }); err != nil {
+			return err
+		}
+	}
+	time.Sleep(wait)
+	if err := pub.Close(); err != nil {
+		return err
+	}
+	var err error
+	for range ms {
+		if err = <-outcomes; !mq.IsAmbiguous(err) {
+			return err
+		}
+	}
+	return err
+}
+
+// TestTheCallersBuffersAreItsOwnAfterAnAmbiguousPublish: a Publish or a
+// PublishBatch whose context ends, and one whose publisher is closed, returns
+// while kafka-go still holds the record, and closing a publisher runs the
+// callback of every PublishAsync still unanswered. The caller may put its key,
+// body and header storage to another use from then on. The record pointed at
+// that storage, so the writer sent whatever the caller had written there since:
+// the log held a publication nobody made, under the ambiguous one's ID.
+//
+// Under the portable envelope the record is built from the message: its value is
+// the envelope, which is the driver's own, and its key is still the caller's. So
+// what is copied has to be the record, and not the message's key and body.
+//
+// Another publication to the partition is held at the broker throughout, so
+// the records under test are still queued behind it, not yet encoded, when
+// their buffers are overwritten.
+func TestTheCallersBuffersAreItsOwnAfterAnAmbiguousPublish(t *testing.T) {
+	t.Parallel()
+	const wait = 200 * time.Millisecond
+	tests := []struct {
+		name string
+		n    int
+		cfg  mq.PublisherConfig
+		// async is whether the records go to the asynchronous writer, which
+		// queues them apart from the synchronous one's.
+		async   bool
+		publish func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error
+	}{
+		{name: "Publish whose context ends", n: 1, publish: func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error {
+			ctx, cancel := context.WithTimeout(ctx, wait)
+			defer cancel()
+			return pub.Publish(ctx, ms[0])
+		}},
+		{name: "PublishBatch whose context ends", n: 3, publish: func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error {
+			ctx, cancel := context.WithTimeout(ctx, wait)
+			defer cancel()
+			return pub.PublishBatch(ctx, ms)
+		}},
+		{name: "Publish whose publisher closes", n: 1, publish: func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error {
+			closing := time.AfterFunc(wait, func() { _ = pub.Close() })
+			defer closing.Stop()
+			return pub.Publish(ctx, ms[0])
+		}},
+		{name: "PublishAsync whose publisher closes", n: 3, async: true, publish: func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error {
+			return asyncThenClose(ctx, pub, ms, 0)
+		}},
+		{
+			name: "PublishAsync in a batch whose publisher closes", n: 3,
+			cfg: mq.PublisherConfig{Batching: mq.BatchingConfig{MaxMessages: 3}},
+			publish: func(ctx context.Context, pub *mq.PublisherHandle, ms []*mq.Message) error {
+				return asyncThenClose(ctx, pub, ms, wait)
+			},
+		},
+	}
+	for _, tc := range tests {
+		tc.name += ", in an envelope"
+		tc.cfg.Metadata = mq.MetadataPortableEnvelope
+		tests = append(tests, tc)
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			topic := newTopic("amb-storage")
+			cl := cluster(t, 1, []string{topic})
+			c := openOn(t, cl, func(cfg *kq.Config) { cfg.WriteTimeout = 30 * time.Second })
+			publish(t, c, topic, &mq.Message{Body: []byte("warm")})
+			cfg := tc.cfg
+			cfg.Topic = topic
+			pub, err := c.Publisher(t.Context(), cfg)
+			if err != nil {
+				t.Fatalf("Publisher: %v", err)
+			}
+			ahead, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: topic})
+			if err != nil {
+				t.Fatalf("Publisher: %v", err)
+			}
+			reached, release := holdProduce(t, cl, topic, 0)
+			held := make(chan error, 1)
+			go func() {
+				m := &mq.Message{Body: []byte("held")}
+				if !tc.async {
+					held <- ahead.Publish(t.Context(), m)
+				} else if err := ahead.PublishAsync(t.Context(), m, func(r mq.PublishResult) { held <- r.Err }); err != nil {
+					held <- err
+				}
+			}()
+			<-reached
+
+			ms, want := storedMessages(tc.n)
+			if tc.cfg.Metadata == mq.MetadataPortableEnvelope {
+				for i, w := range want {
+					want[i] = fmt.Sprintf("key-%d {%s}", i, w)
+				}
+			}
+			if err := tc.publish(t.Context(), pub, ms); !mq.IsAmbiguous(err) {
+				t.Fatalf("the publication = %v, want an ambiguous outcome, so the test proves nothing", err)
+			}
+			overwrite(ms)
+			release()
+			if err := <-held; err != nil {
+				t.Fatalf("the held publication: %v", err)
+			}
+			expectStored(t, cl, topic, 2, want)
+		})
 	}
 }
 

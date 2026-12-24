@@ -308,9 +308,10 @@ func Representable(m *mq.Message) error {
 // the buffer for the life of one record, which is exactly how long the
 // record's header values point into it.
 //
-// Nothing of m is retained beyond the call by this function: the message
-// points at m's key, body and header values, and the sink's contract is that
-// it does not outlive the produce that copies them.
+// Nothing is copied by this function: the message points at m's key, body and
+// header values. A record that may outlive the caller's loan of m, which is
+// every one but a PublishOwned's, has them copied by the sink before kafka-go
+// gets it.
 //
 // It is pure: no clock, no I/O, no configuration beyond what is passed in. It
 // does NOT decide the partition — see [Route] for why that cannot be a field

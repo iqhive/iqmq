@@ -116,3 +116,84 @@ func TestAFailedPublicationLeavesItsReceiptZeroed(t *testing.T) {
 		}
 	})
 }
+
+// TestAReceiptIsTheCallersOnceItsPublisherHasClosed: closing a publisher runs
+// the callback of a PublishAsync that is still unanswered, which gives its
+// message back, receipt and all. kafka-go goes on with the record, and its
+// answer was written into the receipt, which the caller could have taken for
+// its next publication by then.
+func TestAReceiptIsTheCallersOnceItsPublisherHasClosed(t *testing.T) {
+	t.Parallel()
+	topic := newTopic("receipt-closed")
+	cl := cluster(t, 1, []string{topic})
+	c := openOn(t, cl, func(cfg *kq.Config) { cfg.WriteTimeout = 30 * time.Second })
+	publish(t, c, topic, &mq.Message{Body: []byte("warm")})
+	pub, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: topic, Receipts: true})
+	if err != nil {
+		t.Fatalf("Publisher: %v", err)
+	}
+	reached, release := holdProduce(t, cl, topic, 0)
+	var r mq.PublishReceipt
+	outcome := make(chan error, 1)
+	if err := pub.PublishAsync(t.Context(), &mq.Message{Body: []byte("held"), Receipt: &r}, func(res mq.PublishResult) { outcome <- res.Err }); err != nil {
+		t.Fatalf("PublishAsync: %v", err)
+	}
+	<-reached
+	if err := pub.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-outcome; !mq.IsAmbiguous(err) {
+		t.Fatalf("the publication = %v, want an ambiguous outcome, so the test proves nothing", err)
+	}
+	next := mq.PublishReceipt{MessageID: "the next publication's"}
+	r = next
+	release()
+	// The writer sends a partition's next record once it has reported the one
+	// before it, so the held record's answer is in when this one's is.
+	after, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: topic})
+	if err != nil {
+		t.Fatalf("Publisher: %v", err)
+	}
+	if err := after.PublishAsync(t.Context(), &mq.Message{Body: []byte("after")}, func(res mq.PublishResult) { outcome <- res.Err }); err != nil {
+		t.Fatalf("PublishAsync: %v", err)
+	}
+	if err := <-outcome; err != nil {
+		t.Fatalf("the publication after it: %v", err)
+	}
+	if n := cl.PartitionInfo(topic, 0).HighWatermark; n != 3 {
+		t.Fatalf("the topic holds %d records, want 3, the held one among them", n)
+	}
+	if r != next {
+		t.Errorf("the receipt holds %+v, want %+v: the answer to a publication its publisher gave up on was written into it", r, next)
+	}
+}
+
+// TestClosingASinkWaitsForAReceiptBeingWritten: an answer can also arrive while
+// the publisher closes, so the sink's Close has to order itself after a receipt
+// a completion is writing. Only the race detector can tell: nothing else puts
+// the completion's write before the caller's, which this test makes as soon as
+// Close has returned.
+func TestClosingASinkWaitsForAReceiptBeingWritten(t *testing.T) {
+	t.Parallel()
+	topic := newTopic("receipt-closing")
+	cl := cluster(t, 1, []string{topic})
+	b := backendOn(t, cl)
+	snk, err := b.OpenSink(t.Context(), mq.SinkConfig{Topic: topic, Receipts: true})
+	if err != nil {
+		t.Fatalf("OpenSink: %v", err)
+	}
+	var r mq.PublishReceipt
+	// The callback signals nothing, because a signal would order the two.
+	if err := snk.(mq.AsyncSink).PublishAsync(t.Context(), &mq.Message{Body: []byte("x"), Receipt: &r}, nil, func(error) {}); err != nil {
+		t.Fatalf("PublishAsync: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the record appended", func() bool { return cl.PartitionInfo(topic, 0).HighWatermark == 1 })
+	time.Sleep(200 * time.Millisecond) // for the completion
+	if err := snk.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if r.ConfirmedAt.IsZero() && r.Confirmation == 0 {
+		t.Error("the receipt of a publication answered before the sink closed is empty, so the test proves nothing")
+	}
+	r = mq.PublishReceipt{}
+}

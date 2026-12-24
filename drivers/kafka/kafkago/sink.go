@@ -59,6 +59,9 @@ type sink struct {
 
 	once   sync.Once
 	closed chan struct{}
+	// answering is held while a PublishAsync's report writes into the
+	// caller's receipt, and while Close closes closed ([sink.fillOpen]).
+	answering sync.Mutex
 	// life ends when Close runs, and a synchronous publication waits under it
 	// as well as under its caller's context ([sink.bound]).
 	life context.Context
@@ -124,9 +127,13 @@ func (b *Backend) completion(msgs []kgo.Message, err error) {
 // Under ConfirmAccepted and ConfirmDurable — the same boundary here — the call
 // waits for the produce response, which arrives when every in-sync replica has
 // the record in its log. Under ConfirmNone it returns as soon as the record is
-// in the writer's batch, and the message's storage is copied first, because
-// the specification lets the caller reuse its buffers the instant Publish returns and
-// kafka-go is still reading them.
+// in the writer's batch.
+//
+// Every mode copies the message's key, body and headers first. The caller may
+// reuse them the instant Publish returns, and kafka-go can still be holding
+// the record then: under ConfirmNone, on a borrowed writer whose Async is true,
+// and whenever the caller's context or the publisher's Close ends the wait. The
+// buffers are pooled, so the steady state allocates nothing.
 func (s *sink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions) error {
 	if err := s.check(ctx, m, o); err != nil {
 		return err
@@ -140,7 +147,7 @@ func (s *sink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions)
 		return err
 	}
 	buf := s.b.getMsgbuf()
-	if err := s.build(buf, m, o, false); err != nil {
+	if err := s.build(buf, m, o, true); err != nil {
 		buf.discard()
 		return err
 	}
@@ -203,10 +210,9 @@ func (s *sink) barrier(ctx context.Context) error {
 // behind backoff sleeps, so a sink whose Close did not reach the wait held the
 // publisher's Close, and the client's, for every attempt. Ending the wait is
 // all a sink can do: the writer is the backend's and holds other sinks'
-// records, and the batch goes on until the backend's Close cuts it
-// ([Backend.closeClients]). The outcome is ambiguous, as for a caller's own
-// cancellation, and for the same reason the caller's storage may still be
-// read until the batch ends.
+// records, and the batch goes on, from the driver's copy of the message, until
+// the backend's Close cuts it ([Backend.closeClients]). The outcome is
+// ambiguous, as for a caller's own cancellation.
 func (s *sink) bound(ctx context.Context) (context.Context, func()) {
 	pctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(s.life, cancel)
@@ -216,16 +222,9 @@ func (s *sink) bound(ctx context.Context) (context.Context, func()) {
 	}
 }
 
-// publishBuffered is the ConfirmNone path: the message's storage is the
-// driver's own copy, the record goes to the ASYNCHRONOUS writer, and the call
-// returns without waiting for the broker. It waits only for room in that
-// writer ([sink.room]), as PublishAsync and PublishOwned do.
-//
-// The copy is not avoidable and is the price of the mode. The specification says a
-// synchronous Publish may not retain the caller's key, body or header storage
-// after it returns, and kafka-go holds the value until it has been written —
-// so either the call waits (which is what the other modes do) or the bytes are
-// copied. The buffers are pooled, so the steady state allocates nothing.
+// publishBuffered is the ConfirmNone path: the record goes to the ASYNCHRONOUS
+// writer, and the call returns without waiting for the broker. It waits only
+// for room in that writer ([sink.room]), as PublishAsync and PublishOwned do.
 //
 // A receipt cannot be filled: nothing is known about the record yet. The specification
 // makes Receipts a publisher configuration, and a publisher configured with
@@ -357,6 +356,8 @@ func (s *sink) unsent(err error) error {
 // must not do is collapse it: FuzzKafkaGoBatchOutcome scrambles the per-message
 // outcomes and checks that [BatchOutcome] and [BatchSummary] keep them where
 // they belong.
+//
+// Every message is copied first, for the reason [sink.Publish] copies one.
 func (s *sink) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.PublishOptions) error {
 	if len(ms) == 0 {
 		return nil
@@ -387,7 +388,7 @@ func (s *sink) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.Publish
 	for i, m := range ms {
 		buf := s.b.getMsgbuf()
 		bufs = append(bufs, buf)
-		if err := s.build(buf, m, o, false); err != nil {
+		if err := s.build(buf, m, o, true); err != nil {
 			errs[i] = err
 			continue
 		}
@@ -521,11 +522,17 @@ func BatchSummary(errs []error) error {
 
 // PublishAsync admits one message and reports its outcome to done.
 //
-// m and o are borrowed until done runs, which is exactly kafka-go's own
-// contract for a message and its completion, so this path copies nothing and
-// starts no goroutine: the completion IS the callback. The rules hold as
+// It starts no goroutine: the completion IS the callback. The rules hold as
 // written — a non-nil immediate error means done will not run, a nil return
 // means done runs exactly once.
+//
+// m is copied first, for the reason [sink.Publish] copies one. It is borrowed
+// until its callback has run, and that can be before kafka-go is done with the
+// record: closing a publisher runs the callback of every publication still
+// unanswered and gives the messages back, while the writer, which is the
+// backend's, goes on sending the records. The record used to point at the
+// caller's buffers, so a caller that reused them after such a callback had the
+// new bytes stored in place of the ones it had published.
 func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOptions, done func(error)) error {
 	if done == nil {
 		return errNilCallback
@@ -534,7 +541,7 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 		return err
 	}
 	buf := s.b.getMsgbuf()
-	if err := s.build(buf, m, o, false); err != nil {
+	if err := s.build(buf, m, o, true); err != nil {
 		buf.discard()
 		return err
 	}
@@ -554,7 +561,7 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 			s.b.recovered(&s.path)
 			// Only the completion reports a success, and it recorded the
 			// answer first.
-			r.fill()
+			s.fillOpen(r)
 		}
 		s.pending.done(epoch)
 		done(err)
@@ -572,6 +579,26 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 	return nil
 }
 
+// fillOpen copies the broker's answer into the receipt of a PublishAsync's
+// message, unless the sink has closed.
+//
+// Closing a publisher closes the sink first and then gives back every message
+// still unanswered, whose record the writer goes on sending. The answer to such
+// a record used to be written into a receipt the caller had taken for its next
+// publication. An answer that comes once the sink has closed is still reported,
+// and leaves the receipt as it is: nothing here can tell whether the message has
+// gone back yet.
+func (s *sink) fillOpen(r *route) {
+	if r.msg == nil {
+		return
+	}
+	s.answering.Lock()
+	defer s.answering.Unlock()
+	if !s.isClosed() {
+		r.fill()
+	}
+}
+
 // PublishOwned takes ownership of om's message at invocation and releases it
 // exactly once.
 //
@@ -581,6 +608,12 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 // kafka-go has written it. Every path releases — a refusal before the write, a
 // refusal by the broker, a closed sink — and none of them releases while
 // holding a lock.
+//
+// The completion can run while kafka-go's connection is still encoding the
+// record: the attempt's time ran out during the encode. Nothing read from the
+// storage after the release is sent even so, because kafka-go encodes a request
+// whole before it writes any of it, and the connection's write deadline is the
+// attempt's own.
 func (s *sink) PublishOwned(ctx context.Context, om mq.OwnedMessage, o *mq.PublishOptions) error {
 	release := func() {
 		if om.Release != nil {
@@ -662,9 +695,15 @@ func (s *sink) Flush(ctx context.Context) error {
 // a caller who wants it asks for with Shutdown. What it does not do is touch
 // the writers — many sinks share them. It does end the waits of the
 // synchronous publications still waiting on this sink ([sink.bound]).
+//
+// It waits for a receipt a completion is writing, and none is written once it
+// has begun, because the messages are the callers' again when it returns
+// ([sink.fillOpen]).
 func (s *sink) Close() error {
 	s.once.Do(func() {
+		s.answering.Lock()
 		close(s.closed)
+		s.answering.Unlock()
 		s.end()
 		s.b.forget(nil, s)
 		// A failure of a publication nobody waited for is the sink's, and
@@ -745,8 +784,8 @@ func (s *sink) check(ctx context.Context, m *mq.Message, o *mq.PublishOptions) e
 }
 
 // build fills buf's message with what this sink publishes, enveloping the
-// message when the metadata mode says to and copying its storage when own says
-// the record has to outlive the call.
+// message when the metadata mode says to, and copying its storage when own says
+// that the caller can have the message back before the record is written.
 func (s *sink) build(buf *msgbuf, m *mq.Message, o *mq.PublishOptions, own bool) error {
 	wrapped := m
 	if s.meta == metaEnvelope {
@@ -861,14 +900,13 @@ func (s *sink) produceFailed(err error) error {
 // publish side and on the settlement side. Its absence is deliberate: a call site that reverted to the old
 // rule would no longer compile.
 
-// msgbuf is a pooled message, its route and the storage a buffered
-// publication copies into.
+// msgbuf is a pooled message, its route and the storage a publication copies
+// into.
 //
-// It exists and for the allocation budget at the same time. A
-// publication that returns before its record has been written has to own the
-// bytes, and a driver that allocated them per message would allocate three
-// times per publication under ConfirmNone. The buffers are reused, so the
-// steady state allocates nothing.
+// A publication's caller can have its message back before the record has been
+// written, so every record but a PublishOwned's has to own its bytes, and a
+// driver that allocated them per message would allocate three times per
+// publication. The buffers are reused, so the steady state allocates nothing.
 type msgbuf struct {
 	// refs is how many goroutines still need the buffer's storage: the one
 	// that submitted the publication and the writer's completion. The buffer
