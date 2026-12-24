@@ -250,6 +250,15 @@ type Config struct {
 	// Artemis a NACK destroys the message, so `Nack(NackDeadLetter())` is
 	// refused there unless this is set.
 	//
+	// A message this driver cannot decode goes there as well, with one
+	// exception. Classic lets no STOMP consumer settle an AMQP 1.0 publication
+	// that carries a message-id, so an undecodable one stays in the queue
+	// whether this is set or not. With this unset, Artemis has no way to hand
+	// an undecodable message back without destroying it either. Such messages
+	// stay unacknowledged, and once they fill the broker's flow-control window
+	// the consumer receives nothing more and Fetch says so
+	// ([Source.Undecodable]).
+	//
 	// It needs receipts, so Validate refuses it with NoReceipts.
 	DeadLetterTopic string
 

@@ -137,7 +137,7 @@ headline test above would pass for entirely the wrong reason.
 | `Config.Selector` | a JMS message selector per subscription. Native on Classic, **refused** on Artemis, where it is ignored on a fully qualified queue name |
 | `Config.VerifyQueueAddress` | off by default. On Artemis, one management question before the first `SUBSCRIBE` on each connection a source dials, over a short connection of its own (about 7 ms against a local broker), so that a queue another address holds is refused at the attach. Needs the `manage` permission. The reply queue it makes is destroyed by the question, or, when the question is cut short, by the next question to that node or by `Close` when there is room to send it (a `Close` on a connection the client dialled, and that is up, waits for a question still running); the broker never removes its address on its own |
 | `Config.Scheduler` | says the Classic broker's scheduler is on. With it off the broker delivers a message carrying `AMQ_SCHEDULED_DELAY` immediately and passes the header through to the consumer, so `FeatureScheduledPublish` is withdrawn until a deployment says otherwise |
-| `Config.DeadLetterTopic` | a dead-letter route this driver owns, published to and then acknowledged. It is the only route on Artemis |
+| `Config.DeadLetterTopic` | a dead-letter route this driver owns, published to and then acknowledged. It is the only route on Artemis, where a window of messages the consumer cannot decode stops it without one |
 | metadata mode | `MetadataNativeStrict` is free and refuses what a text header cannot carry; the envelope modes cost an encode and carry a binary value and a repeated header key |
 
 ## Allocations

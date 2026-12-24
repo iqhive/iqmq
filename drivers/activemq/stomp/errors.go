@@ -225,6 +225,12 @@ func newErrorMapper() *driverkit.ErrorMapper {
 	stray := []driverkit.Rule{
 		{Match: isStrayErrorFrame, Code: mq.CodeUnavailable, Retryable: true, Ambiguous: true},
 	}
+	// A source whose window is held for good ([Source.keep]). It is FIRST,
+	// because it can carry the text of a dead-letter copy that failed, and a
+	// sentence rule would claim the fetch for that.
+	spent := []driverkit.Rule{
+		{Match: driverkit.MatchIs(errWindowHeld), Code: mq.CodeResourceExhausted},
+	}
 	answered := concat(notFound, auth, shape, library)
 	return &driverkit.ErrorMapper{
 		Driver: DriverName,
@@ -237,7 +243,7 @@ func newErrorMapper() *driverkit.ErrorMapper {
 			// hole `drivers/amqp10`'s table records as the in
 			// a new skin.
 			mq.OpPublish: concat(stray, answered, receipt, unwritten, ambiguous(gone)),
-			mq.OpFetch:   concat(answered, gone, retired),
+			mq.OpFetch:   concat(spent, answered, gone, retired),
 			// An ACK or a NACK is one frame with no answer unless receipts
 			// are on. Under receipts a failure is an UNKNOWN settlement,
 			// which the specification makes permanent; without them the frame either
@@ -448,6 +454,12 @@ var (
 	// not let a STOMP consumer acknowledge or reject ([classicRefuses]).
 	errClassicCannotSettle = errcode.New(errcode.Unsupported,
 		"iqmq/activemq/stomp: ActiveMQ Classic cannot acknowledge or reject this delivery over STOMP: it is an AMQP 1.0 publication with its producer's message-id, or its message-id is not one Classic can parse, and Classic answers an ACK or NACK of it with an ERROR or by closing the connection, without applying it; the delivery is unsettled and a requeue still works; consume such messages with drivers/activemq, or publish them with no Message.ID")
+	// errWindowHeld is a source the broker sends nothing more, because
+	// deliveries nothing can settle hold its whole window ([Source.keep]). It
+	// is not retryable: the window is free again only once the subscription
+	// has gone.
+	errWindowHeld = errcode.New(errcode.ResourceExhausted,
+		"iqmq/activemq/stomp: deliveries nothing can settle hold this source's whole flow-control window, so the broker sends it nothing more; they are unacknowledged, and go back to the queue when the source closes")
 	errNoExtend = errcode.New(errcode.Unsupported,
 		"iqmq/activemq/stomp: STOMP grants no lease, so there is no deadline to extend: a delivery is this subscription's until the subscription goes away")
 	errNoPartition = errcode.New(errcode.Unsupported,

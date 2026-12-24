@@ -144,12 +144,20 @@ func (s *settler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptio
 // "Unexpected ACK received", which go-stomp answers by closing the connection,
 // about 3,600 deliveries in 6 s each. Acknowledgements of other deliveries
 // written after it on that connection were lost as well.
+//
+// Unless it is requeued, the delivery holds its place in the window until the
+// subscription goes, so it is counted there ([Source.keep]).
 func (s *settler) refuseUnsettleable(d *mq.DriverDelivery, op string) error {
 	if d == nil {
 		return nil
 	}
 	if m, ok := d.Ref.(*gostomp.Message); !ok || !classicRefuses(s.src.b.cfg.Broker, m) {
 		return nil
+	}
+	if ref, err := s.src.table.Resolve(d.Token); err == nil {
+		if h, ok := ref.(*held); ok {
+			s.src.keep(h, kept{refused: 1})
+		}
 	}
 	return s.src.b.errs.Map(op, s.src.topic, s.src.sub, errClassicCannotSettle)
 }

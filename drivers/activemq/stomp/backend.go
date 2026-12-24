@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1463,6 +1465,31 @@ func (b *Backend) Ping(ctx context.Context) error {
 		return b.errs.Map(mq.OpOpen, "", "", err)
 	}
 	return nil
+}
+
+// Health is the backend's current state, answered without I/O.
+//
+// It is the client's own connection's, as the dial loop reports it, unless that
+// is Ready and a source's window is held for good ([Source.keep]): then it is
+// Degraded with that source's error, which counts what holds it. The sources
+// are asked here rather than reporting to the dial loop's state, so that no
+// source can clear another's failure, or leave its own behind.
+func (b *Backend) Health() mq.HealthSnapshot {
+	snap := b.BaseBackend.Health()
+	if snap.State != mq.HealthReady {
+		return snap
+	}
+	b.mu.Lock()
+	srcs := slices.Collect(maps.Keys(b.srcs))
+	b.mu.Unlock()
+	for _, s := range srcs {
+		// The same one of several each time, so that polling sees no change
+		// where there is none.
+		if err := s.windowSpent(); err != nil && (snap.Err == nil || err.Error() < snap.Err.Error()) {
+			snap = mq.HealthSnapshot{State: mq.HealthDegraded, Err: err}
+		}
+	}
+	return snap
 }
 
 // Admin is absent deliberately: STOMP has no topology frame, so this backend

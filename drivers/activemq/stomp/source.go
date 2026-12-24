@@ -220,6 +220,10 @@ type Source struct {
 	// left UNACKNOWLEDGED rather than discarded.
 	undecodable atomic.Uint64
 
+	// kept is what the live subscription holds of its window for good. Guarded
+	// by mu.
+	kept kept
+
 	// dl is the dead-letter sink, opened on first use.
 	dlmu sync.Mutex
 	dl   mq.Sink
@@ -1614,12 +1618,7 @@ func (s *Source) deliveryFor(ctx context.Context, conn *gostomp.Conn, m *gostomp
 //
 // It is not handed over and it is not acknowledged: an ACK would destroy it,
 // and the specification makes an undecodable body the caller's to see rather
-// than the driver's to discard. Leaving it unacknowledged was this driver's
-// first answer, and it stalled the consumer: every unacknowledged delivery
-// holds one message of the broker's flow-control window (Classic's
-// `activemq.prefetchSize`, Artemis's consumer window), so `prefetch` of them
-// stopped the subscription for good, and a reconnect redelivered them and
-// stopped it again. So the delivery goes where the settler's own
+// than the driver's to discard. So the delivery goes where the settler's own
 // `Nack(NackDeadLetter())` would send it:
 //
 //   - with Config.DeadLetterTopic set, a copy is published there and the
@@ -1631,9 +1630,19 @@ func (s *Source) deliveryFor(ctx context.Context, conn *gostomp.Conn, m *gostomp
 //     default).
 //
 // Artemis with no topic has no frame that gives a delivery back without
-// destroying it -- a NACK there is an acknowledgement -- so the delivery
-// stays unacknowledged, as does one whose dead-letter copy failed. Both are
-// counted in Undecodable, which is how a deployment sees the window shrink.
+// destroying it -- a NACK there is an acknowledgement -- and Classic has none,
+// with a topic or without, for one it will not settle ([classicRefuses]). Such
+// a delivery stays unacknowledged, as does one whose dead-letter copy failed,
+// and holds its part of the window until the subscription goes. [Source.keep]
+// counts what they hold between them, and says so once it is all of it.
+//
+// One that Classic will not settle is not copied to the topic: the original
+// would stay in the queue, and be copied again at every redelivery. A STOMP
+// client has one other way to take a message out of a queue, an `ack:auto`
+// subscription whose selector names it, and the driver does not use it. No
+// name a selector has is one message's alone. Measured on 6.2.0, such a
+// subscription also took messages this source could decode, one of them in a
+// handler's hands, and lost some when a connection dropped as they came.
 //
 // The copy ends when the source closes. The pump's context never does, and
 // Close waits for the pump, so a broker that never answered the copy held
@@ -1652,45 +1661,52 @@ func (s *Source) deliveryFor(ctx context.Context, conn *gostomp.Conn, m *gostomp
 // way, and holds the pump for no longer than [Backend.room] allows.
 func (s *Source) giveBack(ctx context.Context, h *held, cause error) {
 	s.undecodable.Add(1)
+	ctx, cancel := s.untilClosed(ctx)
+	defer cancel()
+	settle := (*gostomp.Conn).Nack
 	switch {
 	case classicRefuses(s.b.cfg.Broker, h.msg):
-		// Classic applies no ACK or NACK of it
-		// ([settler.refuseUnsettleable]), so it stays unacknowledged, as on
-		// Artemis with no topic. A copy to the topic would be published again
-		// on every redelivery.
+		s.keep(h, kept{immovable: 1})
+		return
 	case s.b.cfg.DeadLetterTopic != "":
-		ctx, cancel := s.untilClosed(ctx)
-		defer cancel()
-		snk, err := s.deadLetterSink(ctx)
-		if err != nil {
+		if err := s.copyOut(ctx, h.msg, "undecodable: "+cause.Error()); err != nil {
+			s.keep(h, kept{undecodable: 1, failed: err})
 			return
 		}
-		// The raw frame body, unlike the settler's copy (deadLetterCopy),
-		// which publishes the decoded message: there is no decoded message
-		// here, which is why this path exists. The sink wraps these bytes
-		// once more under MetadataPortableEnvelope, and that is the point:
-		// the bytes that failed to decode reach the dead-letter topic intact,
-		// inside an envelope a consumer there CAN decode, rather than as a
-		// second copy of the same undecodable frame.
-		out := &mq.Message{Body: h.msg.Body}
-		out.Headers.Add(DeadLetterReasonHeader, []byte("undecodable: "+cause.Error()))
-		out.Headers.Add(DeadLetterAttemptHeader, []byte("0"))
-		if err := snk.Publish(ctx, out, nil); err != nil {
-			return
-		}
-		s.givenBack(s.set.write(ctx, h, (*gostomp.Conn).Ack))
-	case s.b.cfg.Broker == activemq.Classic:
-		s.givenBack(s.set.write(ctx, h, (*gostomp.Conn).Nack))
+		settle = (*gostomp.Conn).Ack
+	case s.b.cfg.Broker != activemq.Classic:
+		s.keep(h, kept{undecodable: 1})
+		return
+	}
+	_, err := s.set.write(ctx, h, settle)
+	if errIsLeaseLost(err) {
+		// Refused because its subscription had gone, which StaleSettlements
+		// counts for every settlement. Any other failure is left to the pump,
+		// which reads the connection's death.
+		s.stale.Add(1)
+	}
+	if err != nil {
+		s.keep(h, kept{undecodable: 1, failed: err})
 	}
 }
 
-// givenBack counts a give-back's settlement that was refused because its
-// subscription had gone, which StaleSettlements counts for every settlement.
-// Any other failure is left to the pump, which reads the connection's death.
-func (s *Source) givenBack(_ *gostomp.Conn, err error) {
-	if errIsLeaseLost(err) {
-		s.stale.Add(1)
+// copyOut publishes m, a message with no decoded form, to
+// Config.DeadLetterTopic, and returns once the broker has it or it failed.
+//
+// It is the raw frame body, unlike the settler's copy (deadLetterCopy), which
+// publishes the decoded message. The sink wraps these bytes once more under
+// MetadataPortableEnvelope, and that is the point: the bytes that failed to
+// decode reach the dead-letter topic intact, inside an envelope a consumer
+// there CAN decode, rather than as a second copy of the same undecodable frame.
+func (s *Source) copyOut(ctx context.Context, m *gostomp.Message, reason string) error {
+	snk, err := s.deadLetterSink(ctx)
+	if err != nil {
+		return err
 	}
+	out := &mq.Message{Body: m.Body}
+	out.Headers.Add(DeadLetterReasonHeader, []byte(reason))
+	out.Headers.Add(DeadLetterAttemptHeader, []byte("0"))
+	return snk.Publish(ctx, out, nil)
 }
 
 // untilClosed is ctx, ended as well when the source closes.
@@ -1814,6 +1830,11 @@ func (s *Source) fetchOnce(ctx context.Context, dst []mq.DriverDelivery) (int, e
 	}
 	if err == nil {
 		return 0, nil
+	}
+	if spent := s.windowSpent(); spent != nil && errors.Is(err, mq.ErrClosed) {
+		// The pump closed the buffer because nothing more will come into it
+		// ([Source.keep]).
+		return 0, spent
 	}
 	// A buffer that was CLOSED while this fetch was parked is a buffer that
 	// was replaced, and any reason for it was already taken above: the
@@ -2405,6 +2426,9 @@ type held struct {
 	conn   *gostomp.Conn
 	subGen uint64
 	gen    uint32
+	// kept says [Source.keep] has counted it, which is once however often its
+	// settlement is refused. Guarded by the source's mu.
+	kept bool
 }
 
 // buffer is the live bounded buffer.
@@ -2489,7 +2513,9 @@ func (s *Source) deadLetterSink(ctx context.Context) (mq.Sink, error) {
 // Undecodable is how many deliveries this source could not map. None of them
 // is discarded: each is dead-lettered where this configuration has a route,
 // and is otherwise left unacknowledged, so it is redelivered when the
-// subscription goes away (see [Source.giveBack]).
+// subscription goes away (see [Source.giveBack]). A redelivered one counts
+// again. Once those left hold the broker's whole window, Fetch returns
+// [mq.CodeResourceExhausted] and [Backend.Health] is degraded.
 func (s *Source) Undecodable() uint64 { return s.undecodable.Load() }
 
 // TokenWaits is how many deliveries waited for a settlement to free a token

@@ -640,28 +640,48 @@ caller cannot tell that 1 from a first delivery's. The AMQP 1.0 arm has a real
 `delivery-count`, and that asymmetry is one of the most important
 measured differences.
 
-**A delivery this driver cannot decode is dead-lettered where the
-configuration has a route, and is never acknowledged in place.** Acknowledging
-it would destroy it, and leaving it unacknowledged held one message of the
-broker's flow-control window per delivery until the consumer stopped. With
-`DeadLetterTopic` set, the driver publishes a copy there and acknowledges the
-original once the copy's receipt arrives. On Classic with no topic it sends a
-`NACK`, which Classic poison-acks onto its own dead-letter strategy
-(`ActiveMQ.DLQ` by default). That `ACK` or `NACK` passes the same staleness
-guard as a caller's settlement, so a requeue that resets the subscription
-during the copy's round trip has it refused and counted in
-`Source.StaleSettlements()`: the reset brings the delivery back and it is
-dead-lettered a second time. It used to go out after the requeue's
-`UNSUBSCRIBE`, naming a delivery the broker had taken back. Artemis with no
-topic has no frame that gives a delivery back without destroying it, so there
-the delivery stays unacknowledged until the subscription goes away; set
-`DeadLetterTopic` on Artemis if your producers can write bodies this consumer
-cannot read. `Source.Undecodable()` counts them all.
-
 **On Classic the consumer queue must exist BEFORE the first publication.** A
 virtual topic copies a publication into the consumer queues that exist *at that
 moment*, so a queue created afterwards gets nothing. `FeatureFanOut` is
 therefore conditional on Classic and native on Artemis.
+
+### Messages the consumer cannot decode
+
+A message this driver cannot decode never reaches your handler, and the driver
+does not acknowledge it where it is, because that would destroy it. What
+happens to it instead depends on the broker and on `DeadLetterTopic`:
+
+| The message | `DeadLetterTopic` set | Not set |
+|---|---|---|
+| any, on Artemis | copied there, then acknowledged | **stays unacknowledged, and a window of them stops the consumer** |
+| one with an identifier of Classic's own, on Classic | copied there, then acknowledged | sent back with a `NACK`, which Classic poison-acks onto its own dead-letter strategy (`ActiveMQ.DLQ` by default) |
+| an AMQP 1.0 publication with a message-id, on Classic | **stays unacknowledged, and a window of them stops the consumer** | the same |
+
+So set `DeadLetterTopic` if a producer can write bodies this consumer cannot
+read. It does not help with the last row, which
+[you have to clear yourself](#a-classic-delivery-of-an-amqp-10-publication). A
+message whose copy fails stays unacknowledged too, so a topic that takes no
+copies stops the consumer like no topic at all.
+
+**A consumer that has stopped says so.** The broker sends nothing more once
+unacknowledged messages fill its flow-control window: `Prefetch` messages on
+Classic, `ConsumerWindow` bytes of `MESSAGE` frames on Artemis. When messages
+that nothing can settle hold all of it, `Receive` and `Run` hand out what came
+before and then return `ResourceExhausted`, which is not retryable, and
+`Client.Health()` is `Degraded` with the same error. The text has how many
+messages hold the window and what to do about them. Both last until the
+subscription ends: the source closes, a requeue resets it, or its connection
+goes. The broker then has every one of those messages back, and gives them to
+the next consumer, which stops as well if it cannot read them. Up to v1.1.6
+such a consumer waited for good, with no error and Health `Ready`.
+
+`Source.Undecodable()` counts every delivery the driver could not decode, and
+counts one that comes back again.
+
+The `ACK` or `NACK` here passes the same staleness guard as a caller's
+settlement. A requeue that resets the subscription while a copy is on its way
+has the `ACK` refused and counted in `Source.StaleSettlements()`, and the
+message comes back and is copied a second time.
 
 ## Ack / nack / extend mapping
 
@@ -696,8 +716,9 @@ STOMP subscriber the whole encoded message as the frame's body, marked
 headers. The driver reads the body out of the data sections, or an amqp-value
 that holds a binary, a string or a null, as the AMQP 1.0 driver would, and keeps
 the headers. A marked body it cannot carry, an amqp-sequence or an amqp-value of
-another type, is undecodable and goes where any undecodable delivery goes (see
-the consume path above). Up to v1.1.4 the encoded message was the body,
+another type, is one of the
+[messages the consumer cannot decode](#messages-the-consumer-cannot-decode). Up
+to v1.1.4 the encoded message was the body,
 measured on 6.2.0 as 33 bytes for a publication of the 9 bytes `from-amqp`, and
 the marker was filtered, so nothing said so. Artemis converts such a message
 itself. `Message.ID` stays empty on such a delivery, as on any delivery here
@@ -722,12 +743,45 @@ after it on that connection lost too. So on Classic an `Ack`, a
 that carries a message-id, or of any delivery whose `message-id` Classic cannot
 parse, are refused with `ErrUnsupported` before any frame, and settle nothing;
 the delivery holds its prefetch slot until a requeue, which writes no `ACK` or
-`NACK`, or the end of the connection gives it back. An undecodable one is left
-unacknowledged rather than copied to `Config.DeadLetterTopic`, which would
-repeat on every redelivery. Such a message can be consumed with the AMQP 1.0
-driver. Published with no `Message.ID`, it carries Classic's own identifier and
-a STOMP consumer settles it as any other. Measured with the image's default
-`native` AMQP transformer. Artemis does not parse the id.
+`NACK`, or the end of the connection gives it back. **`Prefetch` such refusals
+stop the consumer**, whatever `DeadLetterTopic` says, and `Receive`, `Run` and
+Health report it as they do for
+[messages the consumer cannot decode](#messages-the-consumer-cannot-decode).
+With `Prefetch` 1 that is one refused `Ack`, so `Run` can end before the handler
+requeues the delivery, although the requeue would have freed the window. Such a
+message can be consumed with the AMQP 1.0 driver. Published with no
+`Message.ID`, it carries Classic's own identifier and a STOMP consumer settles
+it as any other. Measured with the image's default `native` AMQP transformer.
+Artemis does not parse the id.
+
+**One that the driver cannot decode stays in the queue until you remove it.**
+This affects AMQP 1.0 publications that carry a message-id: those of
+`drivers/activemq` with a `Message.ID`, and those of any other AMQP client that
+sets one. The driver can neither settle such a message nor remove it.
+`DeadLetterTopic` does not help: the driver makes no copy there, because the
+original would come back and be copied again each time. Each one holds a place in
+the window for as long as the subscription lasts, so `Prefetch` of them
+[stop the consumer](#messages-the-consumer-cannot-decode), and the next consumer
+of the queue after it.
+
+To clear them, close the consumer first. While it is open, Classic gives the
+messages it holds to nobody else, and deleting them makes no room for more. Then
+either:
+
+- **Consume the queue over AMQP 1.0.** A consumer made with `drivers/activemq`
+  hands your handler the messages it can decode, and Classic moves the others to
+  its own dead-letter queue (`ActiveMQ.DLQ` by default).
+- **Delete them in Classic's web console.** The console removes the first message
+  in the queue with the message-id you pick, which can be another message where a
+  producer uses an id twice.
+
+Producers that send no message-id avoid the problem. All of this was measured on
+6.2.0.
+
+Classic does not move them out of the way by itself. It counts no delivery
+attempts for a STOMP consumer: a message given back 12 times each by an
+`UNSUBSCRIBE`, a `DISCONNECT` and a dropped socket came back every time and
+never reached `ActiveMQ.DLQ`.
 
 ### What a requeue costs
 
