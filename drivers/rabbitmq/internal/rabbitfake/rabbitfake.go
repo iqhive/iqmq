@@ -237,6 +237,9 @@ type Broker struct {
 	// refuse answers a client's publication to the default exchange with an
 	// exception, or is nil ([Broker.RefusePublications]).
 	refuse func(m amqp.Publishing) *amqp.Error
+	// refuseDeclare answers a client's declaration with an exception, or is nil
+	// ([Broker.RefuseDeclarations]).
+	refuseDeclare func(name string) *amqp.Error
 
 	exchanges map[string]*exchange
 	exOrder   []string

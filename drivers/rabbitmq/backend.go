@@ -218,6 +218,11 @@ type Backend struct {
 	channelRepairs atomic.Uint64
 	declinedCloses atomic.Uint64
 
+	// absences counts the publishers that wait for their exchange ([absence]),
+	// so that a client with thousands of publishers does not look through them
+	// for one each time it opens another.
+	absences atomic.Int32
+
 	// movesAbandoned is [Backend.MovesAbandoned].
 	movesAbandoned atomic.Uint64
 

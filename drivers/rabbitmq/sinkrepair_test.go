@@ -632,8 +632,13 @@ type channelGateDialer struct {
 	closeReleased chan struct{}
 	closeHit      sync.Once
 	closeFreed    sync.Once
+	// asking and declaring are hooks a test runs, on the goroutine that declares,
+	// ahead of each question whether an exchange is there and ahead of each
+	// declaration.
+	asking    atomic.Pointer[func()]
+	declaring atomic.Pointer[func()]
 
-	armed    atomic.Bool
+	armed    atomic.Pointer[func() bool]
 	reached  chan struct{}
 	released chan struct{}
 	hit      sync.Once
@@ -655,7 +660,11 @@ func newChannelGateDialer(t *testing.T, inner client.Dialer) *channelGateDialer 
 	}
 }
 
-func (d *channelGateDialer) arm() { d.armed.Store(true) }
+func (d *channelGateDialer) arm() { d.armWhen(func() bool { return true }) }
+
+// armWhen is [channelGateDialer.arm] for the first channel open at which parks
+// is true.
+func (d *channelGateDialer) armWhen(parks func() bool) { d.armed.Store(&parks) }
 
 func (d *channelGateDialer) release() { d.freed.Do(func() { close(d.released) }) }
 
@@ -729,7 +738,7 @@ func (c *channelGateConn) Channel() (client.Channel, error) {
 		c.d.refuse.Add(-1)
 		return nil, errRefusedChannel
 	}
-	if c.d.armed.CompareAndSwap(true, false) {
+	if parks := c.d.armed.Load(); parks != nil && (*parks)() && c.d.armed.CompareAndSwap(parks, nil) {
 		c.d.hit.Do(func() { close(c.d.reached) })
 		select {
 		case <-c.d.released:
@@ -746,6 +755,32 @@ func (c *channelGateConn) Channel() (client.Channel, error) {
 type channelGateChannel struct {
 	client.Channel
 	d *channelGateDialer
+}
+
+func runHook(hook *atomic.Pointer[func()]) {
+	if f := hook.Load(); f != nil {
+		(*f)()
+	}
+}
+
+func (ch *channelGateChannel) ExchangeDeclarePassive(name, kind string, durable, autoDelete, internal, noWait bool, args amqp.Table) error {
+	runHook(&ch.d.asking)
+	return ch.Channel.ExchangeDeclarePassive(name, kind, durable, autoDelete, internal, noWait, args)
+}
+
+func (ch *channelGateChannel) ExchangeDeclare(name, kind string, durable, autoDelete, internal, noWait bool, args amqp.Table) error {
+	runHook(&ch.d.declaring)
+	return ch.Channel.ExchangeDeclare(name, kind, durable, autoDelete, internal, noWait, args)
+}
+
+func (ch *channelGateChannel) QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error) {
+	runHook(&ch.d.declaring)
+	return ch.Channel.QueueDeclare(name, durable, autoDelete, exclusive, noWait, args)
+}
+
+func (ch *channelGateChannel) QueueBind(name, key, exchange string, noWait bool, args amqp.Table) error {
+	runHook(&ch.d.declaring)
+	return ch.Channel.QueueBind(name, key, exchange, noWait, args)
 }
 
 func (ch *channelGateChannel) Close() error {

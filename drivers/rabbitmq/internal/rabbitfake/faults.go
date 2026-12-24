@@ -275,6 +275,19 @@ func (b *Broker) RefusePublications(refuse func(m amqp.Publishing) *amqp.Error) 
 	b.refuse = refuse
 }
 
+// RefuseDeclarations has the broker ask refuse about every exchange and queue a
+// client declares, by name, and answer with the exception refuse returns. A nil
+// refuse stops it. refuse runs under the broker's lock and must not call the
+// broker. A passive declaration is answered as ever: a user with no configure
+// permission can still ask, and gets for the other
+//
+//	403 ACCESS_REFUSED - access to queue 'orders' in vhost '/' refused for user 'reader'
+func (b *Broker) RefuseDeclarations(refuse func(name string) *amqp.Error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.refuseDeclare = refuse
+}
+
 // HoldNextPublish makes the next `PublishWithContext` on this channel block
 // until the returned function is called.
 //

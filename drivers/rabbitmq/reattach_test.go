@@ -1437,18 +1437,18 @@ func TestCriticalADeclarationRefusedOnceIsReplayedAgainByTheNextReconnection(t *
 	for _, tc := range []struct {
 		name string
 		// refused is which of the replay's declarations is refused, counted
-		// from one: the consumer's exchange, queue and binding, in that order.
+		// from one: the consumer's queue, exchange and binding, in that order.
 		refused int
 		// lose is what the operator deletes during the second outage.
 		lose func(t *testing.T, admin mq.Admin)
 	}{
-		{name: "the exchange", refused: 1, lose: func(t *testing.T, admin mq.Admin) {
+		{name: "the exchange", refused: 2, lose: func(t *testing.T, admin mq.Admin) {
 			t.Helper()
 			if err := admin.DeleteTopic(t.Context(), "orders"); err != nil {
 				t.Fatalf("deleting the topic during the second outage: %v", err)
 			}
 		}},
-		{name: "the queue", refused: 2, lose: func(t *testing.T, admin mq.Admin) {
+		{name: "the queue", refused: 1, lose: func(t *testing.T, admin mq.Admin) {
 			t.Helper()
 			if err := admin.DeleteSubscription(t.Context(), "orders", "workers"); err != nil {
 				t.Fatalf("deleting the subscription during the second outage: %v", err)

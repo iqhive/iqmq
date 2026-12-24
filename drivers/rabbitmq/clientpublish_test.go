@@ -1,6 +1,7 @@
 package rabbitmq_test
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -18,7 +19,12 @@ type operator interface {
 	ExchangeDeclare(name, kind string, durable, autoDelete, internal, noWait bool, args amqp.Table) error
 	ExchangeDelete(name string, ifUnused, noWait bool) error
 	QueueDeclare(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
+	QueueDeclarePassive(name string, durable, autoDelete, exclusive, noWait bool, args amqp.Table) (amqp.Queue, error)
 	QueueBind(name, key, exchange string, noWait bool, args amqp.Table) error
+	QueueDelete(name string, ifUnused, ifEmpty, noWait bool) (int, error)
+	ConsumeWithContext(ctx context.Context, queue, consumer string, autoAck, exclusive, noLocal, noWait bool, args amqp.Table) (<-chan amqp.Delivery, error)
+	Cancel(consumer string, noWait bool) error
+	Reject(tag uint64, requeue bool) error
 }
 
 // operatorOn is an operator's channel on the fake.
@@ -51,11 +57,11 @@ func provision(t *testing.T, op operator, exchange string) {
 	}
 }
 
-// clientPublishRecovers takes away the exchange of a topic Client.Publish keeps
-// a publisher for, waits until that publisher has finished, and has the
-// operator provision the topic again. lose ends with the exchange gone and the
-// client on a live connection, and returns the operator's channel.
-func clientPublishRecovers(t *testing.T, cl *mq.Client, op operator, exchange string, lose func() operator) {
+// clientPublishReplaces finishes the publisher Client.Publish keeps for a topic:
+// somebody declares the topic's exchange again with another type, and the
+// client reconnects, where the broker refuses it that exchange. Then the
+// operator puts the exchange right. reconnect returns the operator's channel.
+func clientPublishReplaces(t *testing.T, cl *mq.Client, op operator, exchange string, reconnect func() operator) {
 	t.Helper()
 	if _, old := rootModuleBefore(t, "v1.1.7"); old {
 		t.Skip("Client.Publish replaces a publisher that has finished from iqmq v1.1.7")
@@ -65,107 +71,70 @@ func clientPublishRecovers(t *testing.T, cl *mq.Client, op operator, exchange st
 		defer cancel()
 		return cl.Publish(ctx, "orders", &mq.Message{Body: []byte(body)})
 	}
-	provision(t, op, exchange)
 	if err := publish("before"); err != nil {
 		t.Fatalf("publishing: %v", err)
 	}
-	op = lose()
-	waitFor(t, 10*time.Second, func() bool {
+	if err := op.ExchangeDelete(exchange, false, false); err != nil {
+		t.Fatalf("deleting the exchange: %v", err)
+	}
+	if err := op.ExchangeDeclare(exchange, amqp.ExchangeFanout, true, false, false, false, nil); err != nil {
+		t.Fatalf("declaring the exchange again with another type: %v", err)
+	}
+	op = reconnect()
+	waitFor(t, 30*time.Second, func() bool {
 		snap := cl.Health()
 		return snap.State == mq.HealthDegraded && snap.Err != nil && contains(snap.Err.Error(), "re-attach attempt failed")
 	})
 	if err := publish("finished"); mq.CodeOf(err) != mq.CodeUnavailable || mq.IsRetryable(err) {
-		t.Fatalf("the publisher whose repair failed reported %v, want Unavailable and not retryable", err)
+		t.Fatalf("the publisher the broker refused reported %v, want Unavailable and not retryable", err)
 	}
-	if err := publish("missing"); mq.CodeOf(err) != mq.CodeNotFound {
-		t.Fatalf("publishing while the exchange is missing = %v, want the broker's NotFound", err)
+	if err := publish("refused"); mq.CodeOf(err) != mq.CodeConflict {
+		t.Fatalf("publishing while the exchange has another type = %v, want the broker's Conflict", err)
+	}
+	if err := op.ExchangeDelete(exchange, false, false); err != nil {
+		t.Fatalf("deleting the exchange of another type: %v", err)
 	}
 	provision(t, op, exchange)
-	var last error
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if last = publish("after"); last == nil {
+		err := publish("after")
+		if err == nil {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("Client.Publish still refuses the topic 5 s after its exchange came back: %v", last)
+			t.Fatalf("Client.Publish still refuses the topic 5 s after its exchange was put right: %v", err)
 		}
 	}
 	waitFor(t, 5*time.Second, func() bool { return cl.Health().State == mq.HealthReady })
 }
 
-// TestClientPublishRecoversOnceADeletedExchangeIsBack deletes an exchange under
-// the publisher Client.Publish keeps for its topic, and makes it again.
+// TestClientPublishReplacesAPublisherTheBrokerRefused changes the type of an
+// exchange under the publisher Client.Publish keeps for its topic, and changes
+// it back.
 //
-// The publisher's one repair fails while the exchange is missing, and nothing
+// The broker refuses that publisher at the next reconnection, and nothing
 // attaches it again while the connection lasts. Its refusal says to close it
 // and open another, and a caller of Client.Publish has nothing to close, so
 // every message to the topic was refused until the client was closed, with
-// Health Degraded, however long the exchange had been back.
-func TestClientPublishRecoversOnceADeletedExchangeIsBack(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		lose func(*testing.T, *rabbitfake.Broker, *mq.Client)
-	}{
-		{"deleted under a publication", func(t *testing.T, _ *rabbitfake.Broker, cl *mq.Client) {
-			if err := cl.Publish(t.Context(), "orders", &mq.Message{Body: []byte("into nothing")}); err == nil {
-				t.Fatal("a publication to a deleted exchange succeeded")
-			}
-		}},
-		{"missing at a reconnection", func(_ *testing.T, broker *rabbitfake.Broker, _ *mq.Client) {
-			broker.Connection(0).CloseWith(&amqp.Error{Code: amqp.ConnectionForced, Reason: "the node restarted", Server: true})
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			broker, cl := openFake(t, nil)
-			op := operatorOn(t, broker)
-			clientPublishRecovers(t, cl, op, "orders", func() operator {
-				if err := op.ExchangeDelete("orders", false, false); err != nil {
-					t.Fatalf("deleting the exchange: %v", err)
-				}
-				tc.lose(t, broker, cl)
-				return op
-			})
-		})
-	}
+// Health Degraded, however long the exchange had been right again.
+func TestClientPublishReplacesAPublisherTheBrokerRefused(t *testing.T) {
+	broker, cl := openFake(t, declaring)
+	conn, op := broker.LastConnection(), operatorOn(t, broker)
+	clientPublishReplaces(t, cl, op, "orders", func() operator {
+		loseConnection(t, broker, cl, conn, func() {})
+		return op
+	})
 }
 
-// TestClientPublishRecoversOnceADeletedExchangeIsBackOnABroker is
-// TestClientPublishRecoversOnceADeletedExchangeIsBack on RabbitMQ.
-func TestClientPublishRecoversOnceADeletedExchangeIsBackOnABroker(t *testing.T) {
-	for _, reconnect := range []bool{false, true} {
-		name := "deleted under a publication"
-		if reconnect {
-			name = "missing at a reconnection"
-		}
-		t.Run(name, func(t *testing.T) {
-			cfg := brokerConfig(t)
-			cfg.Declare = false
-			container := os.Getenv("IQMQ_RABBITMQ_CONTAINER")
-			if reconnect && container == "" {
-				t.Skip("set IQMQ_RABBITMQ_CONTAINER to the broker's docker container, to close its connections with rabbitmqctl")
-			}
-			exchange := cfg.Prefix + "orders"
-			t.Cleanup(func() {
-				ch := rawChannel(t, cfg)
-				_, _ = ch.QueueDelete(exchange+".all", false, false, false)
-				_ = ch.ExchangeDelete(exchange, false, false)
-			})
-			cl := openBroker(t, cfg)
-			t.Cleanup(func() { _ = cl.Close() })
-			op := operator(rawChannel(t, cfg))
-			clientPublishRecovers(t, cl, op, exchange, func() operator {
-				if err := op.ExchangeDelete(exchange, false, false); err != nil {
-					t.Fatalf("deleting the exchange: %v", err)
-				}
-				if reconnect {
-					rabbitmqctl(t, container, "close_all_connections", "a test closing every connection")
-					return rawChannel(t, cfg)
-				}
-				if err := cl.Publish(t.Context(), "orders", &mq.Message{Body: []byte("into nothing")}); err == nil {
-					t.Fatal("a publication to a deleted exchange succeeded")
-				}
-				return op
-			})
-		})
+// TestClientPublishReplacesAPublisherTheBrokerRefusedOnABroker is
+// TestClientPublishReplacesAPublisherTheBrokerRefused on RabbitMQ.
+func TestClientPublishReplacesAPublisherTheBrokerRefusedOnABroker(t *testing.T) {
+	container := os.Getenv("IQMQ_RABBITMQ_CONTAINER")
+	if container == "" {
+		t.Skip("set IQMQ_RABBITMQ_CONTAINER to the broker's docker container, to close its connections with rabbitmqctl")
 	}
+	cl, op, cfg := openWithOperator(t, []string{"orders.all"}, []string{"orders"})
+	clientPublishReplaces(t, cl, op, cfg.Prefix+"orders", func() operator {
+		rabbitmqctl(t, container, "close_all_connections", "a test closing every connection")
+		return rawChannel(t, cfg)
+	})
 }

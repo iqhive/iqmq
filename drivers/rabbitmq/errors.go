@@ -290,7 +290,7 @@ var (
 	// refusals in two seconds with the broker healthy, reached on a real
 	// broker by the driver page's own example (publish to a deleted exchange
 	// -> 404 -> the repair's declaration fails). That state has its own
-	// refusal below.
+	// refusal below, and so has the example since, [errExchangeDeleted].
 	errDetached = &mq.OpError{
 		Driver: DriverName, Operation: mq.OpPublish,
 		Code: mq.CodeUnavailable, Retryable: true,
@@ -311,6 +311,20 @@ var (
 	// the original defect told a caller to spin for ever.
 	errRepairFailed = errcode.New(errcode.Unavailable,
 		"iqmq/rabbitmq: this publisher's channel closed and the driver's one re-attach attempt failed; nothing will attach another until the connection is replaced, so close this publisher and open a new one, as Client.Publish does with its own")
+	// errExchangeDeleted is a publisher whose topic's exchange is missing
+	// ([absence]), on a client that may declare it and does not: what went with
+	// it is not this client's alone to put back. errExchangeUnprovisioned is
+	// the same with Config.Declare off. Neither is Retryable, because a retry
+	// meets the same answer until somebody acts, and neither publisher has to be
+	// closed: it goes on by itself.
+	errExchangeDeleted = errcode.New(errcode.NotFound,
+		"iqmq/rabbitmq: the topic's exchange was deleted, and its bindings with it; open the consumers again or call EnsureSubscription for each subscription (EnsureTopic is for a topic that has none)")
+	errExchangeUnprovisioned = errcode.New(errcode.NotFound,
+		"iqmq/rabbitmq: the topic's exchange was deleted, and its bindings with it; create it and bind every subscription's queue to it again, which this client may not do (Config.Declare is off)")
+	// errExchangeUnbound is why a publisher that has found its exchange there
+	// again does not go on yet ([Backend.findExchange]).
+	errExchangeUnbound = errcode.New(errcode.Unavailable,
+		"iqmq/rabbitmq: the exchange is there again, and this client is still binding its subscriptions to it")
 	// errRedialsSpent is a client whose dial loop stopped at
 	// Config.MaxReconnects. Nothing restarts it, so nothing will attach a
 	// channel to any handle again, and the only advice that can work is a new

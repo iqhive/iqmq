@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
 
@@ -388,10 +389,23 @@ type requester struct {
 	seq     uint64
 	// turn is the turn to publish a request on ch. Taken before mu.
 	turn turn
-	// routed holds the topics whose exchange [requester.routable] has found
-	// since ch was opened. It is emptied with ch, so that a topic whose
-	// exchange went away, and took ch with it, is asked about again.
-	routed map[string]struct{}
+	// routed holds the exchanges [requester.routable] has let requests through
+	// to since ch was opened. It is emptied with ch.
+	routed map[string]bool
+	// doubts holds the exchanges a request may have found deleted.
+	doubts map[string]*doubt
+}
+
+// doubt is an exchange that no request goes to before the broker has said that
+// it is there: the broker closed the reply channel over a missing exchange, and
+// requests on it had gone to this one.
+type doubt struct {
+	// missing is the broker's last answer, that the exchange is not there, and
+	// nil before the first. It stands until next, and wait is how long the one
+	// after it will.
+	missing error
+	next    time.Time
+	wait    time.Duration
 }
 
 // RequestNative sends m to topic and waits for the reply, over direct
@@ -437,7 +451,10 @@ func (b *Backend) requesterFor(ctx context.Context) (*requester, error) {
 // endpoint is the backend's reply endpoint, started or not.
 func (b *Backend) endpoint() *requester {
 	b.rqOnce.Do(func() {
-		b.rq = &requester{b: b, turn: newTurn(), waiting: map[string]chan *mq.Message{}, routed: map[string]struct{}{}}
+		b.rq = &requester{
+			b: b, turn: newTurn(), waiting: map[string]chan *mq.Message{},
+			routed: map[string]bool{}, doubts: map[string]*doubt{},
+		}
 	})
 	return b.rq
 }
@@ -472,6 +489,8 @@ func (r *requester) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	lost := make(chan *amqp.Error, 1)
+	ch.NotifyClose(lost)
 	// `no-ack` is mandatory: the broker refuses a consumer on the direct
 	// reply-to pseudo-queue that asks for explicit settlement, because there
 	// is no queue to hold an unacknowledged reply in. A reply is therefore
@@ -499,7 +518,7 @@ func (r *requester) start(ctx context.Context) error {
 	r.ch, r.chConn, r.started = ch, cn, true
 	r.b.wg.Add(1)
 	r.mu.Unlock()
-	go r.pump(ch, replies)
+	go r.pump(ch, replies, lost)
 	return nil
 }
 
@@ -515,7 +534,10 @@ func (r *requester) start(ctx context.Context) error {
 // could match no request, so the unwrapping takes nothing away that worked,
 // and it trusts the body no more than the native path trusts a correlation
 // ID: whoever can publish a reply can set either.
-func (r *requester) pump(ch client.ChannelAlias, replies <-chan amqp.Delivery) {
+//
+// lost is the channel's close notification, which the library sends before it
+// closes replies.
+func (r *requester) pump(ch client.ChannelAlias, replies <-chan amqp.Delivery, lost <-chan *amqp.Error) {
 	defer r.b.wg.Done()
 	var (
 		msg    mq.Message
@@ -530,6 +552,13 @@ func (r *requester) pump(ch client.ChannelAlias, replies <-chan amqp.Delivery) {
 		select {
 		case d, ok := <-replies:
 			if !ok {
+				select {
+				case cause := <-lost:
+					if cause != nil && cause.Code == amqp.NotFound {
+						r.unrouted(ch)
+					}
+				default:
+				}
 				r.stop(ch)
 				return
 			}
@@ -574,6 +603,41 @@ func (r *requester) deliver(id string, m *mq.Message) {
 	select {
 	case wait <- m:
 	default:
+	}
+}
+
+// unrouted answers a 404 on ch, the reply channel: one of the exchanges the
+// requests on it went to was deleted, and the broker's error names it only in
+// its text. So each of them is asked for before the next request to it. That
+// request used to go by the ledger, and every one to the deleted exchange closed
+// the reply channel under all the others until the connection was replaced.
+func (r *requester) unrouted(ch client.ChannelAlias) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ch != ch {
+		return
+	}
+	for exchange := range r.routed {
+		r.doubts[exchange] = &doubt{wait: askWait}
+	}
+}
+
+// believe drops the doubt about exchange, which this client has found there or
+// declared.
+func (r *requester) believe(exchange string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.doubts, exchange)
+}
+
+// askAgain has the next request to each exchange in doubt ask for it, as a
+// reconnection has declared the client's topology. No answer from before that
+// stands, one still on its way included.
+func (r *requester) askAgain() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for exchange := range r.doubts {
+		r.doubts[exchange] = &doubt{wait: askWait}
 	}
 }
 
@@ -632,37 +696,119 @@ func (r *requester) stop(only client.ChannelAlias) {
 // answered, failed as if the endpoint had gone, and the bad request was not
 // told NotFound (TestARequestToAMissingTopicFailsAlone). So the first request
 // to each topic asks first, on a channel of its own, as a publisher's attach
-// does ([Backend.ensure]): with Config.Declare it declares the exchange, and
-// without it asserts it. The answer holds until the reply channel is
-// replaced, so a request costs nothing more after the first; an exchange
-// deleted after that still closes the reply channel once, and the next request
-// asks again.
+// does ([Backend.publishable]). The answer holds until the reply channel is
+// replaced, so a request costs nothing more after the first.
+//
+// An exchange deleted after that still closes the reply channel, once. From
+// then on a request to it follows the publisher's rule: it asks for the
+// exchange and never declares it, because a requester has no binding of its own
+// to bring back, and with the exchange there again but bound to nothing the
+// broker would confirm everybody's publications to it. While the exchange is
+// missing, the requests are refused as NotFound, and one of them asks again
+// after each of the waits a publisher keeps to, and none during an alarm.
 func (r *requester) routable(ctx context.Context, topic string, n rabbit.Names) error {
+	for {
+		d, ask, refusal := r.consider(n.Exchange)
+		if !ask {
+			return refusal
+		}
+		err := r.ask(ctx, topic, n, d != nil)
+		if stands, refusal := r.answered(topic, n.Exchange, d, err); stands {
+			return refusal
+		}
+	}
+}
+
+// consider reports whether a request to exchange has to ask the broker for it
+// first, and the doubt it asks in. One that does not goes through, or gets the
+// broker's last answer as refusal.
+func (r *requester) consider(exchange string) (d *doubt, ask bool, refusal error) {
 	r.mu.Lock()
-	_, ok := r.routed[topic]
-	r.mu.Unlock()
-	if ok {
+	defer r.mu.Unlock()
+	if r.routed[exchange] {
+		return nil, false, nil
+	}
+	d = r.doubts[exchange]
+	if d == nil || d.missing == nil {
+		return d, true, nil
+	}
+	now := r.b.clock.Now()
+	if now.Before(d.next) || r.b.blocked.Load() {
+		return d, false, d.missing
+	}
+	// The requests made until this one has its answer get the last.
+	d.next = now.Add(d.wait)
+	return d, true, nil
+}
+
+// ask makes sure that the exchange a request to topic goes to is there, and in
+// doubt it only asks whether it is.
+func (r *requester) ask(ctx context.Context, topic string, n rabbit.Names, inDoubt bool) error {
+	why := opening
+	if inDoubt {
+		why = asking
+	}
+	if !inDoubt && r.b.cfg.Declare && r.b.topo.known(decl{kind: declExchange, name: n.Exchange}) {
 		return nil
 	}
-	if !r.b.cfg.Declare || !r.b.topo.known(decl{kind: declExchange, name: n.Exchange}) {
-		dch, err := r.b.channelOnWithin(ctx, r.b.conn())
-		if err != nil {
-			return err
-		}
-		if err := r.b.ensure(ctx, dch, n, false); err != nil {
-			_ = dch.Close()
-			return err
-		}
-		if err := dch.Close(); err != nil {
-			return r.b.errs.Map(mq.OpOpen, topic, "", err)
-		}
+	// A channel opened during an alarm waits for the alarm to clear, long
+	// after the request that opened it has given up.
+	if err := r.b.takeToPublish(ctx, newTurn(), topic, nil, nil); err != nil {
+		return err
 	}
-	r.mu.Lock()
-	if r.started {
-		r.routed[topic] = struct{}{}
+	ch, err := r.b.channelOnWithin(ctx, r.b.conn())
+	if err != nil {
+		return err
 	}
-	r.mu.Unlock()
+	if err := r.b.publishable(ctx, ch, n, why); err != nil {
+		_ = ch.Close()
+		return err
+	}
+	if err := ch.Close(); err != nil {
+		return r.b.errs.Map(mq.OpOpen, topic, "", err)
+	}
 	return nil
+}
+
+// answered records err, what came of asking for exchange in the doubt d, and
+// returns the refusal for the request that asked. The answer does not stand if
+// the doubt has been raised or dropped meanwhile: it may be from before the
+// exchange was deleted, or from before this client had it back.
+func (r *requester) answered(topic, exchange string, d *doubt, err error) (stands bool, refusal error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.doubts[exchange] != d {
+		return false, nil
+	}
+	if err == nil {
+		delete(r.doubts, exchange)
+		if r.started {
+			r.routed[exchange] = true
+		}
+		return true, nil
+	}
+	if code, _ := ReplyCode(err); code != amqp.NotFound {
+		if d != nil {
+			d.next = time.Time{}
+		}
+		return true, err
+	}
+	r.b.topo.gone(decl{kind: declExchange, name: exchange})
+	if d == nil {
+		if !r.b.cfg.Declare {
+			// Nobody may ever have made it.
+			return true, err
+		}
+		d = &doubt{wait: askWait}
+		r.doubts[exchange] = d
+	}
+	d.missing = &mq.OpError{
+		Driver: DriverName, Operation: mq.OpPublish, Topic: topic,
+		Code: mq.CodeNotFound, Retryable: false, Err: r.b.missingReason(err),
+	}
+	d.next = r.b.clock.Now().Add(d.wait)
+	d.wait = min(2*d.wait, askWaitMax)
+	return true, d.missing
 }
 
 // request publishes one request and waits for its reply.
@@ -671,23 +817,33 @@ func (r *requester) request(ctx context.Context, topic string, m *mq.Message) (*
 	if err != nil {
 		return nil, err
 	}
-	if !IsReplyAddress(topic) {
-		// A reply address is on the default exchange, which always exists.
-		n, err := r.b.names(topic, "")
-		if err != nil {
-			return nil, err
-		}
-		if err := r.routable(ctx, topic, n); err != nil {
+	var n rabbit.Names
+	if rt.exchange != "" {
+		if n, err = r.b.names(topic, ""); err != nil {
 			return nil, err
 		}
 	}
-
-	if err := r.b.takeToPublish(ctx, r.turn, topic, nil, nil); err != nil {
-		return nil, err
+	for {
+		// A reply address is on the default exchange, which always exists.
+		if rt.exchange != "" {
+			if err := r.routable(ctx, topic, n); err != nil {
+				return nil, err
+			}
+		}
+		if err := r.b.takeToPublish(ctx, r.turn, topic, nil, nil); err != nil {
+			return nil, err
+		}
+		r.mu.Lock()
+		if rt.exchange == "" || r.ch == nil || r.routed[rt.exchange] {
+			break
+		}
+		// The reply channel was replaced while this waited, perhaps because
+		// of the exchange it goes to.
+		r.mu.Unlock()
+		r.turn.give()
 	}
 	written := sync.OnceFunc(r.turn.give)
 	defer written()
-	r.mu.Lock()
 	r.seq++
 	id := "rr-" + strconv.FormatUint(r.seq, 36)
 	wait := make(chan *mq.Message, 1)

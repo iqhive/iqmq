@@ -297,6 +297,9 @@ func (b *Broker) declareExchange(
 		return newError(amqp.AccessRefused,
 			"ACCESS_REFUSED - operation not permitted on the reserved prefix '"+rabbit.ReservedPrefix+"'")
 	}
+	if err := b.refusedLocked(name); err != nil {
+		return err
+	}
 	if err := b.checkExchangeKind(kind); err != nil {
 		return err
 	}
@@ -333,6 +336,15 @@ func (b *Broker) declareExchange(
 	}
 	b.exOrder = append(b.exOrder, name)
 	return nil
+}
+
+// refusedLocked is what a test has the broker answer a declaration of name with
+// ([Broker.RefuseDeclarations]), or nil.
+func (b *Broker) refusedLocked(name string) *amqp.Error {
+	if b.refuseDeclare == nil {
+		return nil
+	}
+	return b.refuseDeclare(name)
 }
 
 // checkExchangeKind refuses an exchange type this broker does not have.
@@ -430,6 +442,9 @@ func (b *Broker) declareQueue(
 		}
 		q.lastUse = b.nowLocked()
 		return amqp.Queue{Name: q.name, Messages: len(q.ready), Consumers: len(q.consumers)}, nil
+	}
+	if err := b.refusedLocked(name); err != nil {
+		return amqp.Queue{}, err
 	}
 	if strings.HasPrefix(name, rabbit.ReservedPrefix) && q == nil {
 		// The generated names are under the reserved prefix too, and this

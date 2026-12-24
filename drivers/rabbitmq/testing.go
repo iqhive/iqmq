@@ -846,7 +846,7 @@ func (b *Backend) WaitingRequestsForTest() int {
 }
 
 // RepairInFlightForTest runs fn while the client's one publisher is marked as
-// having a repair in flight, which is the state [sink.detachedError] tells
+// having a repair in flight, which is the state [sink.detachedErrorLocked] tells
 // "a channel is coming" from "no channel is coming" by.
 //
 // It exists because that state is DERIVED rather than stored: there is no

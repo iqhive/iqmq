@@ -1077,9 +1077,9 @@ func TestCriticalReconnectIsNotRestoredMidReplay(t *testing.T) {
 	// up to `step` has been applied, because the replay issues them one at a
 	// time from one goroutine and the one that is parked is the next.
 	//
-	// The first declaration is an EXCHANGE (`x:orders`), so the step count
-	// matters and is not one: the recorded flake saw the broker holding
-	// `[orders.workers.dlq]`, which is this replay's third declaration.
+	// The first declaration is an EXCHANGE (`x:orders.workers.dlx`), so the
+	// step count matters and is not one: the recorded flake saw the broker
+	// holding `[orders.workers.dlq]`, which is this replay's second declaration.
 	waitFor(t, 10*time.Second, func() bool { return gate.Parked() == 1 })
 	var held []string
 	for step := 1; step < len(declared); step++ {

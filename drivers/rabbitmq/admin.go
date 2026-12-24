@@ -34,7 +34,8 @@ type admin Backend
 // backend is the admin's own backend, for the methods that read it.
 func (a *admin) backend() *Backend { return (*Backend)(a) }
 
-// EnsureTopic declares a topic's exchange.
+// EnsureTopic declares a topic's exchange, again if it was deleted since this
+// client declared it.
 func (a *admin) EnsureTopic(ctx context.Context, spec mq.TopicSpec) error {
 	b := a.backend()
 	if !b.cfg.Declare {
@@ -50,7 +51,7 @@ func (a *admin) EnsureTopic(ctx context.Context, spec mq.TopicSpec) error {
 }
 
 // EnsureSubscription declares a subscription's queue, its binding and its
-// dead-letter route.
+// dead-letter route, again for what was deleted since this client declared it.
 func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec) error {
 	b := a.backend()
 	if !b.cfg.Declare {

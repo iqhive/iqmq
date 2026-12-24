@@ -75,7 +75,9 @@ func (b *Backend) Health() mq.HealthSnapshot {
 // is merely between channels, because the two are different news: the first
 // will not mend itself and the caller has to close the handle and open
 // another, the second is in hand. Both are looked for in one pass, and the
-// failure wins.
+// failure wins. A publisher whose exchange is missing counts with the first:
+// it mends itself, but only once somebody has put the topology back
+// ([absence]).
 func (b *Backend) detachedHandle() error {
 	sinks, srcs := b.children()
 	var detached error

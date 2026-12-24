@@ -2,6 +2,7 @@ package rabbitmq
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -73,11 +74,27 @@ func (d decl) id() string {
 type topology struct {
 	mu    sync.Mutex
 	order []decl
-	seen  map[string]struct{}
+	// made has true for what is made, and false for an exchange or queue that
+	// was found deleted since ([topology.gone]). It has neither for what the
+	// broker refused in a replay, nor for a binding that was deleted with its
+	// exchange or queue.
+	made map[string]bool
+	// binding has the exchanges that this client is putting back, or a queue
+	// bound to them ([Backend.declare]).
+	binding map[string]*restoration
+}
+
+// restoration counts the calls that are putting an exchange back with this
+// client's bindings, and done is closed by the last of them.
+type restoration struct {
+	calls int
+	done  chan struct{}
 }
 
 // newTopology returns an empty ledger.
-func newTopology() *topology { return &topology{seen: map[string]struct{}{}} }
+func newTopology() *topology {
+	return &topology{made: map[string]bool{}, binding: map[string]*restoration{}}
+}
 
 // record adds a declaration to the ledger, unless it is already there, and
 // marks it made. One the broker refused (see [topology.refused]) keeps its
@@ -86,10 +103,10 @@ func (t *topology) record(d decl) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	id := d.id()
-	if _, dup := t.seen[id]; dup {
+	if t.made[id] {
 		return
 	}
-	t.seen[id] = struct{}{}
+	t.made[id] = true
 	for i := range t.order {
 		if t.order[i].id() == id {
 			return
@@ -100,19 +117,107 @@ func (t *topology) record(d decl) {
 
 // refused marks a declaration the broker refused in a replay as not made, so
 // that [topology.known] stops vouching for it and the next ensure declares it
-// again. It stays in the order, so the next replay declares it again too.
+// again. It stays in the order, so the next replay declares it again too. What
+// was found deleted stays so: the broker may have refused it because somebody
+// has put another in its place.
 func (t *topology) refused(d decl) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	delete(t.seen, d.id())
+	if t.made[d.id()] {
+		delete(t.made, d.id())
+	}
+}
+
+// gone marks an exchange or queue that somebody has deleted at the broker as
+// deleted, and the bindings the broker deleted with it as not made, so that the
+// next ensure brings them back. They keep their place in the order.
+func (t *topology) gone(d decl) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, e := range t.order {
+		if e.id() == d.id() {
+			t.made[e.id()] = false
+		}
+		if boundTo(e, d) {
+			delete(t.made, e.id())
+		}
+	}
+}
+
+// unbound is the bindings to an exchange that this client declared and that are
+// no longer made, in the order it declared them.
+func (t *topology) unbound(exchange string) []decl {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []decl
+	for _, e := range t.order {
+		if !t.made[e.id()] && boundTo(e, decl{kind: declExchange, name: exchange}) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// beginBinding notes that a call is about to put back exchange, or a queue bound
+// to it, and endBinding that it has done so, bindings included.
+func (t *topology) beginBinding(exchange string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r := t.binding[exchange]
+	if r == nil {
+		r = &restoration{done: make(chan struct{})}
+		t.binding[exchange] = r
+	}
+	r.calls++
+}
+
+func (t *topology) endBinding(exchange string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r := t.binding[exchange]
+	if r.calls--; r.calls == 0 {
+		close(r.done)
+		delete(t.binding, exchange)
+	}
+}
+
+// bound is closed once no call is between the two for exchange, and nil if none
+// is.
+func (t *topology) bound(exchange string) <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if r := t.binding[exchange]; r != nil {
+		return r.done
+	}
+	return nil
+}
+
+// has reports whether this client has declared d, which may have gone since
+// ([topology.known]). What the client itself deleted it has not.
+func (t *topology) has(d decl) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.ContainsFunc(t.order, func(e decl) bool { return e.id() == d.id() })
 }
 
 // known reports whether the declaration has already been made.
 func (t *topology) known(d decl) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	_, ok := t.seen[d.id()]
-	return ok
+	return t.made[d.id()]
+}
+
+// deleted reports whether this client has found d deleted and has not had it
+// back since.
+func (t *topology) deleted(d decl) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.deletedLocked(d)
+}
+
+func (t *topology) deletedLocked(d decl) bool {
+	made, found := t.made[d.id()]
+	return found && !made
 }
 
 // all is the ledger in declaration order, which is the order a replay has to
@@ -126,16 +231,29 @@ func (t *topology) all() []decl {
 	return out
 }
 
+// toReplay is what a reconnection declares again: all of the ledger but the
+// exchanges that this client has found deleted and has no binding to. Put back by
+// it, they would have what is published to them confirmed and received by nobody
+// ([Backend.publishable]).
+func (t *topology) toReplay() []decl {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.DeleteFunc(slices.Clone(t.order), func(d decl) bool {
+		return d.kind == declExchange && t.deletedLocked(d) &&
+			!slices.ContainsFunc(t.order, func(e decl) bool { return boundTo(e, d) })
+	})
+}
+
 // drop removes one declaration from the ledger, for one the broker no longer
 // has.
 func (t *topology) drop(d decl) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	id := d.id()
-	if _, ok := t.seen[id]; !ok {
+	if !t.made[id] {
 		return
 	}
-	delete(t.seen, id)
+	delete(t.made, id)
 	for i := range t.order {
 		if t.order[i].id() == id {
 			t.order = append(t.order[:i], t.order[i+1:]...)
@@ -155,7 +273,7 @@ func (t *topology) dropDeleted(d decl) {
 	kept := t.order[:0]
 	for _, e := range t.order {
 		if e.id() == d.id() || boundTo(e, d) {
-			delete(t.seen, e.id())
+			delete(t.made, e.id())
 			continue
 		}
 		kept = append(kept, e)
@@ -182,7 +300,7 @@ func boundTo(e, d decl) bool {
 func (t *topology) forget() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.order, t.seen = nil, map[string]struct{}{}
+	t.order, t.made = nil, map[string]bool{}
 }
 
 // apply performs one declaration on a channel.
@@ -206,7 +324,9 @@ func apply(ch client.Channel, d decl) error {
 	}
 }
 
-// replay re-declares everything in the ledger, in order, on cn.
+// replay declares decls again, in order, on cn: everything in the ledger after a
+// reconnection, or the bindings an exchange was deleted with
+// ([Backend.ensure]).
 //
 // It is what the specification's "topology restoration" is. The durable exchanges and
 // quorum queues survive a broker restart and a re-declaration of one that
@@ -228,20 +348,21 @@ func apply(ch client.Channel, d decl) error {
 // moment for example, and nothing else declares a consumer's exchange, queue
 // or binding again: dropping it lost them for the life of the client. So the
 // next replay declares it again, and what needs it in the meantime declares it
-// again itself and meets the refusal: a publisher's attach declares its
-// exchange, and a delayed nack its delay queue. A consumer's `basic.consume`
-// finds what the broker has (see [source.consumeRefused]). A declaration a
-// later replay makes is marked made again. Only a failure that is not a
-// channel exception, which is the connection's, fails the dial attempt.
+// again itself and meets the refusal: a publisher's attach its exchange, if it
+// is there ([Backend.publishable]), and a delayed nack its delay queue. A
+// consumer's `basic.consume` finds what the broker has (see
+// [source.consumeRefused]). A declaration a later replay makes is marked made
+// again. Only a failure that is not a channel exception, which is the
+// connection's, fails the dial attempt.
 //
 // Its channels are opened with [Backend.channelOnWithin]'s bound, as every
 // other channel is. It used the library's unbounded open, so a broker slow to
 // answer `channel.open` held the dial loop, and Client.Close behind it, for
 // as long as it took (TestTheTopologyReplayHonoursDialTimeoutAtChannelOpen);
 // bounded, the open fails the attempt and the next one dials again.
-func (b *Backend) replay(ctx context.Context, cn client.Conn) error {
+func (b *Backend) replay(ctx context.Context, cn client.Conn, decls []decl) error {
 	var ch client.Channel
-	for _, d := range b.topo.all() {
+	for _, d := range decls {
 		if err := ctx.Err(); err != nil {
 			if ch != nil {
 				_ = ch.Close()
@@ -282,93 +403,320 @@ func (b *Backend) replay(ctx context.Context, cn client.Conn) error {
 // which is the symptom exists to prevent and is indistinguishable from an
 // idle topic.
 //
+// With it on, whoever calls names a topic or a subscription and asks for it to be
+// there, and nobody tells a client what others delete. Going by the ledger, a
+// job that ensured its topology every minute never put any of it back, and a
+// new consumer read from a queue whose dead letters the broker dropped, because
+// their route was gone. So the whole route is brought back ([Backend.declare]),
+// and the client's publishers and requests that wait for the topic's exchange
+// are told.
+//
+// The exchange of [Config.DeadLetterTopic] is declared when it is new to this
+// client and is not asked for after that, nor put back when a publisher has found
+// it deleted. It is another topic's, and put back by a call that names this one it
+// would have that topic's publications confirmed and received by nobody
+// ([Backend.publishable]).
+//
 // A passive declare that fails closes the channel, so the caller hands this a
 // channel it is prepared to lose.
 func (b *Backend) ensure(ctx context.Context, ch client.Channel, n rabbit.Names, wantQueue bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !b.cfg.Declare {
-		return b.assert(ch, n, wantQueue)
+	var err error
+	if b.cfg.Declare {
+		err = b.declare(ctx, ch, n.Exchange, slices.DeleteFunc(b.needs(n, wantQueue), func(d decl) bool {
+			return d.topic != "" && d.name != n.Exchange && (b.topo.known(d) || b.topo.deleted(d))
+		}))
+	} else {
+		err = b.assert(ch, n, wantQueue)
 	}
-	decls := make([]decl, 0, 6)
-	// The topic is the exchange's name without the prefix, which is how
-	// [rabbit.Derive] made it.
-	decls = append(decls, decl{
-		kind: declExchange, name: n.Exchange, kindName: b.cfg.ExchangeType,
-		topic: strings.TrimPrefix(n.Exchange, b.cfg.Prefix),
-	})
-	if wantQueue && n.Queue != "" {
-		if b.cfg.DeadLetter && n.DeadLetterQueue != "" {
-			// The dead-letter exchange and queue come FIRST, because the
-			// subscription's own queue names the exchange in its arguments
-			// and RabbitMQ does not require it to exist -- it would accept
-			// the queue and then drop every dead-lettered message silently,
-			// which is exactly the failure the dead-letter action is
-			// supposed to prevent.
-			decls = append(decls,
-				decl{kind: declExchange, name: n.DeadLetterExchange, kindName: "direct"},
-				decl{kind: declQueue, name: n.DeadLetterQueue, args: b.deadLetterQueueArgs()},
-				decl{kind: declBinding, name: n.DeadLetterQueue, key: n.DeadLetterRoutingKey, source: n.DeadLetterExchange},
-			)
-		} else if b.cfg.DeadLetter {
-			// [Config.DeadLetterTopic] names another TOPIC as the
-			// destination, so the exchange is that topic's and is declared
-			// with the topic exchange's own type; the queues behind it are
-			// that topic's subscriptions' and are none of this
-			// subscription's business. The exchange is declared all the same
-			// -- RabbitMQ drops a dead-lettered message whose dead-letter
-			// exchange does not exist, silently, and a destination that
-			// swallows failures is worse than no destination.
-			decls = append(decls,
-				decl{
-					kind: declExchange, name: n.DeadLetterExchange, kindName: b.cfg.ExchangeType,
-					topic: b.cfg.DeadLetterTopic,
-				},
-			)
-		}
-		decls = append(decls,
-			decl{kind: declQueue, name: n.Queue, args: b.queueArgs(n)},
-			decl{kind: declBinding, name: n.Queue, key: n.RoutingKey, source: n.Exchange},
-		)
-		if pluginArm(b.fx) {
-			// the plugin arm publishes a delayed redelivery to
-			// `<exchange>.delayed.direct` with the SUBSCRIPTION'S QUEUE as
-			// the routing key, so that exchange has to exist and has to be
-			// bound to this queue. Without the binding the plugin routes the
-			// park nowhere once its delay is over, and on the source's own
-			// channel a publication to an exchange that does not exist is a
-			// 404 that closes the channel -- which is how the mechanism
-			// failed before this was here.
-			//
-			// It is declared per SUBSCRIPTION rather than at open because
-			// the exchange's name is derived from the topic and there is no
-			// topic at open; the probe declares one of its own under a
-			// reserved probe topic, which is what detects the plugin.
-			//
-			// On the plugin ARM, and not wherever the plugin was found: a
-			// client that chose the ttldlx arm parks nothing there, and the
-			// longer name made the broker refuse a subscription whose topic
-			// fitted that arm's limit (TestTheTTLArmDeclaresNoDelayedExchange).
-			decls = append(decls,
-				decl{
-					kind: declExchange, name: n.DelayExchange, kindName: ExchangeDelayed,
-					args: amqp.Table{"x-delayed-type": delayedType},
-				},
-				decl{kind: declBinding, name: n.Queue, key: n.Queue, source: n.DelayExchange},
-			)
-		}
+	if err != nil {
+		return err
 	}
+	for _, s := range b.awaiting(n.Exchange) {
+		s.askAgain()
+	}
+	b.endpoint().believe(n.Exchange)
+	return nil
+}
+
+// declare brings each of decls about, on ch, and on another channel once an
+// answer has closed ch.
+//
+// What this client has declared before it asks for, and declares only if it is
+// not there: an operator who deleted a queue may have declared another in its
+// place, with arguments the broker would refuse this client's for. A binding
+// cannot be asked about, so it is declared each time. So is what the broker
+// refused in a replay, which it compares again.
+//
+// decls lead from exchange. From the first of them that was deleted, or that a
+// publisher waits for, until the last of them is there, no publisher of this
+// client goes on with that exchange: one that waits for it is refused
+// ([Backend.findExchange]), and one that attaches waits ([Backend.publishable]).
+// The broker confirms what is published before the queue is bound, and the queue
+// does not get it.
+func (b *Backend) declare(ctx context.Context, ch client.Channel, exchange string, decls []decl) error {
+	given, restoring := ch, false
+	defer func() {
+		if restoring {
+			b.topo.endBinding(exchange)
+		}
+		if ch != given {
+			_ = ch.Close()
+		}
+	}()
 	for _, d := range decls {
-		if b.topo.known(d) {
+		known, there := b.topo.known(d), false
+		if d.kind != declBinding && (known || b.topo.deleted(d)) {
+			err := ask(ch, d)
+			if err != nil {
+				if !IsChannelException(err) {
+					return b.errs.Map(mq.OpOpen, d.name, "", err)
+				}
+				next, oerr := b.channelOnWithin(ctx, b.conn())
+				if oerr != nil {
+					return oerr
+				}
+				ch = next
+			}
+			// Any other refusal is about something that is there.
+			code, _ := ReplyCode(err)
+			if there = code != amqp.NotFound; !there {
+				b.topo.gone(d)
+			}
+		}
+		if known && there {
 			continue
 		}
+		if !restoring && (b.topo.deleted(d) || len(b.awaiting(exchange)) > 0) {
+			restoring = true
+			b.topo.beginBinding(exchange)
+		}
+		if err := b.declareOne(ctx, ch, d, there); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ask is whether the exchange or queue d is at the broker. A refusal closes ch.
+func ask(ch client.Channel, d decl) error {
+	if d.kind == declExchange {
+		return ch.ExchangeDeclarePassive(d.name, d.kindName, true, false, false, false, nil)
+	}
+	_, err := ch.QueueDeclarePassive(d.name, true, false, false, false, nil)
+	return err
+}
+
+// declareOne makes one declaration, unless the broker was found to have it there,
+// and with an exchange this client's bindings to it: those of its other
+// subscriptions went with the exchange as well, and without them the broker
+// would confirm publications and route them nowhere.
+//
+// The bindings come before the exchange is recorded, because a request goes by
+// the ledger alone ([requester.ask]).
+func (b *Backend) declareOne(ctx context.Context, ch client.Channel, d decl, there bool) error {
+	if !there {
 		if err := apply(ch, d); err != nil {
 			return b.errs.Map(mq.OpOpen, d.name, "", err)
 		}
-		b.topo.record(d)
 	}
+	if d.kind == declExchange {
+		if err := b.replay(ctx, b.conn(), b.topo.unbound(d.name)); err != nil {
+			return err
+		}
+	}
+	b.topo.record(d)
 	return nil
+}
+
+// attachment is what a publisher attaches for, which decides what it does about
+// its topic's exchange ([Backend.publishable]).
+type attachment uint8
+
+const (
+	// opening is OpenSink.
+	opening attachment = iota
+	// restoring is the repair of an open publisher's channel, or its re-attach
+	// after a reconnection.
+	restoring
+	// asking is a question about an exchange that was missing ([absence]).
+	asking
+)
+
+// publishable makes sure, on a channel it may lose, that a publisher can
+// attach: that its topic's exchange is there.
+//
+// A publisher makes an exchange only when it is opened, with [Config.Declare]
+// on, for a topic that is new to this client. One this client has declared
+// before and that is missing now was deleted, and its bindings with it, those
+// of other clients too, whose consumers stay connected and hear nothing. A
+// publisher that declared it again would have its publications confirmed and
+// received by nobody, so it answers NotFound ([absence]) and leaves the
+// topology to a call that asks for it. The same goes for a topic this client
+// has deleted while another of its publishers waits for the exchange.
+//
+// An exchange the ledger has as made is taken as there, but for a publisher
+// that has just been told otherwise. One that is there, and that the broker
+// refused this client in a replay, is declared all the same: the broker compares
+// it, as somebody may have declared it with another type. One that this client
+// had found deleted is somebody else's now, and is taken as it is. Either way
+// the bindings this client lost with it are made again before anything is
+// published, and a publisher that attaches while another call of this client is
+// putting the topic back waits for that call ([Backend.declare]).
+func (b *Backend) publishable(ctx context.Context, ch client.Channel, n rabbit.Names, why attachment) error {
+	if why == asking {
+		return b.findExchange(ctx, ch, n)
+	}
+	if err := b.awaitBindings(ctx, n.Exchange); err != nil {
+		return err
+	}
+	exchange := b.needs(n, false)[0]
+	if !b.topo.known(exchange) {
+		if b.cfg.Declare && (why == restoring || b.topo.has(exchange) || len(b.awaiting(n.Exchange)) > 0) {
+			if err := b.assert(ch, n, false); err != nil {
+				return err
+			}
+		}
+		if err := b.ensure(ctx, ch, n, false); err != nil {
+			return err
+		}
+	}
+	// The call may have begun since, and the exchange found above may be the
+	// one it has declared.
+	return b.awaitBindings(ctx, n.Exchange)
+}
+
+// awaitBindings waits until no call of this client is putting exchange back.
+func (b *Backend) awaitBindings(ctx context.Context, exchange string) error {
+	bound := b.topo.bound(exchange)
+	if bound == nil {
+		return nil
+	}
+	select {
+	case <-bound:
+		return nil
+	case <-ctx.Done():
+		return b.errs.Map(mq.OpOpen, exchange, "", ctx.Err())
+	}
+}
+
+// findExchange is the question a publisher asks about its missing exchange, and
+// nil if it is there and this client's subscriptions are bound to it.
+//
+// The dial loop's replay and [Backend.declare] bind them after they have declared
+// the exchange. A publisher let through in between would have a publication
+// confirmed that the client's own subscriptions never receive. The dial loop
+// attaches the publisher itself once it is done, and [Backend.ensure] has it ask
+// again.
+//
+// An exchange that somebody else has put back is there without this client's
+// bindings. No consumer of the client hears of that, so they are made here.
+func (b *Backend) findExchange(ctx context.Context, ch client.Channel, n rabbit.Names) error {
+	if err := b.assert(ch, n, false); err != nil {
+		return err
+	}
+	if b.topo.bound(n.Exchange) != nil || b.reconnectPending() {
+		return errExchangeUnbound
+	}
+	exchange := decl{kind: declExchange, name: n.Exchange}
+	if !b.topo.deleted(exchange) {
+		return nil
+	}
+	if err := b.replay(ctx, b.conn(), b.topo.unbound(n.Exchange)); err != nil {
+		return err
+	}
+	b.topo.record(exchange)
+	return nil
+}
+
+// around is what a subscription needs of one exchange: its declaration, and
+// those of the subscription's bindings to it.
+func (b *Backend) around(n rabbit.Names, exchange string) []decl {
+	x := decl{kind: declExchange, name: exchange}
+	return slices.DeleteFunc(b.needs(n, true), func(d decl) bool { return d.id() != x.id() && !boundTo(d, x) })
+}
+
+// needs is the declarations a topic, and with wantQueue a subscription, needs,
+// in the order they have to be made.
+//
+// A subscription's queue comes before the topic's exchange, so that its binding
+// can follow the exchange at once. Publishers of other clients that wait for a
+// deleted exchange go on as soon as it is there. The broker confirms what they
+// publish until the queue is bound, and the queue does not get it.
+func (b *Backend) needs(n rabbit.Names, wantQueue bool) []decl {
+	// The topic is the exchange's name without the prefix, which is how
+	// [rabbit.Derive] made it.
+	exchange := decl{
+		kind: declExchange, name: n.Exchange, kindName: b.cfg.ExchangeType,
+		topic: strings.TrimPrefix(n.Exchange, b.cfg.Prefix),
+	}
+	if !wantQueue || n.Queue == "" {
+		return []decl{exchange}
+	}
+	decls := make([]decl, 0, 8)
+	if b.cfg.DeadLetter && n.DeadLetterQueue != "" {
+		// The dead-letter exchange and queue come FIRST, because the
+		// subscription's own queue names the exchange in its arguments
+		// and RabbitMQ does not require it to exist -- it would accept
+		// the queue and then drop every dead-lettered message silently,
+		// which is exactly the failure the dead-letter action is
+		// supposed to prevent.
+		decls = append(decls,
+			decl{kind: declExchange, name: n.DeadLetterExchange, kindName: "direct"},
+			decl{kind: declQueue, name: n.DeadLetterQueue, args: b.deadLetterQueueArgs()},
+			decl{kind: declBinding, name: n.DeadLetterQueue, key: n.DeadLetterRoutingKey, source: n.DeadLetterExchange},
+		)
+	} else if b.cfg.DeadLetter {
+		// [Config.DeadLetterTopic] names another TOPIC as the
+		// destination, so the exchange is that topic's and is declared
+		// with the topic exchange's own type; the queues behind it are
+		// that topic's subscriptions' and are none of this
+		// subscription's business. The exchange is declared all the same
+		// -- RabbitMQ drops a dead-lettered message whose dead-letter
+		// exchange does not exist, silently, and a destination that
+		// swallows failures is worse than no destination.
+		decls = append(decls,
+			decl{
+				kind: declExchange, name: n.DeadLetterExchange, kindName: b.cfg.ExchangeType,
+				topic: b.cfg.DeadLetterTopic,
+			},
+		)
+	}
+	decls = append(decls,
+		decl{kind: declQueue, name: n.Queue, args: b.queueArgs(n)},
+		exchange,
+		decl{kind: declBinding, name: n.Queue, key: n.RoutingKey, source: n.Exchange},
+	)
+	if pluginArm(b.fx) {
+		// the plugin arm publishes a delayed redelivery to
+		// `<exchange>.delayed.direct` with the SUBSCRIPTION'S QUEUE as
+		// the routing key, so that exchange has to exist and has to be
+		// bound to this queue. Without the binding the plugin routes the
+		// park nowhere once its delay is over, and on the source's own
+		// channel a publication to an exchange that does not exist is a
+		// 404 that closes the channel -- which is how the mechanism
+		// failed before this was here.
+		//
+		// It is declared per SUBSCRIPTION rather than at open because
+		// the exchange's name is derived from the topic and there is no
+		// topic at open; the probe declares one of its own under a
+		// reserved probe topic, which is what detects the plugin.
+		//
+		// On the plugin ARM, and not wherever the plugin was found: a
+		// client that chose the ttldlx arm parks nothing there, and the
+		// longer name made the broker refuse a subscription whose topic
+		// fitted that arm's limit (TestTheTTLArmDeclaresNoDelayedExchange).
+		decls = append(decls,
+			decl{
+				kind: declExchange, name: n.DelayExchange, kindName: ExchangeDelayed,
+				args: amqp.Table{"x-delayed-type": delayedType},
+			},
+			decl{kind: declBinding, name: n.Queue, key: n.Queue, source: n.DelayExchange},
+		)
+	}
+	return decls
 }
 
 // delayedType is the `x-delayed-type` every topic's delayed exchange is

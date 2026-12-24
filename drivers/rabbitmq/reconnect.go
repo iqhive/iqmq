@@ -183,7 +183,8 @@ func (b *Backend) start(ctx context.Context, own driverkit.Ownership) error {
 //     is not merely tidiness: the durable exchanges and quorum queues survive,
 //     and the DELAY queues may not — `x-expires` deletes an unused one — so a
 //     client that did not replay would come back unable to delay a
-//     redelivery.
+//     redelivery. An exchange found deleted that nothing of this client is
+//     bound to is left out ([topology.toReplay]).
 //  4. **Re-attach the handles.** Every sink gets a new confirm-mode channel
 //     and every source a new consumer with its prefetch. Until this has
 //     happened the client is connected and useless, so it happens inside the
@@ -298,7 +299,7 @@ func (b *Backend) redial(ctx context.Context) (err error) {
 	// declaration that fails takes its channel with it and the handles' own
 	// channels must not be the ones that die. A declaration the broker
 	// refuses is not this dial's failure: see [Backend.replay].
-	if rerr := b.replay(ctx, cn); rerr != nil {
+	if rerr := b.replay(ctx, cn, b.topo.toReplay()); rerr != nil {
 		return rerr
 	}
 
@@ -320,16 +321,19 @@ func (b *Backend) redial(ctx context.Context) (err error) {
 	// it kept the whole client from reconnecting, with every other publisher
 	// refused for good, because of one topic. The publisher is left with no
 	// channel and the refusal recorded, as a channel repair that failed
-	// leaves it: Publish reports it, not retryable, and so does Health, and
-	// the next reconnection attaches it again.
+	// leaves it: Publish reports it, not retryable, and so does Health. One
+	// whose exchange is missing attaches once it is there ([absence]), and any
+	// other at the next reconnection.
 	sinks, srcs := b.children()
 	for _, s := range sinks {
-		if aerr := b.restoreHandle(ctx, cn, lost, s.attach); aerr != nil {
+		attach := func(ctx context.Context) error { return s.attach(ctx, restoring) }
+		if aerr := b.restoreHandle(ctx, cn, lost, attach); aerr != nil {
 			if errors.Is(aerr, mq.ErrClosed) {
 				continue
 			}
 			if IsChannelException(aerr) {
-				s.repairCause.Store(&repairFailure{advice: errRepairFailed, cause: aerr})
+				//nolint:contextcheck // the questions outlive this dial; attachAside bounds each from the backend's context
+				s.notAttached(aerr)
 				continue
 			}
 			return aerr
@@ -349,6 +353,7 @@ func (b *Backend) redial(ctx context.Context) (err error) {
 			return aerr
 		}
 	}
+	b.endpoint().askAgain()
 	return nil
 }
 

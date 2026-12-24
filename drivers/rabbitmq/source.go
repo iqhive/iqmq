@@ -310,6 +310,11 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, n rabbit.N
 // for the reason [Backend.ensure] gives: a declaration the broker refuses is a
 // channel exception, and a channel exception on the consume channel would take
 // the consumer with it.
+//
+// Opening its consumers again is what a caller is told to do once somebody has
+// deleted the topic's exchange ([errExchangeDeleted]), and how one goes on from a
+// deleted queue. So with [Config.Declare] on the open brings back all of the
+// subscription's route, whatever the ledger says of it.
 func (s *source) declare(ctx context.Context) error {
 	decl, err := s.b.channelOnWithin(ctx, s.b.conn())
 	if err != nil {
@@ -1759,8 +1764,9 @@ func (s *source) onChannelLost(gen uint32, cause error) {
 	_ = cause
 }
 
-// forgetDelayExchange drops this subscription's `<exchange>.delayed.direct` from the
-// ledger when the consume channel was closed with 404, under the plugin arm.
+// forgetDelayExchange tells the ledger that this subscription's
+// `<exchange>.delayed.direct` has gone ([topology.gone]) when the consume
+// channel was closed with 404, under the plugin arm.
 //
 // A park publishes to that exchange on the consume channel, so an exchange an
 // operator deleted is a 404 there: the broker closes the channel and takes
@@ -1768,18 +1774,21 @@ func (s *source) onChannelLost(gen uint32, cause error) {
 // that has gone ([Backend.forgetDelay]); nothing forgot the exchange, and the
 // channel's repair declared nothing, so the ledger went on vouching for it and
 // EVERY later delayed nack met the same 404, until the next reconnection
-// (TestADeletedDelayedExchangeIsDeclaredAgainAfterItsFirstRefusal). Dropped
+// (TestADeletedDelayedExchangeIsDeclaredAgainAfterItsFirstRefusal). Marked
 // here, it is declared again by the repair's attach
 // ([source.restoreDelayExchange]). The first 404 still takes the consumer's
 // deliveries, because the park is on the consume channel; see the driver page.
 //
 // The bindings whose source is the exchange go with it, as they do at the
-// broker: an exchange declared again without its binding to the
-// subscription's queue takes every park and routes it nowhere, after the nack
-// has acknowledged the original.
+// broker: an exchange declared again without its binding to a subscription's
+// queue takes every park of that subscription and routes it nowhere, after the
+// nack has acknowledged the original. Those of the client's other
+// subscriptions to the topic come back too. They used to leave the ledger
+// here, and only this subscription's was declared again
+// (TestADeletedDelayedExchangeComesBackBoundToEverySubscription).
 //
-// Another 404 on the consume channel is rarer and costs one declaration of
-// an exchange and a binding that are already there.
+// Another 404 on the consume channel is rarer and costs one question about an
+// exchange that is there, and the declaration of the bindings to it.
 func (s *source) forgetDelayExchange(cause error) {
 	if !pluginArm(s.b.fx) {
 		return
@@ -1787,17 +1796,20 @@ func (s *source) forgetDelayExchange(cause error) {
 	if code, _ := ReplyCode(cause); code != amqp.NotFound {
 		return
 	}
-	s.b.topo.dropDeleted(decl{kind: declExchange, name: s.names.DelayExchange})
+	s.b.topo.gone(decl{kind: declExchange, name: s.names.DelayExchange})
 }
 
 // restoreDelayExchange declares this subscription's `<exchange>.delayed.direct` and
-// its binding again when the ledger no longer has them, on a channel of its
-// own, before a consume channel is attached (see [source.forgetDelayExchange]).
+// the bindings to it again when it has gone, on a channel of its own, before a
+// consume channel is attached (see [source.forgetDelayExchange]).
 //
-// It is best effort: a refusal leaves the exchange out of the ledger for the
-// next attach to try, and the consumer is attached either way, because a
+// It is best effort: a refusal leaves the exchange marked as gone for the next
+// attach to try, and the consumer is attached either way, because a
 // consumer that receives nothing over a delayed nack's topology would be a
-// worse answer than one whose delayed nacks are refused.
+// worse answer than one whose delayed nacks are refused. The topic's own
+// exchange is left alone, whatever the ledger says: declared by a repair nobody
+// asked for, it would be back without the bindings of other clients
+// ([Backend.publishable]).
 func (s *source) restoreDelayExchange(ctx context.Context, cn client.Conn) {
 	b := s.b
 	if !b.cfg.Declare || !pluginArm(b.fx) || b.topo.known(decl{kind: declExchange, name: s.names.DelayExchange}) {
@@ -1807,10 +1819,7 @@ func (s *source) restoreDelayExchange(ctx context.Context, cn client.Conn) {
 	if err != nil {
 		return
 	}
-	if err := b.ensure(ctx, ch, s.names, true); err != nil {
-		_ = ch.Close()
-		return
-	}
+	_ = b.declare(ctx, ch, s.names.DelayExchange, b.around(s.names, s.names.DelayExchange))
 	_ = ch.Close()
 }
 

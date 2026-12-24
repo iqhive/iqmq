@@ -332,6 +332,46 @@ func TestTheTTLArmDeclaresNoDelayedExchange(t *testing.T) {
 	}
 }
 
+// TestADeletedDelayedExchangeComesBackBoundToEverySubscription is a client with
+// two subscriptions to one topic, which share its `<exchange>.delayed.direct`,
+// and the exchange deleted by an operator.
+//
+// The first subscription's delayed nack finds that out, and its repair declared
+// the exchange again bound to its own queue alone. The second one's delayed nack
+// then parked its copy in the new exchange and acknowledged the original, and
+// when the delay was over the copy was routed nowhere and lost.
+func TestADeletedDelayedExchangeComesBackBoundToEverySubscription(t *testing.T) {
+	broker, cl := openFakeWith(t, rabbitfake.Config{DelayedMessagePlugin: true}, func(c *rq.Config) {
+		c.Declare, c.DetectDelayPlugin = true, true
+	})
+	workers, audit := consumeOn(t, cl, "orders", "workers"), consumeOn(t, cl, "orders", "audit")
+	if err := publishOn(t, cl, "orders").Publish(t.Context(), &mq.Message{Body: []byte("x")}); err != nil {
+		t.Fatal(err)
+	}
+	first, second := receiveOne(t, workers), receiveOne(t, audit)
+	if err := operatorOn(t, broker).ExchangeDelete("orders.delayed.direct", false, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Nack(mq.NackDelay(time.Second)); !errors.Is(err, mq.ErrLeaseLost) {
+		t.Fatalf("the delayed nack that found the exchange missing reported %v, want LeaseLost", err)
+	}
+	// The broker took the delivery back, and it comes again once the consumer
+	// has been repaired.
+	first = receiveOne(t, workers)
+	if err := first.Ack(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Nack(mq.NackDelay(time.Second)); err != nil {
+		t.Fatalf("the other subscription's delayed nack: %v", err)
+	}
+	broker.Sync()
+	broker.Advance(2 * time.Second)
+	broker.Sync()
+	if again := receiveOne(t, audit); string(again.Body) != "x" {
+		t.Fatalf("received %q, want the parked copy", again.Body)
+	}
+}
+
 // TestADeletedDelayedExchangeIsDeclaredAgainAfterItsFirstRefusal is the plugin
 // arm's `<exchange>.delayed.direct` deleted by an operator while the ledger still
 // vouches for it, and with it its binding to the subscription's queue.
@@ -344,7 +384,7 @@ func TestTheTTLArmDeclaresNoDelayedExchange(t *testing.T) {
 // forgets a delay queue that has gone, and nothing forgot the exchange, nor
 // did the channel's repair declare anything, so EVERY later delayed nack met
 // the same 404 and took the consumer's deliveries again, until the next
-// reconnection. The 404 now drops the exchange and its binding from the
+// reconnection. The 404 now marks the exchange and its binding as gone in the
 // ledger, and the repair declares both again; the parked copy of the nack
 // after it has to come back.
 func TestADeletedDelayedExchangeIsDeclaredAgainAfterItsFirstRefusal(t *testing.T) {

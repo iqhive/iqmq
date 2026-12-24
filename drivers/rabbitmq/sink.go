@@ -190,8 +190,11 @@ type sink struct {
 	// installs another, by the dial loop when it takes the repair over
 	// ([sink.detach]) and by the loop when it is done ([sink.repaired]).
 	repairing atomic.Bool
+	// absent is set while the topic's exchange is missing at the broker, which
+	// this publisher then waits for. Written under `mu`.
+	absent atomic.Pointer[absence]
 	// repairCause is the last repair failure's reason, kept for the MESSAGE
-	// and never for the decision. See [sink.detachedError] for why that
+	// and never for the decision. See [sink.repairReason] for why that
 	// distinction is the whole design.
 	repairCause atomic.Pointer[repairFailure]
 
@@ -208,9 +211,9 @@ type sink struct {
 // broker's own reason for it.
 //
 // It unwraps to BOTH its advice, the sentence that says what the caller should
-// do ([errRepairFailed] for a publisher, [errConsumerRepairFailed] or
-// [errConsumeRefused] for a consumer), and the cause, so `errors.Is` finds
-// either.
+// do ([errRepairFailed] for a publisher, or [errExchangeDeleted] while its
+// exchange is missing, [errConsumerRepairFailed] or [errConsumeRefused] for a
+// consumer), and the cause, so `errors.Is` finds either.
 type repairFailure struct{ advice, cause error }
 
 // Error is the advice followed by the reason.
@@ -259,6 +262,10 @@ type pending struct {
 	// it as ambiguous, including when the library had refused to write
 	// anything on the closed channel.
 	detached bool
+	// missed is the broker's 404 for the last publication on its channel, which
+	// the broker cannot have stored ([sink.missLastLocked]), and nil for any
+	// other.
+	missed error
 }
 
 // newSink builds a publisher and attaches its first channel.
@@ -303,8 +310,16 @@ func (b *Backend) newSink(ctx context.Context, cfg mq.SinkConfig, n rabbit.Names
 		closed:     make(chan struct{}),
 		dropped:    make(chan struct{}),
 	}
-	if err := s.attach(ctx); err != nil {
-		return nil, err
+	if err := s.attach(ctx, opening); err != nil {
+		if !b.cfg.Declare || !s.missing(err) {
+			return nil, err
+		}
+		// This client declared the exchange and somebody has deleted it since.
+		// The publisher waits for it like one that was open by then, so that
+		// Client.Publish keeps this one and does not open another for every
+		// message.
+		//nolint:contextcheck // the questions outlive this open; attachAside bounds each from the backend's context
+		s.notAttached(err)
 	}
 	return s, nil
 }
@@ -313,10 +328,12 @@ func (b *Backend) newSink(ctx context.Context, cfg mq.SinkConfig, n rabbit.Names
 // reads its notifications.
 //
 // It is called at open and again after every reconnection, which is why it
-// takes no arguments beyond the context: everything it needs is the sink's
-// own configuration, and the topology is declared on a SEPARATE channel
-// because a declaration that fails takes its channel with it.
-func (s *sink) attach(ctx context.Context) error {
+// takes no arguments beyond the context and what it is for, which decides what
+// it may do about a missing exchange ([Backend.publishable]): everything it
+// needs is the sink's own configuration, and the exchange is declared or asked
+// for on a SEPARATE channel because a declaration that fails takes its channel
+// with it.
+func (s *sink) attach(ctx context.Context, why attachment) error {
 	s.attachMu.Lock()
 	defer s.attachMu.Unlock()
 	// The caller's context bounds the DECISION to attach, which is
@@ -362,7 +379,7 @@ func (s *sink) attach(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := s.b.ensure(ctx, decl, s.names, false); err != nil {
+		if err := s.b.publishable(ctx, decl, s.names, why); err != nil {
 			_ = decl.Close()
 			return err
 		}
@@ -445,6 +462,7 @@ func (s *sink) attach(ctx context.Context) error {
 	s.ch, s.chConn, s.tr, s.confirms, s.returns = ch, cn, tr, confirms, returns
 	s.stranded.Store(false)
 	s.repairing.Store(false)
+	s.endAbsenceLocked()
 	s.wg.Add(1)
 	s.mu.Unlock()
 	s.finish(resolved, out)
@@ -549,8 +567,10 @@ func (s *sink) readOut(gen uint64, confirms <-chan amqp.Confirmation, returns <-
 // refused every publication from then on as Unavailable and Retryable, for
 // ever, while Health went on saying Ready. Probed against the fake, a
 // `PRECONDITION_FAILED` on the publisher's channel was followed by 296
-// refusals in three seconds and no recovery at all. A publication to an
-// exchange somebody deleted is enough to reach it on a real broker.
+// refusals in three seconds and no recovery at all.
+//
+// A 404 is the exchange deleted, which no repair puts right: [sink.detachGen]
+// has the publisher wait for it ([absence]).
 //
 // Whether this loop may repair at all is [sink.detachGen]'s answer, and it is
 // the close-vs-redial race in one place: a channel that has already been
@@ -562,7 +582,7 @@ func (s *sink) onChannelLost(gen uint64, cause error) {
 		return
 	}
 	defer s.repaired(gen)
-	if s.isClosed() || s.b.closing() {
+	if s.missing(cause) || s.isClosed() || s.b.closing() {
 		return
 	}
 	if s.b.conn() == nil {
@@ -597,39 +617,43 @@ func (s *sink) onChannelLost(gen uint64, cause error) {
 	//
 	// ErrClosed is not recorded: the sink was closed between the claim above
 	// and the attach, so there is nothing wrong with the CLIENT.
-	//
-	// The attach runs on one of the backend's closers ([Backend.aside]), and
-	// this loop waits for it, for the sink's Close or for the backend's
-	// context, as [source.repairAside] does for a consumer. It is a
-	// declaration channel, the exchange's declaration, the publishing channel
-	// and `confirm.select`, round trips a broker that has blocked the
-	// connection under a memory or disk alarm answers only when it reads
-	// again. The context below bounds the two channel opens, and amqp091
-	// gives the others no deadline. The loop made them itself and
-	// `sink.Close` waits for the loop, so a publisher closed during one lasted
-	// as long as the alarm, PublishTimeout or not
-	// (TestAPublisherClosedWhileItsChannelIsRepairedReturnsUnderAnAlarm). The
-	// attach finds the sink closed at its install and installs nothing then,
-	// and a round trip it is in ends when the broker answers or the
-	// connection closes, which the teardown does before it waits for the
-	// closers. Once the teardown is waiting for them there is no repair to
-	// make: the client is closing.
-	done := make(chan struct{})
+	if err := s.attachAside(restoring); err != nil && !errors.Is(err, mq.ErrClosed) {
+		s.notAttached(err)
+	}
+}
+
+// attachAside is [sink.attach] on one of the backend's closers ([Backend.aside]).
+// It returns once the attach has, or ErrClosed when the sink's Close or the
+// backend's context comes first, as [source.repairAside] does for a consumer.
+//
+// The attach is a declaration channel, a question about the exchange or its
+// declaration, the publishing channel and `confirm.select`, round trips a broker
+// that has blocked the connection under a memory or disk alarm answers only when
+// it reads again. The context below bounds the two channel opens, and amqp091
+// gives the others no deadline. The sink's loop made them itself and
+// `sink.Close` waits for the loop, so a publisher closed during one lasted as
+// long as the alarm, PublishTimeout or not
+// (TestAPublisherClosedWhileItsChannelIsRepairedReturnsUnderAnAlarm). The
+// attach finds the sink closed at its install and installs nothing then, and a
+// round trip it is in ends when the broker answers or the connection closes,
+// which the teardown does before it waits for the closers. Once the teardown is
+// waiting for them there is nothing to attach: the client is closing.
+func (s *sink) attachAside(why attachment) error {
+	done := make(chan error, 1)
 	if !s.b.aside(func() {
-		defer close(done)
 		ctx, cancel := s.b.waitDeadline(s.b.ctx)
 		defer cancel()
-		if err := s.attach(ctx); err != nil && !errors.Is(err, mq.ErrClosed) {
-			s.repairCause.Store(&repairFailure{advice: errRepairFailed, cause: err})
-		}
+		done <- s.attach(ctx, why)
 	}) {
-		return
+		return mq.ErrClosed
 	}
 	select {
-	case <-done:
+	case err := <-done:
+		return err
 	case <-s.closed:
 	case <-s.b.ctx.Done():
 	}
+	return mq.ErrClosed
 }
 
 // confirmTag applies one confirm from the channel of generation gen.
@@ -757,7 +781,7 @@ func (s *sink) finish(resolved []*pending, out []confirm.Outcome) {
 		if p == nil {
 			continue
 		}
-		err := s.outcomeError(out[i])
+		err := s.outcomeError(out[i], p.missed)
 		if p.owned != nil {
 			p.owned()
 			p.owned = nil
@@ -792,7 +816,16 @@ func (s *sink) finish(resolved []*pending, out []confirm.Outcome) {
 // the queues it was routed to refused and stores it in the others, so on a
 // topic with two subscriptions a retry put a second copy in the queue that
 // took it. Up to v1.1.2 the nack was reported definite and retryable.
-func (s *sink) outcomeError(o confirm.Outcome) error {
+//
+// missed is the 404 that closed the publication's channel, when the broker
+// cannot have stored it ([pending.missed]), which is definite too.
+func (s *sink) outcomeError(o confirm.Outcome, missed error) error {
+	if missed != nil {
+		return &mq.OpError{
+			Driver: DriverName, Operation: mq.OpPublish, Topic: s.topic,
+			Code: mq.CodeNotFound, Retryable: false, Err: s.b.missingReason(missed),
+		}
+	}
 	switch o.Result {
 	case confirm.Confirmed:
 		return nil
@@ -924,6 +957,11 @@ func (s *sink) publish(ctx context.Context, via *replyPublisher, m *mq.Message, 
 	}
 	if err := s.checkOptions(o); err != nil {
 		return s.b.errs.Map(mq.OpPublish, s.topic, "", err)
+	}
+	if a := s.absent.Load(); a != nil {
+		if err := s.awaitExchange(ctx, a); err != nil {
+			return err
+		}
 	}
 
 	if done != nil && s.confirming {
@@ -1086,7 +1124,13 @@ func (s *sink) admit(ctx context.Context, via *replyPublisher, m, wire *mq.Messa
 // say why ([sink.stage]).
 func (s *sink) takeTurn(ctx context.Context, via *replyPublisher) error {
 	if s.b.blocked.Load() && s.stranded.Load() && (via == nil || !via.isClosed()) {
-		return s.detachedError()
+		s.mu.Lock()
+		if s.ch == nil {
+			err := s.detachedErrorLocked()
+			s.mu.Unlock()
+			return err
+		}
+		s.mu.Unlock()
 	}
 	return s.b.takeToPublish(ctx, s.turn, s.topic, s.closed, via.closing())
 }
@@ -1155,7 +1199,7 @@ func (s *sink) stage(via *replyPublisher, m, wire *mq.Message, o *mq.PublishOpti
 		return staged{}, mq.ErrClosed
 	}
 	if s.ch == nil {
-		return staged{}, s.detachedError()
+		return staged{}, s.detachedErrorLocked()
 	}
 	// The token goes on every `mandatory` publication, whatever the strategy.
 	// The per-message strategy keeps one publication outstanding only per
@@ -1340,9 +1384,10 @@ func unwritten(err error) bool { return errors.Is(err, amqp.ErrClosed) }
 
 // unwrittenError is the answer for a publication the client library did not
 // write because its channel or connection had closed: what a publication that
-// finds no channel meets ([sink.detachedError]), while the channel's repair or
-// the redial has yet to start. Retryable, because something is about to
-// attach another channel, unless the publisher or the client is closing.
+// finds no channel meets ([sink.detachedErrorLocked]), while the channel's
+// repair or the redial has yet to start. Retryable, because something is about
+// to attach another channel, or to say why not, unless the publisher or the
+// client is closing.
 func (s *sink) unwrittenError() error {
 	if s.isClosed() || s.b.closing() {
 		return mq.ErrClosed
@@ -1395,9 +1440,9 @@ func (s *sink) wait(ctx context.Context, m *mq.Message, tag uint64, p *pending) 
 	defer cancel()
 	select {
 	case <-p.done:
-		result, returned := s.readResult(p)
+		o, missed := s.readResult(tag, p)
 		s.recycle(p)
-		err := s.outcomeError(confirm.Outcome{Tag: tag, Result: result, Returned: returned})
+		err := s.outcomeError(o, missed)
 		if err == nil {
 			s.fillReceipt(m, tag)
 		}
@@ -1443,8 +1488,9 @@ func (s *sink) waitRoom(ctx context.Context, via *replyPublisher, limit int) err
 	for {
 		s.mu.Lock()
 		if s.tr == nil {
+			err := s.detachedErrorLocked()
 			s.mu.Unlock()
-			return s.detachedError()
+			return err
 		}
 		if s.tr.Outstanding() < limit {
 			s.mu.Unlock()
@@ -1468,12 +1514,12 @@ func (s *sink) waitRoom(ctx context.Context, via *replyPublisher, limit int) err
 	}
 }
 
-// readResult reads a pending value's outcome under the lock, because the
-// confirm loop wrote it under the lock.
-func (s *sink) readResult(p *pending) (confirm.Result, bool) {
+// readResult reads a pending value's outcome, and its [pending.missed], under
+// the lock, because the confirm loop wrote it under the lock.
+func (s *sink) readResult(tag uint64, p *pending) (confirm.Outcome, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return p.result, p.returned
+	return confirm.Outcome{Tag: tag, Result: p.result, Returned: p.returned}, p.missed
 }
 
 // Flush completes the publications already admitted (FlushSink).
@@ -1701,6 +1747,9 @@ func (s *sink) detachGen(gen uint64, cause error) bool {
 	s.lostGen = gen
 	s.repairing.Store(true)
 	resolved, out := s.detachLocked(cause)
+	if s.missing(cause) {
+		s.missingLocked(cause, true)
+	}
 	s.mu.Unlock()
 	s.finish(resolved, out)
 	return true
@@ -1739,6 +1788,7 @@ func (s *sink) detachLocked(cause error) ([]*pending, []confirm.Outcome) {
 	out := s.takeBufferedLocked()
 	answered := len(out)
 	out = append(out, s.tr.Detach()...)
+	s.missLastLocked(out[answered:], cause)
 	s.leaveWritesLocked(out[answered:])
 	resolved := s.takeWaitersLocked(out)
 	s.progressLocked()
@@ -1750,6 +1800,23 @@ func (s *sink) detachLocked(cause error) ([]*pending, []confirm.Outcome) {
 	}
 	s.ch, s.chConn, s.tr, s.confirms, s.returns = nil, nil, nil, nil, nil
 	return resolved, out
+}
+
+// missLastLocked marks the last publication on a channel the broker has closed
+// with 404, if out, a detach's ambiguous outcomes in the order of their tags,
+// has it.
+//
+// The broker reads a channel's publications in order, and drops everything after
+// the one whose exchange it did not find. So the last cannot have been stored,
+// whichever of them met the 404, and any other may have been. `mu` is held.
+func (s *sink) missLastLocked(out []confirm.Outcome, cause error) {
+	if len(out) == 0 || !s.missing(cause) {
+		return
+	}
+	last := out[len(out)-1].Tag
+	if p := s.waiting[last]; p != nil && last == s.tr.Next()-1 {
+		p.missed = cause
+	}
 }
 
 // leaveWritesLocked takes the publication still inside the client library's
@@ -1851,15 +1918,17 @@ func (s *sink) abandon(owner *replyPublisher) {
 // that refuses every publication. See [Backend.detachedHandle].
 func (s *sink) detached() bool { return !s.isClosed() && s.stranded.Load() }
 
-// detachedError is what a publication meets while this publisher has no
-// channel, and the two answers are different in the one way a caller acts on.
+// detachedErrorLocked is what a publication meets while this publisher has no
+// channel, and the answers are different in the one way a caller acts on.
 //
 // A repair to come or in flight, or a redial, is Retryable: something is
 // attaching a channel. A repair that FAILED is not: the repair is one-shot, `Publish`
 // never attaches, and nothing else will until the connection is replaced --
 // so a retry loop here is the spin the specification set out to remove. Nor
 // is a dial loop that has given up, which says so in place of the repair's
-// advice: a new publisher on a client that will never reconnect fails too.
+// advice: a new publisher on a client that will never reconnect fails too. A
+// missing exchange is NotFound: the publisher goes on by itself, once somebody
+// has put the topology back ([absence]).
 //
 // A client that has begun to close is ErrClosed. [Backend.BeginClose] closes
 // a blocked connection before the client closes its publishers, and a
@@ -1867,20 +1936,27 @@ func (s *sink) detached() bool { return !s.isClosed() && s.stranded.Load() }
 // attaching another", retryable, by a client that would attach nothing again
 // (TestClientCloseEndsAPublicationParkedInAFullSocketOnABroker). So is a
 // publisher whose own Close came first.
-func (s *sink) detachedError() error {
+//
+// `mu` is held, and the publisher was found without a channel under it. An
+// attach that came in between would have the publication told that the publisher
+// it had just given a channel had finished.
+func (s *sink) detachedErrorLocked() error {
 	if s.isClosed() || s.b.closing() {
 		return mq.ErrClosed
 	}
 	if s.repairing.Load() || s.b.reconnectPending() {
 		return errDetached
 	}
-	why := s.repairReason()
+	code, why := mq.CodeUnavailable, s.repairReason()
+	if s.absent.Load() != nil {
+		code = mq.CodeNotFound
+	}
 	if gone := s.b.lostForGood(); gone != nil {
-		why = gone
+		code, why = mq.CodeUnavailable, gone
 	}
 	return &mq.OpError{
 		Driver: DriverName, Operation: mq.OpPublish, Topic: s.topic,
-		Code: mq.CodeUnavailable, Retryable: false, Err: why,
+		Code: code, Retryable: false, Err: why,
 	}
 }
 
@@ -1905,9 +1981,11 @@ func (s *sink) repairReason() error {
 //
 // A failed repair reports its own cause rather than the generic sentence,
 // because the two mean different things to whoever is reading a health
-// endpoint: one mends itself and the other does not.
+// endpoint: one mends itself and the other does not. So does a missing
+// exchange, which somebody has to put back, unless this client deleted the
+// topic itself ([sink.disowned]).
 func (s *sink) detachedReason() error {
-	if !s.detached() {
+	if !s.detached() || s.disowned() {
 		return nil
 	}
 	if s.repairing.Load() || s.b.reconnectPending() {
@@ -1931,7 +2009,7 @@ func (s *sink) acquire() *pending {
 	if n := len(s.free); n > 0 {
 		p := s.free[n-1]
 		s.free = s.free[:n-1]
-		p.result, p.returned, p.callback, p.owned = 0, false, nil, nil
+		p.result, p.returned, p.missed, p.callback, p.owned = 0, false, nil, nil, nil
 		// The channel may hold a token nobody took -- a publication whose
 		// caller gave up on a deadline -- and reusing it without draining
 		// would resolve the next publication instantly.
