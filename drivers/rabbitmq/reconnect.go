@@ -444,8 +444,7 @@ func (b *Backend) watched() (client.Conn, <-chan *amqp.Error, <-chan amqp.Blocki
 // is what makes it safe to read without a lock from every handle: see the
 // comment at its one call site for what re-reading it on a reconnection cost.
 func (b *Backend) readFacts(cn client.Conn) {
-	props := cn.ServerProperties()
-	b.fx.version, _ = rabbit.ParseVersion(stringProp(props, "version"))
+	b.fx.version = versionOf(cn)
 	b.fx.quorum = b.cfg.QueueType == QueueQuorum && b.cfg.MaxPriority == 0
 	b.fx.declare = b.cfg.Declare
 	b.fx.deadLetter = b.cfg.DeadLetter
@@ -456,6 +455,13 @@ func (b *Backend) readFacts(cn client.Conn) {
 	b.fx.mandatory = b.cfg.Mandatory
 	b.fx.frameMax = b.cfg.FrameSize
 	b.fx.lease = deliveryLease(b.cfg.ConsumerTimeout, b.fx.quorum, b.fx.version)
+}
+
+// versionOf is the version of the node cn is connected to, zero when it did not
+// say.
+func versionOf(cn client.Conn) rabbit.Version {
+	v, _ := rabbit.ParseVersion(stringProp(cn.ServerProperties(), "version"))
+	return v
 }
 
 // deliveryLease is the lease a delivery from a queue of this client reports:

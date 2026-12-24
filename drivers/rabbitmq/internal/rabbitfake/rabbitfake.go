@@ -167,18 +167,6 @@ type Config struct {
 
 	// DeliveryCount decides which queues expose `x-delivery-count`.
 	DeliveryCount DeliveryCountMode
-	// DeliveryCountName is the header the count travels in. Empty means
-	// [DeliveryCountHeader], which is what RabbitMQ 3.13 to 4.2 send;
-	// [AcquiredCountHeader] is RabbitMQ 4.3, which sends the count there and,
-	// once a delivery has failed (a requeueing reject, a return by a channel
-	// close), `x-delivery-count` beside it with the count of those alone.
-	//
-	// It exists because the change is the single most consequential
-	// difference the version matrix found, and a driver that read only one
-	// name would report attempt 1 on every delivery from one of the two.
-	// Making it a broker option is what lets the driver's reading of both be
-	// held by a test with no container at all.
-	DeliveryCountName string
 
 	// Confirms is the confirm framing new channels get. The zero value is
 	// [ConfirmPerTag].
@@ -446,14 +434,6 @@ func (b *Broker) SetNotifyTimeout(d time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.cfg.NotifyTimeout = d
-}
-
-// SetDeliveryCountName changes the header the delivery count travels in, so
-// that one test can imitate both broker generations.
-func (b *Broker) SetDeliveryCountName(name string) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.cfg.DeliveryCountName = name
 }
 
 // SetDeliveryCountMode changes which queues expose `x-delivery-count`.

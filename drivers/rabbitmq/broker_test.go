@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"os"
 	"os/exec"
@@ -2269,6 +2270,227 @@ func TestADeletedQueueEndsItsConsumerWithoutAReconnectionOnABroker(t *testing.T)
 				})
 			}
 		}
+	}
+}
+
+// TestAForeignCountHeaderDoesNotSetTheAttemptOnABroker is
+// TestAForeignCountHeaderDoesNotSetTheAttempt on RabbitMQ, with a native
+// producer setting the headers.
+func TestAForeignCountHeaderDoesNotSetTheAttemptOnABroker(t *testing.T) {
+	for name, foreign := range map[string]any{
+		"99": int64(99), "4294967295": int64(math.MaxUint32), "a decimal string": "7",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := brokerConfig(t)
+			cl, b := openSubscription(t, cfg, true)
+			names, err := b.Names("orders", "workers")
+			if err != nil {
+				t.Fatalf("naming the subscription: %v", err)
+			}
+			t.Cleanup(func() { dropSubscription(t, cfg, names) })
+			cons := consumeOn(t, cl, "orders", "workers")
+			if err := rawChannel(t, cfg).PublishWithContext(t.Context(), "", names.Queue, false, false, amqp.Publishing{
+				Headers: amqp.Table{rq.DeliveryCountHeader: foreign, rq.AcquiredCountHeader: foreign},
+				Body:    []byte("moved here by a shovel"),
+			}); err != nil {
+				t.Fatalf("publishing natively: %v", err)
+			}
+			if got, want := alwaysFailing(t, cons, 3), []int{1, 2, 3}; !slices.Equal(got, want) {
+				t.Fatalf("a message published with both count headers at %v was attempted as %v, want %v", foreign, got, want)
+			}
+		})
+	}
+}
+
+// deadLetterAfter are the ways a message of orders/workers becomes a dead
+// letter on a real broker, and the attempts a handler that always fails is
+// given at it by a consumer with MaxAttempts 3, from RabbitMQ 4.3 and before
+// it from 4.0. RabbitMQ 3.13 carries nothing into the next queue.
+var deadLetterAfter = []struct {
+	name string
+	// limited is a message the queue's own delivery limit dead-letters, which
+	// it has by default from RabbitMQ 4.0.
+	limited      bool
+	die          func(t *testing.T, cl *mq.Client)
+	since43, v40 []int
+}{
+	{name: "given up at once", since43: []int{1, 2, 3}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
+		giveUp(t, consumeOn(t, cl, "orders", "workers"))
+	}},
+	{name: "given up after delayed nacks", since43: []int{1, 2, 3}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
+		cons := consumeOn(t, cl, "orders", "workers")
+		for want := 1; want <= 3; want++ {
+			d := receiveOne(t, cons)
+			if d.Attempt != want {
+				t.Fatalf("after %d delayed nacks the delivery says Attempt %d, want %d", want-1, d.Attempt, want)
+			}
+			if err := d.Nack(mq.NackDelay(100 * time.Millisecond)); err != nil {
+				t.Fatalf("a delayed nack: %v", err)
+			}
+		}
+		giveUp(t, cons)
+	}},
+	{name: "given up after rejects", since43: []int{1, 2, 3}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
+		cons := consumeOn(t, cl, "orders", "workers")
+		rejectBack(t, cons, 3)
+		giveUp(t, cons)
+	}},
+	{name: "given up after closes", since43: []int{1, 2, 3}, v40: []int{5}, die: func(t *testing.T, cl *mq.Client) {
+		closeHolding(t, cl, 3)
+		giveUp(t, consumeOn(t, cl, "orders", "workers"))
+	}},
+	{name: "rejected past the delivery limit", limited: true, since43: []int{22}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
+		rejectBack(t, consumeOn(t, cl, "orders", "workers"), 21)
+	}},
+	{name: "closed on past the delivery limit", limited: true, since43: []int{22}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
+		closeHolding(t, cl, 21)
+	}},
+}
+
+// giveUp hands cons's next message to its queue's dead-letter route.
+func giveUp(t *testing.T, cons *mq.ConsumerHandle) {
+	t.Helper()
+	d := receiveOne(t, cons)
+	if err := d.Nack(mq.NackDeadLetter()); err != nil {
+		t.Fatalf("dead-lettering: %v", err)
+	}
+}
+
+// rejectBack returns cons's message to its queue so many times with
+// `basic.reject`, as another client does. RabbitMQ 4.3 counts that as a failed
+// delivery, and the driver's own nack not.
+func rejectBack(t *testing.T, cons *mq.ConsumerHandle, times int) {
+	t.Helper()
+	for range times {
+		d := receiveOne(t, cons)
+		native, ok := d.Native().(*amqp.Delivery)
+		if !ok {
+			t.Fatalf("Native is a %T", d.Native())
+		}
+		if err := native.Reject(true); err != nil {
+			t.Fatalf("rejecting: %v", err)
+		}
+	}
+}
+
+// closeHolding opens so many consumers on orders/workers, one after another,
+// and closes each as it holds the message.
+func closeHolding(t *testing.T, cl *mq.Client, times int) {
+	t.Helper()
+	for range times {
+		cons := consumeOn(t, cl, "orders", "workers")
+		receiveOne(t, cons)
+		if err := cons.Close(); err != nil {
+			t.Fatalf("closing the consumer with its delivery unsettled: %v", err)
+		}
+	}
+}
+
+// openDeadLetters opens a client on RabbitMQ whose orders/workers dead-letters
+// into the topic dead, with a consumer on that, and publishes one message to
+// orders. The topology goes with the test.
+func openDeadLetters(t *testing.T, limited bool) (cl *mq.Client, dead *mq.ConsumerHandle, cfg rq.Config) {
+	t.Helper()
+	cfg = brokerConfig(t)
+	cfg.DeadLetter, cfg.DeadLetterTopic = true, "dead"
+	cl, b := openSubscription(t, cfg, true)
+	if limited && !brokerAtLeast(t, cl, 4, 0) {
+		t.Skip("a quorum queue has no delivery limit by default before RabbitMQ 4.0")
+	}
+	dead = consumeOn(t, cl, "dead", "reader")
+	if err := consumeOn(t, cl, "orders", "workers").Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, sub := range [][2]string{{"orders", "workers"}, {"dead", "reader"}} {
+		names, err := b.Names(sub[0], sub[1])
+		if err != nil {
+			t.Fatalf("naming the subscription: %v", err)
+		}
+		t.Cleanup(func() { dropSubscription(t, cfg, names) })
+	}
+	if err := publishOn(t, cl, "orders").Publish(t.Context(), &mq.Message{Body: []byte("b")}); err != nil {
+		t.Fatalf("publishing: %v", err)
+	}
+	return cl, dead, cfg
+}
+
+// TestADeadLetterStartsAtTheFirstAttemptOnABroker is
+// TestADeadLetterStartsAtTheFirstAttempt on RabbitMQ.
+func TestADeadLetterStartsAtTheFirstAttemptOnABroker(t *testing.T) {
+	for _, tc := range deadLetterAfter {
+		t.Run(tc.name, func(t *testing.T) {
+			cl, dead, _ := openDeadLetters(t, tc.limited)
+			tc.die(t, cl)
+			want := []int{1, 2, 3}
+			if brokerAtLeast(t, cl, 4, 0) {
+				want = tc.v40
+			}
+			if brokerAtLeast(t, cl, 4, 3) {
+				want = tc.since43
+			}
+			if got := alwaysFailing(t, dead, 3); !slices.Equal(got, want) {
+				t.Fatalf("the dead letter was attempted as %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestRunHandsOnEveryDeadLetterItCannotHandleOnABroker reads dead letters with a
+// client that may not declare, and so returns a failed message without a delay.
+// Run gives each letter up and publishes it to its own dead-letter topic.
+//
+// From RabbitMQ 4.3 the first return destroys a letter that has passed the
+// delivery limit, wherever that was. Run was told Attempt 1 for it, returned it,
+// and the message was gone.
+func TestRunHandsOnEveryDeadLetterItCannotHandleOnABroker(t *testing.T) {
+	for _, tc := range deadLetterAfter {
+		t.Run(tc.name, func(t *testing.T) {
+			cl, dead, cfg := openDeadLetters(t, tc.limited)
+			if err := dead.Close(); err != nil {
+				t.Fatal(err)
+			}
+			given := consumeOn(t, cl, "graveyard", "reader")
+			names, err := backendOf(t, cl).Names("graveyard", "reader")
+			if err != nil {
+				t.Fatalf("naming the subscription: %v", err)
+			}
+			t.Cleanup(func() { dropSubscription(t, cfg, names) })
+			tc.die(t, cl)
+
+			cfg.Declare, cfg.DeadLetter, cfg.DeadLetterTopic = false, false, ""
+			reader := openBroker(t, cfg)
+			t.Cleanup(func() { _ = reader.Close() })
+			ctx, cancel := contextWithTimeout(t, 30*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			ran := make(chan error, 1)
+			letters := consumeOn(t, reader, "dead", "reader")
+			go func() {
+				ran <- letters.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+					calls.Add(1)
+					return errors.New("the handler fails every time")
+				}), mq.WithDeadLetter("graveyard"), mq.WithRetryBackoff(mq.ConstantBackoff(10*time.Millisecond)))
+			}()
+			got := make([]mq.Delivery, 1)
+			waited, stop := contextWithTimeout(t, 10*time.Second)
+			defer stop()
+			if _, err := given.Receive(waited, got); err != nil {
+				t.Fatalf("nothing was handed on after %d call(s) of the handler: %v", calls.Load(), err)
+			}
+			if string(got[0].Body) != "b" {
+				t.Errorf("the message handed on is %q, want %q", got[0].Body, "b")
+			}
+			if err := got[0].Ack(); err != nil {
+				t.Errorf("acknowledging it: %v", err)
+			}
+			if n := calls.Load(); n > mq.DefaultMaxAttempts {
+				t.Errorf("the handler was called %d times, want at most %d", n, mq.DefaultMaxAttempts)
+			}
+			cancel()
+			if err := <-ran; err != nil && !errors.Is(err, context.Canceled) {
+				t.Errorf("Run: %v", err)
+			}
+		})
 	}
 }
 

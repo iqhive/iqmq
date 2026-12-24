@@ -635,7 +635,12 @@ func DecodeForTest(b *Backend, d *amqp.Delivery, quorum bool) (*mq.Message, mq.D
 		msg    mq.Message
 		fields protocol.Fields
 	)
-	info, err := decode(b.proto, &msg, &fields, d, b.options(mq.MetadataNativeStrict), "orders", "workers", quorum, b.clock.Now())
+	n, err := b.names("orders", "workers")
+	if err != nil {
+		return nil, mq.DeliveryInfo{}, err
+	}
+	counts := counting{quorum: quorum, broker: b.fx.version, queue: n.Queue, delayed: n.DelayExchange}
+	info, err := decode(b.proto, &msg, &fields, d, b.options(mq.MetadataNativeStrict), "orders", "workers", counts, b.clock.Now())
 	return &msg, info, err
 }
 
@@ -709,14 +714,14 @@ func LateAdmissionForTest(b *Backend, body string) error {
 	}
 	s := srcs[0]
 	s.mu.Lock()
-	gen := s.gen
+	gen, cn := s.gen, s.chConn
 	s.mu.Unlock()
 	d := &amqp.Delivery{DeliveryTag: 1, Body: []byte(body)}
 	// A nil `dead` channel is the slot wait's channel-death exit removed, and
 	// it is right here: this seam admits ONE delivery into a table that has
 	// every slot free, so `claimSlot` never waits and never reaches the
 	// select (round 1, rigour-6).
-	if err := s.admit(s.b.ctx, gen, newStore(s.prefetch), nil, d); err != nil {
+	if err := s.admit(s.b.ctx, gen, s.newStore(cn), nil, d); err != nil {
 		return err
 	}
 	s.claimLost(0, nil)
@@ -745,7 +750,7 @@ func SharedSlotForTest(b *Backend, first, second string) (string, string, error)
 	}
 	s := srcs[0]
 	s.mu.Lock()
-	gen := s.gen
+	gen, cn := s.gen, s.chConn
 	s.mu.Unlock()
 
 	got := make([]mq.DriverDelivery, 1)
@@ -760,7 +765,7 @@ func SharedSlotForTest(b *Backend, first, second string) (string, string, error)
 		d := &amqp.Delivery{DeliveryTag: uint64(i + 1), Body: []byte(body)}
 		// nil `dead`, for [LateAdmissionForTest]'s reason: the table is
 		// invalidated before the second admission, so neither waits.
-		if err := s.admit(s.b.ctx, gen, newStore(s.prefetch), nil, d); err != nil {
+		if err := s.admit(s.b.ctx, gen, s.newStore(cn), nil, d); err != nil {
 			return "", "", err
 		}
 		n, err := s.adapter.Fetch(s.b.ctx, got)

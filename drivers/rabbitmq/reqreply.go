@@ -536,7 +536,7 @@ func (r *requester) pump(ch client.ChannelAlias, replies <-chan amqp.Delivery) {
 			// reused: the borrowing rule runs out at the end of this
 			// iteration, and there is no settlement to extend it. An
 			// unwrapped reply is the envelope decoder's own storage already.
-			if _, err := decode(r.b.proto, &msg, &fields, &d, r.b.options(mq.MetadataNativeStrict), "", "", false, r.b.clock.Now()); err != nil {
+			if _, err := decode(r.b.proto, &msg, &fields, &d, r.b.options(mq.MetadataNativeStrict), "", "", counting{}, r.b.clock.Now()); err != nil {
 				continue
 			}
 			var reply *mq.Message

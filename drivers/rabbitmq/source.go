@@ -218,15 +218,21 @@ type source struct {
 type store struct {
 	msgs []mq.Message
 	flds []protocol.Fields
+	// counts is how the broker this attachment is on counts its deliveries.
+	counts counting
 }
 
-// newStore is one attachment's storage, sized to the prefetch because that is
-// the token table's capacity and therefore the highest slot index it can hand
-// out.
-func newStore(prefetch int) *store {
+// newStore is the storage of an attachment on cn, sized to the prefetch because
+// that is the token table's capacity and therefore the highest slot index it
+// can hand out.
+func (s *source) newStore(cn client.Conn) *store {
 	return &store{
-		msgs: make([]mq.Message, prefetch),
-		flds: make([]protocol.Fields, prefetch),
+		msgs: make([]mq.Message, s.prefetch),
+		flds: make([]protocol.Fields, s.prefetch),
+		counts: counting{
+			quorum: s.b.fx.quorum, broker: versionOf(cn),
+			queue: s.names.Queue, delayed: s.names.DelayExchange,
+		},
 	}
 }
 
@@ -557,7 +563,7 @@ func (s *source) attachLocked(ctx context.Context) error {
 	}
 
 	pctx, pcancel := context.WithCancel(s.b.ctx)
-	st := newStore(s.prefetch)
+	st := s.newStore(cn)
 	// The closed check, the install and the pump's REGISTRATION are one
 	// critical section, for [sink.attach]'s reason and with the same
 	// consequence if they are not: the check at the top of this function is
@@ -766,7 +772,7 @@ func (s *source) admit(ctx context.Context, gen uint32, st *store, dead <-chan *
 	}
 	slot := uint32(token)
 	msg, fields := &st.msgs[slot], &st.flds[slot]
-	info, err := decode(s.b.proto, msg, fields, d, s.opts, s.topic, s.sub, s.b.fx.quorum, s.b.clock.Now())
+	info, err := decode(s.b.proto, msg, fields, d, s.opts, s.topic, s.sub, st.counts, s.b.clock.Now())
 	if err != nil {
 		// A delivery this driver cannot map is a poison message: it is in
 		// the queue and nothing can read it. It is rejected onto the

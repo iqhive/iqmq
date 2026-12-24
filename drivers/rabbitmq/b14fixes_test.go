@@ -22,19 +22,20 @@ import (
 // both.
 //
 // Both names are driven through the same code, which is the point: the arm
-// names the header and everything else is identical, so a reading that handles
+// names the version and everything else is identical, so a reading that handles
 // one and not the other fails exactly one arm.
 func TestBothRedeliveryCounterNamesAreRead(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		header string
+		name    string
+		version string
+		header  string
 	}{
-		{"x-delivery-count (RabbitMQ 3.13, 4.1)", rabbitfake.DeliveryCountHeader},
-		{"x-acquired-count (RabbitMQ 4.3)", rabbitfake.AcquiredCountHeader},
+		{"x-delivery-count (RabbitMQ 3.13, 4.1)", "4.1.8", rabbitfake.DeliveryCountHeader},
+		{"x-acquired-count (RabbitMQ 4.3)", "4.3.5", rabbitfake.AcquiredCountHeader},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			broker, client := openFakeWith(t,
-				rabbitfake.Config{DeliveryCountName: tc.header}, declaring)
+				rabbitfake.Config{Version: tc.version}, declaring)
 			_ = broker
 			cons := consumeOn(t, client, "orders", "workers")
 			pub := publishOn(t, client, "orders")
@@ -70,7 +71,7 @@ func TestBothRedeliveryCounterNamesAreRead(t *testing.T) {
 // read whichever its header map yielded last, so from then on Attempt mostly
 // stayed at 2, or jumped ahead, and MaxAttempts could not fire on time.
 func TestAttemptRisesByOneAcrossAReturnOnRabbitMQ43(t *testing.T) {
-	_, client := openFakeWith(t, rabbitfake.Config{DeliveryCountName: rabbitfake.AcquiredCountHeader}, declaring)
+	_, client := openFakeWith(t, rabbitfake.Config{Version: "4.3.5"}, declaring)
 	cons := consumeOn(t, client, "orders", "workers")
 	pub := publishOn(t, client, "orders")
 	if err := pub.Publish(t.Context(), &mq.Message{Body: []byte("again")}); err != nil {

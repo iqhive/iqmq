@@ -1,6 +1,7 @@
 package rabbitmq
 
 import (
+	"math"
 	"strconv"
 	"time"
 
@@ -67,6 +68,9 @@ const (
 	// in full. So the driver carries the count it knows across the hop, and
 	// the delivery's Attempt is what the driver carried plus what the broker
 	// has counted on the parked copy's own entry.
+	//
+	// The entry stays on the message for as long as it lives, and counts only
+	// until the message leaves this subscription's queue ([counting.deadLetter]).
 	AttemptHeader = protocol.ReservedHeaderPrefix + "attempt"
 )
 
@@ -118,9 +122,9 @@ const (
 // `x-acquired-count` counts every time a consumer was handed the entry, and
 // `x-delivery-count` only the failed deliveries (a reject, a return by a
 // channel or connection close), so after either both arrive with different
-// values. On every version the larger of the two is how many times this queue
-// entry has been handed to a consumer before now, which is the count Attempt
-// is one more than (see [decode]).
+// values. Attempt is one more than the first of them the broker's version
+// writes for the entry, and [counting.returned] says when even that one is not
+// the entry's.
 //
 // A driver that read only `x-delivery-count` would report Attempt 1 on every
 // delivery a 4.3 broker requeued with `basic.nack`, which is the driver's own
@@ -133,10 +137,152 @@ const (
 	// return of a quorum queue's entry, and 4.3 on a failed delivery only.
 	DeliveryCountHeader = "x-delivery-count"
 	// AcquiredCountHeader is the count RabbitMQ 4.3 raises every time it
-	// hands a quorum queue's entry to a consumer. It is never smaller than
-	// [DeliveryCountHeader] when both arrive.
+	// hands a quorum queue's entry to a consumer.
 	AcquiredCountHeader = "x-acquired-count"
 )
+
+// The RabbitMQ releases that changed what the counts say.
+var (
+	// failuresCarried is the first release that starts a dead letter's entry
+	// in the next quorum queue with the failed deliveries of the ones before.
+	failuresCarried = rabbit.Version{Major: 4}
+	// acquiredCounts is the first release that writes [AcquiredCountHeader].
+	acquiredCounts = rabbit.Version{Major: 4, Minor: 3}
+)
+
+// defaultDeliveryLimit is how often RabbitMQ 4.0 and later let a quorum
+// queue's entry come back before they dead-letter or drop it, unless the queue
+// or a policy says otherwise.
+const defaultDeliveryLimit = 20
+
+// maxAttempt is the most an Attempt says, which is the most [AttemptHeader]
+// carries. A count past it stays there: 4294967295 in a foreign
+// `x-delivery-count` used to wrap to Attempt 0, which says the broker does not
+// count, and MaxAttempts never fired.
+const maxAttempt = math.MaxInt32
+
+// counting is what a source knows about how its deliveries were counted. It
+// belongs to one attachment, because the node the connection is on writes the
+// counts, and a rolling upgrade can put the next connection on another version.
+type counting struct {
+	// quorum is whether the queue counts at all.
+	quorum bool
+	// broker is the version of the node the deliveries come from, zero when
+	// it did not say.
+	broker rabbit.Version
+	// queue is the subscription's queue and delayed the exchange its delayed
+	// nacks are parked in on the plugin arm.
+	queue, delayed string
+}
+
+// attempt is d's Attempt: one more than the deliveries before it, 1 for the
+// first, and 0 from a queue that does not count for a message the driver has
+// not counted either.
+//
+// Those before a park are in [AttemptHeader], and the broker's count on the
+// parked copy is that NEW entry's own: [parkHeaders] strips the old entry's
+// count, so the two cover different deliveries and are added. The attempt was
+// the larger of the two, on the theory that the parked copy's count included
+// the deliveries before the park, and it does not: after two delayed
+// redeliveries an immediate requeue reported 3, 3, 3, 4, so MaxAttempts
+// compared a number that stood still until the new entry's count caught up
+// with the carried one.
+func (c counting) attempt(d *amqp.Delivery) uint32 {
+	before := countIn(d, AttemptHeader)
+	if before > maxAttempt || c.deadLetter(d) {
+		before = 0
+	}
+	if c.quorum {
+		before += min(c.returned(d), maxAttempt)
+	}
+	switch {
+	case before == 0 && !c.quorum:
+		return 0
+	case before >= maxAttempt:
+		return maxAttempt
+	default:
+		return uint32(before) + 1
+	}
+}
+
+// returned is how often the broker had handed d's queue entry to a consumer
+// before now, from the header its version keeps that count in.
+//
+// The header says so only on a redelivery. A quorum queue omits it on a first
+// delivery, so one found there is a producer's own, or was copied from an
+// earlier life of the message by a shovel or another tool that publishes a
+// message again with its headers. On a redelivery the broker has written its
+// count over it. The driver used to take the larger of the two headers on every
+// delivery: on 4.3 a producer's `x-delivery-count` stays until a delivery
+// fails, so a message published with 99 there was given up after one failure
+// (TestAForeignCountHeaderDoesNotSetTheAttempt).
+//
+// The exception is a dead letter. RabbitMQ 4.0 and later start its entry in the
+// next quorum queue with the deliveries that failed in the queues before, give
+// that number as the entry's count until it has its own, and mark the first
+// delivery redelivered for it. A dead letter therefore began at the attempt the
+// last consumer gave it up at, and was given up after one failure
+// (TestADeadLetterStartsAtTheFirstAttempt). Nothing tells that delivery from a
+// later one with the same number:
+//
+//   - From 4.3 the first delivery has the failed count in both headers, and
+//     equal counts are read as the first delivery's, which gives more attempts.
+//     A later one can have them too: once, when the entry's own count reaches the
+//     carried one, and each time when all its returns were failed deliveries,
+//     which the delivery limit bounds. Past the limit the failed count is given
+//     instead. The letter's next return of any kind destroys it when its queue
+//     has no dead-letter route, so its consumer has to give it up while it holds
+//     it (TestRunHandsOnEveryDeadLetterItCannotHandleOnABroker).
+//   - From 4.0 to 4.2 there is only the one header, and the first delivery is
+//     told by the numbers it mostly has: 1 for a letter that was given up with
+//     no other failure, and one past the limit, which the entry's own count does
+//     not reach. So the second delivery says Attempt 1 as well. Any other number
+//     is read as the entry's own, and a letter consumers closed on before it was
+//     given up starts at that much more.
+func (c counting) returned(d *amqp.Delivery) int64 {
+	if !d.Redelivered {
+		return 0
+	}
+	failed := countIn(d, DeliveryCountHeader)
+	if c.broker.AtLeast(acquiredCounts) {
+		n := countIn(d, AcquiredCountHeader)
+		switch {
+		case !c.deadLetter(d):
+			return n
+		case failed > defaultDeliveryLimit:
+			return failed
+		case n == failed:
+			return 0
+		default:
+			return n
+		}
+	}
+	if (failed == 1 || failed > defaultDeliveryLimit) && c.broker.AtLeast(failuresCarried) && c.deadLetter(d) {
+		return 0
+	}
+	return failed
+}
+
+// deadLetter reports whether d's message came into this queue as a dead
+// letter, or as one published again: its latest dead-lettering was not this
+// subscription's own delay bringing it back. The counts of its earlier
+// deliveries are then another subscription's, or were settled already, the
+// driver's own in [AttemptHeader] included: a message given up after five
+// delayed attempts reached the consumer of its dead-letter topic at Attempt 5
+// (TestADeadLetterStartsAtTheFirstAttempt).
+func (c counting) deadLetter(d *amqp.Delivery) bool {
+	deaths, ok := d.Headers[deathHeader].([]any)
+	return ok && len(deaths) > 0 && !expiredFromDelay(d.Headers, c.queue) && d.Exchange != c.delayed
+}
+
+// countIn is the count d carries under key, or 0 when there is none to read.
+func countIn(d *amqp.Delivery, key string) int64 {
+	n, ok := asInt(d.Headers[key])
+	if !ok || n < 0 {
+		return 0
+	}
+	return n
+}
 
 // emptyBody is the body an EMPTY publication comes back as: non-nil and zero
 // length, which is what tells it apart from a nil one.
@@ -700,7 +846,7 @@ func decode(
 	d *amqp.Delivery,
 	o protocol.Options,
 	topic, sub string,
-	quorum bool,
+	counts counting,
 	now time.Time,
 ) (mq.DeliveryInfo, error) {
 	dst.Reset()
@@ -719,44 +865,11 @@ func decode(
 	fields.Durable = d.DeliveryMode == deliveryPersistent
 	fields.Expiration = d.Expiration
 
-	// Attempt. A QUORUM queue counts redeliveries, so the attempt is
-	// one more than the count -- and the count's ABSENCE is what a driver
-	// gets wrong: RabbitMQ omits `x-delivery-count` on a FIRST delivery and
-	// sends it from the second onwards. A driver that keyed the attempt on
-	// the header's presence therefore reported zero -- "the broker does not
-	// count attempts", which the specification makes a different statement -- for every
-	// first delivery, and MaxAttempts could then not tell a first
-	// delivery from an uncounted one. So the attempt is 1 whenever the queue
-	// counts at all, and the header raises it.
-	//
-	// A CLASSIC queue does not carry the header ever, and the attempt then
-	// stays zero, which is the honest answer: the broker is not counting.
-	//
-	// The count is the LARGER of the two headers, for the reason on
-	// [AcquiredCountHeader]: RabbitMQ 4.3 sends both after a return, with
-	// different values, and the header table is a map.
-	attempt := uint32(0)
-	if quorum {
-		attempt = 1
-	}
-	var (
-		counted = int64(-1)
-		carried uint32
-		nilBody bool
-	)
+	var nilBody bool
 	for k, v := range d.Headers {
 		switch k {
-		case DeliveryCountHeader, AcquiredCountHeader:
-			if n, ok := asInt(v); ok && n > counted {
-				counted = n
-			}
-			continue
-		case AttemptHeader:
-			// The driver's own count across a delayed redelivery. See
-			// [AttemptHeader].
-			if n, ok := asInt(v); ok && n > 0 && n <= int64(^uint32(0)>>1) {
-				carried = uint32(n)
-			}
+		case DeliveryCountHeader, AcquiredCountHeader, AttemptHeader:
+			// They are the delivery's Attempt ([counting.attempt]).
 			continue
 		case NilBodyHeader:
 			nilBody = true
@@ -774,25 +887,6 @@ func decode(
 			continue
 		}
 		fields.Entries = append(fields.Entries, e)
-	}
-	if quorum && counted >= 0 {
-		attempt = uint32(counted) + 1
-	}
-	if carried > 0 {
-		// The message had been delivered `carried` times before it was
-		// parked, and the broker's count on the parked copy is that NEW
-		// entry's own: [parkHeaders] strips the old entry's count, so the
-		// two cover different deliveries and the attempt is their SUM. It
-		// was the larger of the two, on the theory that the parked copy's
-		// count included the deliveries before the park, and it does not:
-		// after two delayed redeliveries an immediate requeue reported
-		// 3, 3, 3, 4, so MaxAttempts compared a number that stood still
-		// until the new entry's count caught up with the carried one.
-		//
-		// The floor of one is a classic queue, which counts nothing and
-		// leaves `attempt` at zero: this delivery is still one more than
-		// the carried count.
-		attempt = carried + max(attempt, 1)
 	}
 	if err := proto.Restore(dst, fields, o); err != nil {
 		return mq.DeliveryInfo{}, err
@@ -837,7 +931,7 @@ func decode(
 		Source:       d.RoutingKey,
 		Subscription: sub,
 		ReceivedAt:   now,
-		Attempt:      attempt,
+		Attempt:      counts.attempt(d),
 		Redelivered:  d.Redelivered,
 	}
 	if d.DeliveryTag > 0 {

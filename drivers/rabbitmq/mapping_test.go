@@ -2,6 +2,7 @@ package rabbitmq_test
 
 import (
 	"bytes"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,7 @@ func TestDeliveryCountIsReadWhateverWidthItArrivesIn(t *testing.T) {
 				Exchange:    "orders",
 				RoutingKey:  "orders",
 				DeliveryTag: 7,
+				Redelivered: tc.v != nil,
 				Headers:     headers,
 				Body:        []byte("b"),
 			}, true)
@@ -70,7 +72,10 @@ func TestDeliveryCountIsReadWhateverWidthItArrivesIn(t *testing.T) {
 // makes an attempt of zero "the broker does not count attempts" rather than
 // "this is the first".
 func TestClassicQueueReportsNoAttempt(t *testing.T) {
-	d := &amqp.Delivery{Exchange: "orders", DeliveryTag: 1, Headers: amqp.Table{"x-delivery-count": int64(5)}, Body: []byte("b")}
+	d := &amqp.Delivery{
+		Exchange: "orders", DeliveryTag: 1, Redelivered: true,
+		Headers: amqp.Table{"x-delivery-count": int64(5)}, Body: []byte("b"),
+	}
 	if info := decodeInfo(t, d, false); info.Attempt != 0 {
 		t.Fatalf("a classic queue reported Attempt %d: the header is a quorum-queue field and a driver that read it off a classic queue would be reading somebody else's number", info.Attempt)
 	}
@@ -79,52 +84,108 @@ func TestClassicQueueReportsNoAttempt(t *testing.T) {
 	}
 }
 
-// TestAttemptIsTheLargerOfTheTwoCountHeaders decodes the count headers a real
-// broker put on one quorum queue entry as it was handed back in turn by two
-// requeueing nacks, a requeueing reject and two channel closes.
+// TestAttemptIsReadFromTheBrokersOwnCount decodes the count headers a real
+// broker puts on a quorum queue's entry, and those it leaves there from a
+// producer or from the message's last queue.
 //
 // RabbitMQ 4.3.5 sends `x-acquired-count` for every return and, from the
 // first reject or close, `x-delivery-count` beside it counting only those, so
 // the two arrive together with different values. The header table is a map,
 // and the driver used to take whichever count its iteration reached last: one
 // delivery decoded 200 times reported Attempt 2 or 4 at random, and on a
-// broker MaxAttempts never fired once a message had been returned. Each row
-// is decoded many times so that an answer that follows map order fails.
-func TestAttemptIsTheLargerOfTheTwoCountHeaders(t *testing.T) {
-	type counts struct{ delivery, acquired int64 } // -1 is absent
+// broker MaxAttempts never fired once a message had been returned. Then it took
+// the larger, which is a producer's when the broker has not written its own.
+// Each row is decoded many times so that an answer that follows map order
+// fails.
+//
+// The 4.3.5 and 4.2.9 rows are what those releases sent; the 3.13.7 row for a
+// dead letter follows its source.
+func TestAttemptIsReadFromTheBrokersOwnCount(t *testing.T) {
+	b := offlineBackend(t)
+	names, err := b.Names("orders", "workers")
+	if err != nil {
+		t.Fatalf("naming the subscription: %v", err)
+	}
+	const absent = int64(-1)
+	died := func(queue, reason string) []any {
+		return []any{amqp.Table{"queue": queue, "reason": reason, "count": int64(1)}}
+	}
+	var (
+		rejected   = died("orders.archive", "rejected")
+		limited    = died("orders.archive", "delivery_limit")
+		delayed    = died(names.Queue+".delay.100", "expired")
+		otherDelay = died("orders.archive.delay.100", "expired")
+	)
 	for _, tc := range []struct {
-		name   string
-		counts counts
-		want   uint32
+		name               string
+		version            string
+		first              bool
+		delivery, acquired int64
+		carried            int64
+		deaths             []any
+		exchange           string
+		want               uint32
 	}{
-		{"4.3.5 after nack", counts{-1, 1}, 2},
-		{"4.3.5 after nack, nack", counts{-1, 2}, 3},
-		{"4.3.5 after nack, nack, reject", counts{1, 3}, 4},
-		{"4.3.5 after nack, nack, reject, close", counts{2, 4}, 5},
-		{"4.3.5 after nack, nack, reject, close, close", counts{3, 5}, 6},
-		{"4.3.5 after nack, nack, reject, close, close, nack", counts{3, 6}, 7},
-		{"4.2.9 after nack, nack, reject", counts{3, -1}, 4},
-		{"4.2.9 after nack, nack, reject, close, close, nack", counts{6, -1}, 7},
+		{name: "after nack", version: "4.3.5", delivery: absent, acquired: 1, want: 2},
+		{name: "after nack, nack", version: "4.3.5", delivery: absent, acquired: 2, want: 3},
+		{name: "after nack, nack, reject", version: "4.3.5", delivery: 1, acquired: 3, want: 4},
+		{name: "after nack, nack, reject, close", version: "4.3.5", delivery: 2, acquired: 4, want: 5},
+		{name: "after nack, nack, reject, close, close", version: "4.3.5", delivery: 3, acquired: 5, want: 6},
+		{name: "after nack, nack, reject, close, close, nack", version: "4.3.5", delivery: 3, acquired: 6, want: 7},
+		{name: "after nack, nack, reject", version: "4.2.9", delivery: 3, acquired: absent, want: 4},
+		{name: "after nack, nack, reject, close, close, nack", version: "4.2.9", delivery: 6, acquired: absent, want: 7},
+		{name: "after close, close", version: "4.3.5", delivery: 2, acquired: 2, want: 3},
+
+		{name: "a producer's counts on a first delivery", version: "4.3.5", first: true, delivery: 4, acquired: 7, want: 1},
+		{name: "a producer's counts on a first delivery", version: "4.2.9", first: true, delivery: 4, acquired: 7, want: 1},
+		{name: "a producer's x-delivery-count after nack", version: "4.3.5", delivery: 99, acquired: 1, want: 2},
+		{name: "a producer's x-acquired-count after nack", version: "4.2.9", delivery: 1, acquired: 99, want: 2},
+		{name: "a broker that did not say its version, after nack", delivery: 1, acquired: 99, want: 2},
+		{name: "a count no Attempt can say", version: "4.3.5", delivery: absent, acquired: math.MaxUint32, want: math.MaxInt32},
+		{name: "a count no Attempt can say", version: "4.2.9", delivery: math.MaxUint32, acquired: absent, want: math.MaxInt32},
+		{name: "a count that says nothing", version: "4.3.5", delivery: absent, acquired: -5, want: 1},
+
+		{name: "a dead letter's first delivery", version: "4.3.5", delivery: 4, acquired: 4, deaths: rejected, want: 1},
+		{name: "a dead letter after nack", version: "4.3.5", delivery: 4, acquired: 1, deaths: rejected, want: 2},
+		{name: "a dead letter after nack, reject", version: "4.3.5", delivery: 5, acquired: 2, deaths: rejected, want: 3},
+		{name: "a dead letter at the limit", version: "4.3.5", delivery: 20, acquired: 20, deaths: rejected, want: 1},
+		{name: "a dead letter past the limit", version: "4.3.5", delivery: 21, acquired: 21, deaths: limited, want: 22},
+		{name: "a dead letter past the limit, nacked twice before the upgrade", version: "4.3.5", delivery: 21, acquired: 2, deaths: limited, want: 22},
+		{name: "a dead letter's first or second delivery", version: "4.2.9", delivery: 1, acquired: absent, deaths: rejected, want: 1},
+		{name: "a dead letter after nack, nack", version: "4.2.9", delivery: 2, acquired: absent, deaths: rejected, want: 3},
+		{name: "a dead letter at the last delivery the limit allows", version: "4.2.9", delivery: 20, acquired: absent, deaths: rejected, want: 21},
+		{name: "a dead letter past the last queue's limit", version: "4.2.9", delivery: 21, acquired: absent, deaths: limited, want: 1},
+		{name: "a dead letter after nack", version: "3.13.7", delivery: 1, acquired: absent, deaths: rejected, want: 2},
+
+		{name: "the driver's count on a dead letter", version: "4.3.5", first: true, delivery: absent, acquired: absent, carried: 5, deaths: rejected, want: 1},
+		{name: "the driver's count from another queue's delay", version: "4.3.5", first: true, delivery: absent, acquired: absent, carried: 5, deaths: otherDelay, want: 1},
+		{name: "the driver's count after its delay", version: "4.3.5", first: true, delivery: absent, acquired: absent, carried: 5, deaths: delayed, want: 6},
+		{name: "the driver's count after its delay and a close", version: "4.3.5", delivery: 1, acquired: 1, carried: 5, deaths: delayed, want: 7},
+		{name: "the driver's count after its delay and a nack", version: "4.2.9", delivery: 1, acquired: absent, carried: 5, deaths: delayed, want: 7},
+		{name: "the driver's count after the plugin's delay of a dead letter", version: "4.3.5", first: true, delivery: absent, acquired: absent, carried: 5, deaths: rejected, exchange: names.DelayExchange, want: 6},
+		{name: "the driver's count beside a broker's that passes it", version: "4.3.5", delivery: absent, acquired: math.MaxUint32, carried: 5, deaths: delayed, want: math.MaxInt32},
+		{name: "a carried count no park writes", version: "4.3.5", first: true, delivery: absent, acquired: absent, carried: math.MaxUint32, want: 1},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			b := offlineBackend(t)
+		t.Run(tc.version+"/"+tc.name, func(t *testing.T) {
+			headers := amqp.Table{}
+			if tc.delivery != absent {
+				headers[rq.DeliveryCountHeader] = tc.delivery
+			}
+			if tc.acquired != absent {
+				headers[rq.AcquiredCountHeader] = tc.acquired
+			}
+			if tc.carried != 0 {
+				headers[rq.AttemptHeader] = tc.carried
+			}
+			if tc.deaths != nil {
+				headers["x-death"] = tc.deaths
+			}
 			seen := map[uint32]int{}
 			for range 200 {
-				headers := amqp.Table{}
-				if tc.counts.delivery >= 0 {
-					headers[rq.DeliveryCountHeader] = tc.counts.delivery
-				}
-				if tc.counts.acquired >= 0 {
-					headers[rq.AcquiredCountHeader] = tc.counts.acquired
-				}
-				_, info, err := rq.DecodeForTest(b, &amqp.Delivery{
-					Exchange: "orders", RoutingKey: "orders", DeliveryTag: 7,
-					Headers: headers, Redelivered: true, Body: []byte("b"),
-				}, true)
-				if err != nil {
-					t.Fatalf("decoding a delivery: %v", err)
-				}
-				seen[info.Attempt]++
+				seen[rq.AttemptForTest(b, tc.version, &amqp.Delivery{
+					Exchange: tc.exchange, RoutingKey: names.Queue, DeliveryTag: 7,
+					Headers: headers, Redelivered: !tc.first, Body: []byte("b"),
+				})]++
 			}
 			if len(seen) != 1 || seen[tc.want] != 200 {
 				t.Fatalf("one delivery decoded 200 times reported these attempts (attempt: times) %v, want %d every time", seen, tc.want)

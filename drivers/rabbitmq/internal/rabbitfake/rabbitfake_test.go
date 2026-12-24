@@ -517,6 +517,89 @@ func TestDeliveryCountIsQuorumOnly(t *testing.T) {
 	}
 }
 
+// TestACountHeaderIsTheBrokersOnlyOnceItHasACount follows one message, published
+// with both count headers set, through three queues, as RabbitMQ 4.3.5, 4.2.9,
+// 4.1.8 and 4.0.9 were measured to hand it out. A producer's header stays until
+// the broker has a count to write there, and a dead letter starts its next queue
+// with the failed deliveries of all those before, marked redelivered.
+//
+// 3.13 follows its source: it carries nothing into the next queue.
+func TestACountHeaderIsTheBrokersOnlyOnceItHasACount(t *testing.T) {
+	type seen struct {
+		redelivered        bool
+		acquired, delivery any
+	}
+	const foreignAcquired, foreignDelivery = int64(7), int64(4)
+	first := seen{false, foreignAcquired, foreignDelivery}
+	only := func(delivery int64) seen { return seen{true, foreignAcquired, delivery} }
+	both := func(acquired, delivery int64) seen { return seen{true, acquired, delivery} }
+	queues := []string{"source", "next", "last"}
+	settle := func(ch client.Channel, tag uint64, how string) (dead bool, err error) {
+		switch how {
+		case "nack":
+			return false, ch.Nack(tag, false, true)
+		case "reject":
+			return false, ch.Reject(tag, true)
+		case "nack for good":
+			return true, ch.Nack(tag, false, false)
+		case "reject for good":
+			return true, ch.Reject(tag, false)
+		default:
+			return false, ch.Close()
+		}
+	}
+	steps := []string{"nack", "reject", "close", "nack for good", "nack", "close", "reject for good", "nack", "close"}
+	for version, want := range map[string][]seen{
+		"4.3.5":  {first, {true, int64(1), foreignDelivery}, both(2, 1), both(3, 2), both(2, 2), both(1, 2), both(2, 3), both(4, 4), both(1, 4)},
+		"4.2.9":  {first, only(1), only(2), only(3), only(2), only(1), only(2), only(4), only(1)},
+		"3.13.7": {first, only(1), only(2), only(3), first, only(1), only(2), first, only(1)},
+	} {
+		t.Run(version, func(t *testing.T) {
+			b := newBroker(t, rabbitfake.Config{Version: version})
+			conn := dial(t, b)
+			ch := openChannel(t, conn)
+			for i, q := range queues {
+				args := amqp.Table{amqp.QueueTypeArg: amqp.QueueTypeQuorum}
+				if i+1 < len(queues) {
+					args[rabbitfake.DeadLetterExchangeArg], args[rabbitfake.DeadLetterRoutingKeyArg] = "", queues[i+1]
+				}
+				if _, err := ch.QueueDeclare(q, true, false, false, false, args); err != nil {
+					t.Fatalf("declaring %s: %v", q, err)
+				}
+			}
+			if err := ch.PublishWithContext(t.Context(), "", queues[0], false, false, amqp.Publishing{
+				Headers: amqp.Table{
+					rabbitfake.AcquiredCountHeader: foreignAcquired, rabbitfake.DeliveryCountHeader: foreignDelivery,
+				},
+				Body: []byte("b"),
+			}); err != nil {
+				t.Fatalf("publishing: %v", err)
+			}
+			at := 0
+			for i, how := range steps {
+				reader := openChannel(t, conn)
+				d := recv(t, consume(t, reader, queues[at], "c", false))
+				// So that the reader is not handed the message it puts back.
+				if err := reader.Cancel("c", false); err != nil {
+					t.Fatalf("delivery %d: cancelling: %v", i+1, err)
+				}
+				got := seen{d.Redelivered, d.Headers[rabbitfake.AcquiredCountHeader], d.Headers[rabbitfake.DeliveryCountHeader]}
+				if got != want[i] {
+					t.Fatalf("delivery %d, from %s, arrived with {redelivered acquired delivery} %v, want %v", i+1, queues[at], got, want[i])
+				}
+				dead, err := settle(reader, d.DeliveryTag, how)
+				if err != nil {
+					t.Fatalf("delivery %d: %s: %v", i+1, how, err)
+				}
+				if dead {
+					at++
+				}
+				_ = reader.Close()
+			}
+		})
+	}
+}
+
 // TestMismatchedRedeclareIsAPreconditionFailure is what makes
 // `internal/rabbit`'s validate-before-the-first-frame rule worth having.
 //

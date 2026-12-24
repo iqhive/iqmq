@@ -40,8 +40,8 @@ const (
 	DeliveryCountHeader = "x-delivery-count"
 	// AcquiredCountHeader is the count RabbitMQ 4.3 raises every time it hands
 	// a queue entry to a consumer, beside an `x-delivery-count` it then raises
-	// only for a failed delivery (a requeueing reject, a return by a channel
-	// close). The fake counts a return after [ChannelHandle.CancelConsumer] as
+	// only for a failed delivery (a reject, a return by a channel close). The
+	// fake counts a return after [ChannelHandle.CancelConsumer] as
 	// a failed one, because the delivery goes back with the channel's close; a
 	// real 4.3 consumer timeout puts it back itself and counts it in
 	// `x-acquired-count` alone.
@@ -49,9 +49,8 @@ const (
 	// Measured against real brokers: 3.13.7, 4.1.8 and 4.2.9 send
 	// `x-delivery-count` alone, counting every return, and 4.3.5 sends
 	// `x-acquired-count` from the first return and both after a reject or a
-	// close, with different values. [Config.DeliveryCountName] is how a test
-	// says which broker it is imitating, so the driver's reading of both can
-	// be held without containers.
+	// close, with different values. [Config.Version] decides which of them
+	// this broker sends ([Broker.deliveryHeaders]).
 	AcquiredCountHeader = "x-acquired-count"
 )
 
@@ -96,13 +95,15 @@ type message struct {
 	// redelivered is `basic.deliver`'s redelivered flag, set once the message
 	// has been handed out and given back.
 	redelivered bool
-	// attempts counts the deliveries that ended without an ack, which is what
-	// a quorum queue's `x-delivery-count` reports up to RabbitMQ 4.2 and its
-	// `x-acquired-count` from 4.3.
+	// attempts counts this queue entry's deliveries that ended without an
+	// ack, which is what a quorum queue's `x-delivery-count` reports up to
+	// RabbitMQ 4.2 and its `x-acquired-count` from 4.3. A dead-lettered copy
+	// is a new entry and starts from zero.
 	attempts uint64
-	// failed counts the deliveries that ended in a requeueing reject or a
-	// return by a channel close, which is what `x-delivery-count` reports
-	// from RabbitMQ 4.3: a requeueing `basic.nack` does not raise it.
+	// failed counts the deliveries RabbitMQ calls failed ([Broker.failsLocked]),
+	// which is what `x-delivery-count` reports from 4.3. From RabbitMQ 4.0 a
+	// dead-lettered copy keeps the count of the entry it was
+	// ([message.handedOut]).
 	failed uint64
 	// expiry is when the message dies where it now sits, or the zero time
 	// when it does not. It is computed on entry to each queue from the
@@ -886,6 +887,10 @@ func (b *Broker) deadLetterLocked(q *queue, m *message, reason DeathReason) {
 	dead.pub.Expiration = ""
 	dead.headerFrame = headerFramePayload(&dead.pub)
 	dead.redelivered = false
+	dead.attempts = 0
+	if !b.versionLocked().AtLeast(failuresCarried) {
+		dead.failed = 0
+	}
 	b.deadLetters = append(b.deadLetters, DeadLetter{
 		Message:    publicationOf(dead),
 		From:       q.name,
@@ -1052,6 +1057,18 @@ func (b *Broker) routeAndEnqueueLocked(exName, key string, m *message) (routed i
 		b.enqueueLocked(q, m)
 	}
 	return len(targets)
+}
+
+// handedOut is how often RabbitMQ says it handed m out before now: the
+// entry's own count, or for the first delivery of a dead-lettered copy the
+// failed deliveries it brought from the queues before. RabbitMQ 4.0 and later
+// put that number where the entry's count goes until there is one, and mark
+// the delivery redelivered for it.
+func (m *message) handedOut() uint64 {
+	if m.attempts == 0 {
+		return m.failed
+	}
+	return m.attempts
 }
 
 // clone copies a message so that two queues holding one publication hold two

@@ -13,6 +13,7 @@ import (
 	amqp "github.com/rabbitmq/amqp091-go"
 
 	"github.com/iqhive/iqmq/drivers/rabbitmq/internal/client"
+	"github.com/iqhive/iqmq/internal/rabbit"
 )
 
 // DelayHeader is the header the delayed-message plugin reads the delay out of.
@@ -1297,7 +1298,7 @@ func (b *Broker) requeueLocked(ch *fakeChan, fl *inflight, kind SettleKind, mult
 	ch.forgetLocked(fl)
 	fl.msg.redelivered = true
 	fl.msg.attempts++
-	if kind != SettleNack {
+	if b.failsLocked(kind, true) {
 		fl.msg.failed++
 	}
 	b.settlements = append(b.settlements, Settlement{
@@ -1321,11 +1322,28 @@ func (b *Broker) requeueLocked(ch *fakeChan, fl *inflight, kind SettleKind, mult
 func (b *Broker) rejectLocked(ch *fakeChan, fl *inflight, kind SettleKind, multiple bool) {
 	ch.forgetLocked(fl)
 	fl.msg.attempts++
+	if b.failsLocked(kind, false) {
+		fl.msg.failed++
+	}
 	b.settlements = append(b.settlements, Settlement{
 		Delivery: fl.id, Channel: ch.id, Tag: fl.tag, Queue: fl.q.name,
 		Message: publicationOf(fl.msg), Kind: kind, Multiple: multiple,
 	})
 	b.deadLetterLocked(fl.q, fl.msg, DeathRejected)
+}
+
+// failsLocked reports whether RabbitMQ counts a delivery that ended as kind as
+// a failed one: a return by a channel close always, a reject on 4.3, and on
+// 4.0 to 4.2 a reject or nack that does not requeue.
+func (b *Broker) failsLocked(kind SettleKind, requeue bool) bool {
+	switch {
+	case kind == SettleChannelClosed:
+		return true
+	case b.versionLocked().AtLeast(acquiredCounts):
+		return kind == SettleReject
+	default:
+		return !requeue
+	}
 }
 
 // pumpLocked hands out every message it can, to every consumer with capacity.
@@ -1431,7 +1449,7 @@ func (b *Broker) handOutLocked(q *queue, con *consumer, m *message) {
 
 		ConsumerTag: con.tag,
 		DeliveryTag: tag,
-		Redelivered: m.redelivered,
+		Redelivered: m.redelivered || q.quorum && m.handedOut() > 0,
 		Exchange:    m.exchange,
 		RoutingKey:  m.routingKey,
 		Body:        append([]byte(nil), m.pub.Body...),
@@ -1457,8 +1475,8 @@ func (b *Broker) handOutLocked(q *queue, con *consumer, m *message) {
 	ch.conn.enqueue(frame{kind: frDeliver, ch: ch, delivery: d, out: con.out})
 }
 
-// deliveryHeaders is the delivery's header table, `x-delivery-count` included
-// or excluded.
+// deliveryHeaders is the delivery's header table, with the broker's own counts
+// when it has any.
 //
 // The asymmetry is the specification's `(verify)` and the driver's capability table depends
 // on it: a quorum queue exposes the count and a classic queue has no such
@@ -1466,6 +1484,11 @@ func (b *Broker) handOutLocked(q *queue, con *consumer, m *message) {
 // delivery has no failed attempts behind it and a real broker omits the header
 // then -- so a driver reading a missing header as "attempt 1" is reading it
 // correctly, and a test for that needs the header to be genuinely absent.
+//
+// A header under either name that a producer set stays until the broker has a
+// count of its own to put there, as on RabbitMQ 4.3.5: on a first delivery
+// both are the producer's, after a requeueing nack only `x-delivery-count` is,
+// and after a requeueing reject or a channel close neither.
 func (b *Broker) deliveryHeaders(q *queue, m *message) amqp.Table {
 	h := cloneTable(m.pub.Headers)
 	var want bool
@@ -1475,26 +1498,38 @@ func (b *Broker) deliveryHeaders(q *queue, m *message) amqp.Table {
 	case DeliveryCountAlways:
 		want = true
 	default:
-		want = q.quorum && m.attempts > 0
-	}
-	name := b.cfg.DeliveryCountName
-	if name == "" {
-		name = DeliveryCountHeader
+		want = q.quorum && m.handedOut() > 0
 	}
 	if !want {
-		delete(h, DeliveryCountHeader)
-		delete(h, AcquiredCountHeader)
 		return h
 	}
 	if h == nil {
 		h = amqp.Table{}
 	}
-	h[name] = int64(m.attempts)
-	if name == AcquiredCountHeader && m.failed > 0 {
-		// RabbitMQ 4.3: the failed deliveries alone, beside the count.
+	if !b.versionLocked().AtLeast(acquiredCounts) {
+		h[DeliveryCountHeader] = int64(m.handedOut())
+		return h
+	}
+	h[AcquiredCountHeader] = int64(m.handedOut())
+	if m.failed > 0 {
 		h[DeliveryCountHeader] = int64(m.failed)
 	}
 	return h
+}
+
+// The RabbitMQ releases that changed how a quorum queue counts deliveries:
+// failuresCarried carries a dead-lettered message's failed deliveries into the
+// next queue (rabbit_fifo's maybe_set_msg_delivery_count, in 4.0 and not in
+// 3.13), and acquiredCounts writes [AcquiredCountHeader].
+var (
+	failuresCarried = rabbit.Version{Major: 4}
+	acquiredCounts  = rabbit.Version{Major: 4, Minor: 3}
+)
+
+// versionLocked is the version this broker reports.
+func (b *Broker) versionLocked() rabbit.Version {
+	v, _ := rabbit.ParseVersion(b.cfg.Version)
+	return v
 }
 
 // NotifyClose registers a listener for this channel's close, which is where a
