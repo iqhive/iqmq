@@ -2,10 +2,16 @@ package jetstream_test
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
+	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/nats-io/nats-server/v2/server"
 
 	mq "github.com/iqhive/iqmq"
 	nq "github.com/iqhive/iqmq/drivers/jetstream"
@@ -115,42 +121,269 @@ func TestOpenEndsTheDialAtItsContextsDeadline(t *testing.T) {
 	}
 }
 
-// TestOpensDeadlineDoesNotOutliveOpen holds the connection an Open with a
-// deadline made to that deadline only while Open runs.
+// TestCancellingOpenEndsTheDial is Open whose context is cancelled while the
+// server that accepted its connection says nothing.
 //
-// The dial is held to the context's deadline through the dialer and the socket
-// nats.go is handed. A write after the deadline, or a reconnection, held to it
-// as well would fail for the life of the connection, so the connection has to
-// answer a round trip after the deadline has passed, and again after it has
-// reconnected.
-func TestOpensDeadlineDoesNotOutliveOpen(t *testing.T) {
-	t.Parallel()
-	cfg := baseConfig(t)
-	cfg.ReconnectWait = 10 * time.Millisecond
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	b, err := nq.OpenBackend(ctx, cfg)
-	if err != nil {
-		t.Fatalf("open: %v", err)
+// Open went on for the rest of ConnectTimeout, and for all of it at every
+// other server, and then reported a deadline nobody had set. nats.go puts no
+// deadline on the TLS handshake of a wss:// address, so there Open went on for
+// as long as the server held the connection.
+func TestCancellingOpenEndsTheDial(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		scheme  string
+		servers int
+	}{
+		{"nats", "nats://", 1},
+		{"three servers", "nats://", 3},
+		{"tls", "tls://", 1},
+		{"ws", "ws://", 1},
+		{"wss", "wss://", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			accepted := make(chan struct{}, tc.servers)
+			addrs := make([]string, tc.servers)
+			for i := range addrs {
+				addrs[i] = tc.scheme + listen(t, func(c net.Conn) {
+					accepted <- struct{}{}
+					_, _ = io.Copy(io.Discard, c)
+				}).String()
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			opened := make(chan error, 1)
+			go func() {
+				b, err := nq.OpenBackend(ctx, nq.Config{Addrs: addrs})
+				if err == nil {
+					_ = b.Close()
+				}
+				opened <- err
+			}()
+			<-accepted
+			// The dial takes a context, and what comes after it does not.
+			time.Sleep(50 * time.Millisecond)
+			cancel()
+			select {
+			case err := <-opened:
+				if !errors.Is(err, context.Canceled) || mq.CodeOf(err) != mq.CodeCanceled || mq.IsRetryable(err) {
+					t.Errorf("a cancelled Open = %v (code %v, retryable %v), want the context's own error, Canceled and not retryable",
+						err, mq.CodeOf(err), mq.IsRetryable(err))
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("Open was still dialling 3s after its context was cancelled")
+			}
+		})
 	}
-	defer func() { _ = b.Close() }()
-	<-ctx.Done()
+}
 
-	if err := b.Ping(t.Context()); err != nil {
-		t.Fatalf("a round trip after the deadline of the Open that made the connection: %v", err)
+// TestConnectTimeoutEndsAHandshakeNobodyAnswers holds Open to ConnectTimeout
+// when its context has no deadline. nats.go sets none for the TLS handshake of
+// a wss:// address, where Open waited for as long as the server held the
+// connection.
+func TestConnectTimeoutEndsAHandshakeNobodyAnswers(t *testing.T) {
+	for _, scheme := range []string{"nats://", "ws://", "wss://"} {
+		t.Run(strings.TrimSuffix(scheme, "://"), func(t *testing.T) {
+			addr := listen(t, func(c net.Conn) { _, _ = io.Copy(io.Discard, c) })
+			opened := make(chan error, 1)
+			go func() {
+				b, err := nq.OpenBackend(t.Context(), nq.Config{Addrs: []string{scheme + addr.String()}, ConnectTimeout: 200 * time.Millisecond})
+				if err == nil {
+					_ = b.Close()
+				}
+				opened <- err
+			}()
+			select {
+			case err := <-opened:
+				if mq.CodeOf(err) != mq.CodeDeadlineExceeded || !mq.IsRetryable(err) {
+					t.Errorf("Open past its ConnectTimeout = %v (code %v, retryable %v), want DeadlineExceeded and retryable",
+						err, mq.CodeOf(err), mq.IsRetryable(err))
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("Open with a ConnectTimeout of 200ms was still dialling 3s later")
+			}
+		})
 	}
-	reconnects := b.Conn().Stats().Reconnects
-	if err := b.Conn().ForceReconnect(); err != nil {
-		t.Fatalf("ForceReconnect: %v", err)
+}
+
+// websocketServer starts an embedded server that takes websocket clients over
+// TLS too, and returns its addresses by scheme.
+func websocketServer(t *testing.T) map[string]string {
+	t.Helper()
+	srv, err := server.NewServer(&server.Options{
+		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true,
+		JetStream: true, StoreDir: t.TempDir(),
+		Websocket: server.WebsocketOpts{Host: "127.0.0.1", Port: -1, TLSConfig: selfSignedTLS(t)},
+	})
+	if err != nil {
+		t.Fatalf("server: %v", err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for b.Conn().Stats().Reconnects == reconnects || !b.Conn().IsConnected() {
-		if time.Now().After(deadline) {
-			t.Fatalf("the connection did not reconnect after the deadline of the Open that made it (status %v)", b.Conn().Status())
+	srv.Start()
+	t.Cleanup(func() { srv.Shutdown(); srv.WaitForShutdown() })
+	if !srv.ReadyForConnections(10 * time.Second) {
+		t.Fatal("the server did not become ready")
+	}
+	return map[string]string{
+		"nats://": srv.Addr().String(),
+		"wss://":  strings.TrimPrefix(srv.WebsocketURL(), "wss://"),
+	}
+}
+
+// websocketConfig is the configuration of a client of a [websocketServer] at
+// addr.
+func websocketConfig(t *testing.T, scheme, addr string) nq.Config {
+	t.Helper()
+	cfg := baseConfig(t)
+	cfg.Addrs = []string{scheme + addr}
+	cfg.ConnectTimeout, cfg.ReconnectWait = time.Second, 10*time.Millisecond
+	if scheme == "wss://" {
+		cfg.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+		cfg.InsecureSkipVerify = true
+	}
+	return cfg
+}
+
+// TestConnectTimeoutEndsAHandshakeThatIsTooSlow holds Open to ConnectTimeout
+// at a server whose every answer comes within it and whose whole handshake
+// does not. nats.go starts a wss:// connection's deadline afresh for the
+// upgrade and again for the server's INFO, so such a handshake went on for
+// several times as long.
+func TestConnectTimeoutEndsAHandshakeThatIsTooSlow(t *testing.T) {
+	addr := websocketServer(t)["wss://"]
+	slow := listen(t, func(c net.Conn) {
+		up, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Errorf("dial the server: %v", err)
+			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		var owner sync.WaitGroup
+		defer owner.Wait()
+		defer func() { _ = up.Close() }()
+		owner.Go(func() { _, _ = io.Copy(up, c) })
+		answer := make([]byte, 64<<10)
+		for {
+			n, err := up.Read(answer)
+			if err != nil {
+				return
+			}
+			time.Sleep(400 * time.Millisecond)
+			if _, err := c.Write(answer[:n]); err != nil {
+				return
+			}
+		}
+	})
+	cfg := websocketConfig(t, "wss://", slow.String())
+	start := time.Now()
+	b, err := nq.OpenBackend(t.Context(), cfg)
+	took := time.Since(start).Round(time.Millisecond)
+	if err == nil {
+		_ = b.Close()
+		t.Fatalf("Open connected after %v, past its ConnectTimeout of %v", took, cfg.ConnectTimeout)
 	}
-	if err := b.Ping(t.Context()); err != nil {
-		t.Fatalf("a round trip after reconnecting: %v", err)
+	if mq.CodeOf(err) != mq.CodeDeadlineExceeded || !mq.IsRetryable(err) || took > cfg.ConnectTimeout+500*time.Millisecond {
+		t.Errorf("Open = %v after %v (code %v, retryable %v), want a retryable DeadlineExceeded after %v",
+			err, took, mq.CodeOf(err), mq.IsRetryable(err), cfg.ConnectTimeout)
+	}
+}
+
+// TestAReconnectionNobodyAnswersLetsGoAfterConnectTimeout is a connection that
+// reconnects to a server which accepts it and never answers.
+//
+// nats.go reconnects holding the lock a publication and Close need, so both
+// wait for the attempt to end. ConnectTimeout ends it, but it did not at a
+// wss:// address: there both waited for as long as the server held the
+// connection, whatever deadline the caller had set.
+func TestAReconnectionNobodyAnswersLetsGoAfterConnectTimeout(t *testing.T) {
+	for _, scheme := range []string{"nats://", "wss://"} {
+		t.Run(strings.TrimSuffix(scheme, "://"), func(t *testing.T) {
+			t.Parallel()
+			p := newStallingProxy(t, websocketServer(t)[scheme])
+			b, err := nq.OpenBackend(t.Context(), websocketConfig(t, scheme, strings.TrimPrefix(p.addr(), "nats://")))
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			c := mq.NewClient(b)
+			returns := func(what string, call func() error) {
+				t.Helper()
+				done := make(chan struct{})
+				go func() { defer close(done); _ = call() }()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					// Hanging up ends the attempt, and with it the call.
+					p.cut()
+					<-done
+					t.Fatalf("%s was still waiting 10s into a reconnection nobody answers; ConnectTimeout is 1s", what)
+				}
+			}
+			p.stall()
+			if err := b.Conn().ForceReconnect(); err != nil {
+				t.Fatalf("ForceReconnect: %v", err)
+			}
+			if !within(func() bool { return p.accepted() > 1 }) {
+				t.Fatal("the connection did not reconnect")
+			}
+			returns("a publication with a deadline of 100ms", func() error {
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				return c.Publish(ctx, "t", &mq.Message{Body: []byte("x")})
+			})
+			returns("Close", c.Close)
+		})
+	}
+}
+
+// TestOpensDeadlineDoesNotOutliveOpen holds the connection an Open made to
+// Open's context, and to ConnectTimeout, only while it connects.
+//
+// Both reach nats.go through the dialer and the socket it is handed. A write
+// held to either afterwards, or a reconnection held to a context that has
+// ended, would fail for the life of the connection. So once both have passed
+// the connection has to answer a round trip without having reconnected, and
+// again after it has reconnected and ConnectTimeout has passed once more.
+func TestOpensDeadlineDoesNotOutliveOpen(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		scheme string
+		cancel bool
+	}{
+		{name: "nats", scheme: "nats://"},
+		{name: "wss", scheme: "wss://"},
+		{name: "cancelled", scheme: "nats://", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := websocketConfig(t, tc.scheme, websocketServer(t)[tc.scheme])
+			ctx, cancel := context.WithTimeout(t.Context(), cfg.ConnectTimeout)
+			defer cancel()
+			b, err := nq.OpenBackend(ctx, cfg)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() { _ = b.Close() }()
+			if !b.Conn().Opts.SkipHostLookup {
+				t.Error("nats.go looks the servers' names up before the dialer does, and Open's context does not end that")
+			}
+			if tc.cancel {
+				cancel()
+			}
+			answers := func(reconnects uint64) {
+				t.Helper()
+				time.Sleep(cfg.ConnectTimeout + 100*time.Millisecond)
+				if err := b.Ping(t.Context()); err != nil {
+					t.Fatalf("a round trip once Open's context and ConnectTimeout have passed: %v", err)
+				}
+				if got := b.Conn().Stats().Reconnects; got != reconnects {
+					t.Fatalf("the connection has reconnected %d times, want %d", got, reconnects)
+				}
+			}
+			answers(0)
+			if err := b.Conn().ForceReconnect(); err != nil {
+				t.Fatalf("ForceReconnect: %v", err)
+			}
+			if !within(func() bool { return b.Conn().Stats().Reconnects == 1 && b.Conn().IsConnected() }) {
+				t.Fatalf("the connection did not reconnect once Open's context had ended (status %v)", b.Conn().Status())
+			}
+			answers(1)
+		})
 	}
 }

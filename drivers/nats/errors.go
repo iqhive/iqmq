@@ -194,7 +194,7 @@ func tlsHandshake(err error) bool {
 const tlsClosedAfterHandshake = "after TLS handshake"
 
 // tlsTimedOut reports whether err is a TLS handshake a deadline ended, which
-// is Open's when it has one.
+// is ConnectTimeout's: [connectWithin] answers for Open's own.
 func tlsTimedOut(err error) bool {
 	var nerr net.Error
 	return tlsHandshake(err) && errors.As(err, &nerr) && nerr.Timeout()

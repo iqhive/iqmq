@@ -182,6 +182,43 @@ func TestABorrowedConnectionOutlivesItsBackend(t *testing.T) {
 	}
 }
 
+// countingDialer is a caller's own dialer.
+type countingDialer struct{ dials atomic.Int64 }
+
+func (d *countingDialer) Dial(network, address string) (net.Conn, error) {
+	d.dials.Add(1)
+	return net.Dial(network, address)
+}
+
+// TestAConnectionHandedOverKeepsItsOwnDialer holds a connection given to
+// OpenWithClient to the dialer its caller set, at a reconnection too. The
+// driver puts its own dialer on the connections it makes, and only there.
+func TestAConnectionHandedOverKeepsItsOwnDialer(t *testing.T) {
+	d := &countingDialer{}
+	nc, err := natsgo.Connect(serverURL(t), natsgo.SetCustomDialer(d), natsgo.ReconnectWait(10*time.Millisecond))
+	if err != nil {
+		t.Fatalf("dialling: %v", err)
+	}
+	defer nc.Close()
+	c, err := nq.OpenWithClient(t.Context(), nc, driverkit.ClientBorrowed, nq.Config{})
+	if err != nil {
+		t.Fatalf("OpenWithClient: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if err := nc.ForceReconnect(); err != nil {
+		t.Fatalf("ForceReconnect: %v", err)
+	}
+	if !within(func() bool { return nc.Stats().Reconnects == 1 && nc.IsConnected() }) {
+		t.Fatal("the connection did not reconnect")
+	}
+	if err := c.Publish(t.Context(), "t", &mq.Message{Body: []byte("x")}); err != nil {
+		t.Fatalf("a publication after the reconnection: %v", err)
+	}
+	if n := d.dials.Load(); n != 2 {
+		t.Errorf("the caller's dialer made %d connections, want the first and the reconnection", n)
+	}
+}
+
 // TestAConnectionHandedOverOfflineIsNotReady holds that the health a backend
 // starts with is the handed-over connection's: Degraded while it is
 // reconnecting and Closed once it has closed. It used to start Ready

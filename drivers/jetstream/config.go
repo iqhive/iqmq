@@ -252,13 +252,12 @@ type Config struct {
 	// to SetPendingLimits.
 	PendingMessages int
 	PendingBytes    int
-	// ConnectTimeout bounds the dial, for each server, including the wait
-	// for a server that accepts the connection and never answers. A deadline
-	// on Open's context ends the dial too, whichever comes first. A
-	// cancellation without a deadline does not, because nats.go's connect
-	// takes no context, so this is what bounds that dial. Only a deadline on
-	// Open's context bounds the TLS handshake of a wss:// address, which
-	// nats.go makes before it sets a deadline of its own.
+	// ConnectTimeout bounds the dial, for each server, and then the time the
+	// server takes to make the connection, its TLS and websocket handshakes
+	// included, so a server that accepts the connection and never answers is
+	// given up after that long. A reconnection has the same bounds. The
+	// look-up of a host name has the resolver's limits instead. The end of
+	// Open's context ends all three, at a deadline or a cancellation.
 	ConnectTimeout time.Duration
 	// WriteTimeout bounds one write to the socket of a connection the driver
 	// dials, as nats.go's FlusherTimeout. Once nats.go's 32 KiB write buffer

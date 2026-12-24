@@ -1202,17 +1202,22 @@ custom dialler or a websocket URL is reached through `OpenWithClient`: build the
     still guard the longer lease, and a late ack from one of them can settle a
     redelivery another consumer holds. Edit the durable with the
     subscription's consumers stopped.
-15. **`Open` stops dialling at its context's deadline, not at a cancellation.**
-    nats.go's connect takes no context, so a context with a deadline dials
-    through the driver's own dialer, which holds the dial, the TLS handshake
-    of a wss:// address and the wait for the server's first answer to that
-    deadline. A cancellation without a deadline ends none of them:
-    `Config.ConnectTimeout` bounds the dial and the first answer for each
-    server, so a server that accepts the connection and never answers holds
-    `Open` that long, and nothing bounds a wss:// handshake. A connection
-    opened under a deadline keeps that dialer for its reconnections, which
-    wait up to `ConnectTimeout` for each address a host name resolves to,
-    where nats.go's own dialer shares it between them.
+15. **`Config.ConnectTimeout` is for each server, not for `Open`.** It bounds
+    the dial, and then again the time the server takes to make the connection,
+    its TLS and websocket handshakes included. So `Open` with three servers
+    that accept the connection and never answer takes three times as long.
+    What bounds the whole call is the context you give `Open`. When that ends,
+    `Open` ends with the context's own error: `CodeCanceled`, which is not
+    retryable, or a retryable `CodeDeadlineExceeded`. The look-up of a host
+    name has the resolver's limits in place of `ConnectTimeout`, and the
+    context ends it too. A reconnection has the same bounds and belongs to no
+    context. A connection handed to `OpenWithClient` keeps the dialler it was
+    built with. nats.go sets no deadline on the TLS handshake of a wss://
+    address, so on such a connection a server that accepts a reconnection and
+    never answers holds every publication and `Close` for as long as it keeps
+    the socket open. Give the connection a dialler that sets a deadline on
+    each new socket (`nats.SetCustomDialer`): nats.go clears it once it has
+    connected.
 16. **A server that stops reading holds every write on the connection.** Once
     nats.go's 32 KiB write buffer is full it writes to the socket while holding
     the connection's lock, and no context reaches that write.
@@ -1241,15 +1246,16 @@ custom dialler or a websocket URL is reached through `OpenWithClient`: build the
     behaviour it was built with.
 17. **A TLS handshake the link cuts is retryable; one a certificate refuses is
     not.** nats.go reports every failed handshake as one TLS error. A
-    handshake that `Open`'s deadline ends is a retryable
-    `CodeDeadlineExceeded`, and one the server resets or closes part way is a
-    retryable `CodeUnavailable`, as the same cut before TLS is. A certificate
-    or a TLS alert either end refuses stays a `CodeUnavailable` that is not
-    retryable, and so does a connection the server closes right after a
-    handshake that completed, because that is how a proxy refuses a client
-    certificate. nats.go says so only in its message, so that one rule rests on
-    the message. Every handshake failure used to be the last kind, so a caller
-    that retries only what is retryable gave up on a server restarting.
+    handshake that `Open`'s deadline or `Config.ConnectTimeout` ends is a
+    retryable `CodeDeadlineExceeded`, and one the server resets or closes part
+    way is a retryable `CodeUnavailable`, as the same cut before TLS is. A
+    certificate or a TLS alert either end refuses stays a `CodeUnavailable`
+    that is not retryable, and so does a connection the server closes right
+    after a handshake that completed, because that is how a proxy refuses a
+    client certificate. nats.go says so only in its message, so that one rule
+    rests on the message. Every handshake failure used to be the last kind, so
+    a caller that retries only what is retryable gave up on a server
+    restarting.
 18. **With TLS, list more than one server.** A NATS server greets in plaintext,
     before the TLS handshake, and names its cluster's other servers there.
     Anybody on the network path can write that list, so a client that uses TLS
@@ -1338,7 +1344,10 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestAsyncPublicationWhosePubAckNeverComesIsAmbiguous` | a PubAck that never comes is ambiguous after `PublishTimeout` and gives its place back, and a callback that publishes again does not deadlock |
 | `TestAsyncPublicationsAReconnectionDroppedAreUnknown` | a publication a disconnection dropped is `CodeSettlementUnknown` at the drop and no longer holds `Flush` |
 | `TestBatchPublicationsAReconnectionDroppedAreUnknown` | the same for a `PublishBatch` waiting on the publications the drop took |
-| `TestOpenEndsTheDialAtItsContextsDeadline` / `TestOpensDeadlineDoesNotOutliveOpen` | `Open` against a server that never answers returns at its context's deadline, and the connection it made is not held to that deadline once `Open` has returned, for a write or a reconnection |
+| `TestOpenEndsTheDialAtItsContextsDeadline` / `TestCancellingOpenEndsTheDial` / `TestACancelledOpenEndsItsNameLookup` | `Open` against servers that never answer returns as its context ends, at a deadline or a cancellation, with the context's own error, and so does the look-up of a server's name |
+| `TestConnectTimeoutEndsAHandshakeNobodyAnswers` / `TestConnectTimeoutEndsAHandshakeThatIsTooSlow` / `TestAReconnectionNobodyAnswersLetsGoAfterConnectTimeout` | a server that accepts a connection and never answers, or whose answers add up to more than `Config.ConnectTimeout`, holds `Open`, and at a reconnection a publication and `Close`, for no longer than that, at a wss:// address too |
+| `TestOpensDeadlineDoesNotOutliveOpen` | the connection an `Open` made answers once `Open`'s context has ended and `Config.ConnectTimeout` has passed, before and after a reconnection |
+| `TestTheDialerTriesEveryAddressOfAName` / `TestTheAddressesOfANameShareConnectTimeout` / `TestAConnectionHandedOverKeepsItsOwnDialer` | a host name stands for all of its addresses, which share one `ConnectTimeout`, and a connection the caller built goes on dialling through the caller's dialler |
 | `TestAServerThatStopsReadingFailsTheWriteAfterWriteTimeout` | a `ConfirmNone` `Publish` to a server that stays connected and stops reading fails after `Config.WriteTimeout`, as a definite `DeadlineExceeded` |
 | `TestAWriteThatTimesOutOnTLSDoesNotWedgeTheConnection` | a TLS connection whose write timed out inside a record reconnects, and is usable as soon as the server reads again |
 | `TestASynchronousPublicationTheConnectionCutIsAmbiguous` / `TestASynchronousPublicationOnAClosedConnectionIsDefinite` | a `Publish` waiting for its PubAck is `CodeSettlementUnknown` when the client reconnects and an ambiguous `CodeClosed` when the connection closes, and one made on a closed connection stays a definite `CodeClosed` |

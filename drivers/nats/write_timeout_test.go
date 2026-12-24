@@ -62,6 +62,13 @@ func newStallingProxy(tb testing.TB, url string) *stallingProxy {
 // addr is the address a client dials to reach the server through the proxy.
 func (p *stallingProxy) addr() string { return "nats://" + p.ln.Addr().String() }
 
+// accepted is how many connections clients have made.
+func (p *stallingProxy) accepted() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.conns) / 2
+}
+
 // stall stops reading what every client sends, now and on every connection
 // accepted later.
 func (p *stallingProxy) stall() { p.stallOnce.Do(func() { close(p.stalled) }) }

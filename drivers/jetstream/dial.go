@@ -2,6 +2,7 @@ package jetstream
 
 import (
 	"context"
+	"math/rand/v2"
 	"net"
 	"sync/atomic"
 	"time"
@@ -9,92 +10,113 @@ import (
 	natsgo "github.com/nats-io/nats.go"
 )
 
-// connectWithin is [connectServers] held to ctx's deadline, when it has one.
+// connectWithin is [connectServers] held to ctx.
 //
-// nats.go's connect takes no context. Its dial waits up to ConnectTimeout for
-// each server, and once a server accepts the connection nats.go puts a
-// deadline of the same length on the socket for the INFO it waits for, so a
-// server that accepted and never answered held Open that long whatever the
-// context said. With a deadline, the dial goes through an [openDialer] for as
-// long as nats.go connects, and then that dialer is plain again.
-//
-// A context with no deadline keeps nats.go's own dialer. Ending the INFO wait
-// at a cancellation would take a goroutine to set a deadline when the context
-// ends, so a cancellation without a deadline still waits up to ConnectTimeout.
+// nats.go's connect takes no context, so a [dialer] of the driver's own ends
+// with ctx what nats.go waits for. A connection made as ctx ends is closed:
+// Open answers with ctx's error and nothing else.
 func connectWithin(ctx context.Context, addrs []string, timeout time.Duration, opts []natsgo.Option) (*natsgo.Conn, error) {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return connectServers(addrs, opts)
+	dialling, dialled := context.WithCancel(ctx)
+	defer dialled()
+	d := &dialer{timeout: timeout, lookup: net.DefaultResolver.LookupHost, dial: new(net.Dialer).DialContext}
+	d.ctx.Store(&dialling)
+	nc, err := connectServers(addrs, append(opts, natsgo.SetCustomDialer(d), natsgo.SkipHostLookup()))
+	reconnecting := context.WithoutCancel(ctx)
+	d.ctx.Store(&reconnecting)
+	if ctx.Err() == nil {
+		return nc, err
 	}
-	d := &openDialer{timeout: timeout}
-	d.open.Store(&openBound{ctx: ctx, deadline: deadline})
-	defer d.open.Store(nil)
-	return connectServers(addrs, append(opts, natsgo.SetCustomDialer(d)))
+	if err == nil {
+		nc.Close()
+	}
+	return nil, ctx.Err()
 }
 
-// openDialer is the dialer of a connection opened under a context with a
-// deadline.
+// dialer makes every socket of a connection the driver dials, the ones of its
+// reconnections too, and gives each ConnectTimeout to become a connection.
 //
-// While Open connects, it dials with that context and hands nats.go a socket
-// that caps every deadline nats.go sets on it at the context's. Once Open has
-// connected it dials as nats.go's own dialer would, with ConnectTimeout, and
-// the socket it dialled caps nothing, so no later write or reconnection is
-// held to a deadline that has passed. nats.go divides its own dialer's
-// timeout between the addresses a host name resolves to, and this one cannot
-// see how many there are, so a reconnection to a host with several dead
-// addresses waits up to ConnectTimeout on each.
-type openDialer struct {
+// nats.go sets no deadline before the TLS handshake of a wss:// address, and
+// it reconnects holding the lock that every publication and Close needs. So a
+// server that accepted a reconnection and never answered held them all for as
+// long as it kept the socket open.
+type dialer struct {
 	timeout time.Duration
-	open    atomic.Pointer[openBound]
-}
-
-// openBound is the context Open connects under, and its deadline.
-type openBound struct {
-	ctx      context.Context
-	deadline time.Time
+	lookup  func(ctx context.Context, host string) ([]string, error)
+	dial    func(ctx context.Context, network, address string) (net.Conn, error)
+	// ctx is the context of the Open that is connecting, and one that never
+	// ends once it has returned: a reconnection belongs to nobody's call.
+	ctx atomic.Pointer[context.Context]
 }
 
 // Dial implements nats.CustomDialer.
-func (d *openDialer) Dial(network, address string) (net.Conn, error) {
-	nd := net.Dialer{Timeout: d.timeout}
-	b := d.open.Load()
-	if b == nil {
-		return nd.Dial(network, address)
-	}
-	c, err := nd.DialContext(b.ctx, network, address)
+//
+// It looks a host name up and tries its addresses the way nats.go does for its
+// own dialer, in a random order and with the timeout divided between them.
+// nats.go does not divide it for a dialer it is given, and looks the name up
+// with no context.
+func (d *dialer) Dial(network, address string) (net.Conn, error) {
+	ctx := *d.ctx.Load()
+	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return nil, err
 	}
-	// nats.go sets no deadline of its own before the TLS handshake of a
-	// websocket address, so the socket starts with the context's. Its
-	// connect clears every deadline once the connection is up.
-	if err := c.SetDeadline(b.deadline); err != nil {
+	addrs, _ := d.lookup(ctx, host)
+	if len(addrs) == 0 {
+		// The dial looks the name up again and says why it cannot.
+		addrs = []string{host}
+	}
+	//nolint:gosec // it spreads connections over a host's addresses, and hides nothing
+	rand.Shuffle(len(addrs), func(i, j int) { addrs[i], addrs[j] = addrs[j], addrs[i] })
+	var c net.Conn
+	for _, addr := range addrs {
+		actx, cancel := context.WithTimeout(ctx, d.timeout/time.Duration(len(addrs)))
+		c, err = d.dial(actx, network, net.JoinHostPort(addr, port))
+		cancel()
+		if err == nil {
+			return newSocket(ctx, c, d.timeout)
+		}
+	}
+	return nil, err
+}
+
+// socket is a TCP connection that nats.go has yet to make a NATS connection of.
+// Until it has, no deadline nats.go sets or clears puts off the socket's own,
+// and the end of the context it was dialled under closes it.
+type socket struct {
+	net.Conn
+	deadline time.Time
+	release  func() bool
+	made     atomic.Bool
+}
+
+func newSocket(ctx context.Context, c net.Conn, timeout time.Duration) (net.Conn, error) {
+	s := &socket{Conn: c, deadline: time.Now().Add(timeout)}
+	if err := c.SetDeadline(s.deadline); err != nil {
 		_ = c.Close()
 		return nil, err
 	}
-	return &openConn{Conn: c, d: d, deadline: b.deadline}, nil
+	s.release = context.AfterFunc(ctx, func() { _ = c.Close() })
+	return s, nil
 }
 
-// openConn is a socket dialled while Open connects.
-type openConn struct {
-	net.Conn
-	d        *openDialer
-	deadline time.Time
+// SetDeadline with the zero time is how nats.go says it has finished
+// connecting, which it does at no other time.
+func (s *socket) SetDeadline(t time.Time) error {
+	if t.IsZero() {
+		s.made.Store(true)
+		s.release()
+	}
+	return s.Conn.SetDeadline(s.capped(t))
 }
 
-// capped is t, or the deadline of the Open c was dialled for when that comes
-// first and Open is still connecting. A zero t clears a deadline and passes
-// through, so nothing of the cap is left on the socket once nats.go clears
-// its own.
-func capped(c *openConn, t time.Time) time.Time {
-	if t.IsZero() || c.d.open.Load() == nil || t.Before(c.deadline) {
+func (s *socket) SetReadDeadline(t time.Time) error { return s.Conn.SetReadDeadline(s.capped(t)) }
+
+func (s *socket) SetWriteDeadline(t time.Time) error { return s.Conn.SetWriteDeadline(s.capped(t)) }
+
+// capped is t, or the socket's own deadline while that comes first.
+func (s *socket) capped(t time.Time) time.Time {
+	if s.made.Load() || !t.IsZero() && t.Before(s.deadline) {
 		return t
 	}
-	return c.deadline
+	return s.deadline
 }
-
-func (c *openConn) SetDeadline(t time.Time) error { return c.Conn.SetDeadline(capped(c, t)) }
-
-func (c *openConn) SetReadDeadline(t time.Time) error { return c.Conn.SetReadDeadline(capped(c, t)) }
-
-func (c *openConn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWriteDeadline(capped(c, t)) }
