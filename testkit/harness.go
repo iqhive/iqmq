@@ -43,7 +43,9 @@ type Need struct {
 	// Topic is the topic the scenario publishes to.
 	Topic string
 	// Subscriptions are the subscriptions the scenario consumes through. It
-	// is never empty; the first is the scenario's main one.
+	// is never empty; the first is the scenario's main one. A scenario may
+	// open one that is not named here as well, because a start time moves
+	// only a subscription that nobody has made yet.
 	Subscriptions []string
 	// DeadLetterTopic is the destination a rejected or exhausted message
 	// goes to. It is empty when the scenario does not need one, and when it

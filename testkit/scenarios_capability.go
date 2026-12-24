@@ -1615,10 +1615,11 @@ const (
 	seekBySequenceCall = "Client.Consumer with Start at a sequence"
 )
 
-// seekLateSubscription is the subscription the sequence probe's second reader
-// opens. Like replayLateSubscription it is absent from the probe's Need, so
-// no harness creates it before the history is published, and the position it
-// asks for is the one it is created at.
+// seekLateSubscription is the subscription a seek probe opens at the position
+// it checks. Like replayLateSubscription it is absent from the probe's Need, so
+// no harness creates it before the history is published: a start position is
+// where a subscription with no position begins, and one that exists has its
+// own.
 const seekLateSubscription = "seek-late"
 
 // The time probe's gap, on the broker's clock, between its first publication
@@ -1659,7 +1660,7 @@ func seekByTimeProbe(ctx context.Context, e *Env) error {
 		return err
 	}
 	start := mq.StartAt(at)
-	c, err := e.Consumer(ctx, mq.ConsumerConfig{Start: start})
+	c, err := e.Client.Consumer(ctx, mq.ConsumerConfig{Topic: e.Topic, Subscription: seekLateSubscription, Start: start})
 	if err != nil {
 		return refusedAt(seekByTimeCall, err)
 	}
