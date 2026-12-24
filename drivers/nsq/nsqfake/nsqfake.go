@@ -574,6 +574,17 @@ func (c *consumer) ChangeMaxInFlight(n int) {
 	c.s.mu.Unlock()
 }
 
+// Connections is one from the connect until the stop: the model's nsqd is
+// always there.
+func (c *consumer) Connections() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.started || c.stopping {
+		return 0
+	}
+	return 1
+}
+
 // start begins the delivery loop.
 //
 // There is one loop and not a pool, and the difference matters: a blocked

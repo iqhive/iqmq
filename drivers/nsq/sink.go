@@ -255,7 +255,7 @@ func sharesStorage(a, b []byte) bool {
 func (s *sink) fail(err error) error {
 	mapped := s.b.errs.Map(mq.OpPublish, s.iqTopic, "", err)
 	if mq.CodeOf(mapped) == mq.CodeUnavailable {
-		s.b.degrade(mapped)
+		s.b.failed(nil, mapped)
 	}
 	return mapped
 }

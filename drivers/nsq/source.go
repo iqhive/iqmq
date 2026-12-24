@@ -150,7 +150,8 @@ func (b *Backend) newSourceFor(cfg mq.SourceConfig, topic, channel string, deadl
 	return s, nil
 }
 
-// connect connects the subscription and starts its lease sweeper.
+// connect connects the subscription and starts its lease sweeper and the watch
+// on its connections.
 //
 // The handler pool is already running — see newSourceFor — because go-nsq
 // panics if handlers are added after a connection exists and cannot be stopped
@@ -190,11 +191,8 @@ func (s *source) connect(ctx context.Context) error {
 	if err != nil {
 		return s.b.errs.Map(mq.OpOpen, s.iqTopic, s.channel, err)
 	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.sweep()
-	}()
+	s.wg.Go(s.sweep)
+	s.wg.Go(s.watch)
 	return nil
 }
 
@@ -961,6 +959,7 @@ func stateError(state uint32) error {
 // The source's refusals.
 var (
 	errUnresolvedPrefetch = errcode.New(errcode.InvalidConfig, "iqmq/nsq: SourceConfig.Prefetch is not positive; the core resolves it before opening a source")
+	errNoConnection       = errcode.New(errcode.Unavailable, "iqmq/nsq: the consumer has had no nsqd connection for longer than a reconnection takes, so it receives nothing")
 	errNoStartPosition    = errcode.New(errcode.Unsupported, "iqmq/nsq: an NSQ channel has no cursor, so only StartLatest can be honoured; nsqd keeps nothing it has finished")
 
 	errSourceGuardPastDeadline = errcode.New(errcode.InvalidConfig,

@@ -75,6 +75,10 @@ type Consumer interface {
 	// in flight to it at once. Zero stops the flow: no connection sends RDY
 	// above zero, including one that finishes its handshake later.
 	ChangeMaxInFlight(n int)
+	// Connections is how many nsqds the consumer is subscribed on, answered
+	// without I/O. A connection that has dropped counts until every delivery
+	// it carried has been answered.
+	Connections() int
 	// Stop begins a graceful stop; WaitStopped waits for it to finish.
 	Stop()
 	// WaitStopped blocks until the consumer has stopped, or returns ctx's

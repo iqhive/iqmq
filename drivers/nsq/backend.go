@@ -65,6 +65,9 @@ type Backend struct {
 	srcs   map[*source]struct{}
 	sinks  map[*sink]struct{}
 	closed bool
+	// failures is what keeps the health Degraded, the latest last, and is
+	// guarded by mu.
+	failures []failure
 	// closeBy is when every source's close stops waiting for its consumer's
 	// stop once the client has begun to close ([Backend.BeginClose]), and
 	// zero before. It is guarded by mu.
@@ -187,21 +190,13 @@ func (b *Backend) Ping(ctx context.Context) error {
 	if err := b.CheckOpen(ctx); err != nil {
 		return err
 	}
-	degraded := b.health.State() == mq.HealthDegraded
 	if err := b.probe(ctx); err != nil {
-		b.degrade(err)
+		b.failed(nil, err)
 		return b.errs.Map(mq.OpOpen, "", "", err)
 	}
-	if degraded {
-		// A successful probe after a failure is the only reconnection this
-		// driver can observe: go-nsq reconnects inside its producer and its
-		// consumer and offers no callback for it, so OnReconnect has
-		// no other source here. It is coarse — a caller that never calls
-		// Ping never sees one — and the driver page says so.
-		b.recovered(ctx)
-		return nil
-	}
-	b.health.Ready()
+	// go-nsq reconnects inside its producer and offers no callback for it, so
+	// the publishing half is known to be back only once a Ping has passed.
+	b.recovered(ctx, nil)
 	return nil
 }
 
@@ -402,12 +397,16 @@ func (b *Backend) Admin() (mq.Admin, error) {
 	return &admin{b: b}, nil
 }
 
-// forget drops a closed child.
+// forget drops a closed child, and what a source was failing with: one that
+// has closed cannot report that it works again.
 func (b *Backend) forget(src *source, snk *sink) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if src != nil {
 		delete(b.srcs, src)
+		if b.dropFailureLocked(src) {
+			b.followFailuresLocked()
+		}
 	}
 	if snk != nil {
 		delete(b.sinks, snk)

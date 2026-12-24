@@ -351,6 +351,8 @@ func (c *consumer) ConnectToNSQDs(ctx context.Context, addrs []string) error {
 
 func (c *consumer) ChangeMaxInFlight(n int) { c.c.ChangeMaxInFlight(n) }
 
+func (c *consumer) Connections() int { return c.c.Stats().Connections }
+
 func (c *consumer) Stop() { c.c.Stop() }
 
 func (c *consumer) WaitStopped(ctx context.Context) error {

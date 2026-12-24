@@ -257,6 +257,9 @@ type wireNSQD struct {
 	hangUp map[int]bool
 	quiet  map[int]bool
 	credit bool
+	// down closes every connection as it arrives, which is an nsqd that is
+	// not there.
+	down bool
 	// reset answers connection n's IDENTIFY and then resets the connection,
 	// which is an nsqd going away under a connection a moment after it came
 	// up.
@@ -342,6 +345,11 @@ func (w *wireNSQD) accept() {
 			w.mu.Unlock()
 			_ = c.Close()
 			return
+		}
+		if w.down {
+			w.mu.Unlock()
+			_ = c.Close()
+			continue
 		}
 		n := w.accepted
 		w.accepted++

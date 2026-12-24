@@ -223,8 +223,8 @@ type Config struct {
 	// A publication, OpenSource and Ping report that as a definite
 	// CodeInvalidConfig that is not retryable, for the nsqds in Addrs. go-nsq's
 	// own connections to the nsqds LookupdAddrs discovers, and its
-	// reconnections, retry every LookupdPollInterval and report the failure to
-	// nobody.
+	// reconnections, retry every LookupdPollInterval, and the health says so
+	// only once a source has no nsqd at all.
 	TLS *tls.Config
 	// InsecureSkipVerify disables server certificate verification. It is
 	// named the way the specification asks so that it is greppable and obviously unsafe.
@@ -288,7 +288,9 @@ type Config struct {
 	// must be less than ReadTimeout.
 	HeartbeatInterval time.Duration
 	// LookupdPollInterval is how often nsqlookupd is polled. When there is
-	// no lookupd it is how often a direct connection is retried.
+	// no lookupd it is how often a direct connection is retried. A source
+	// that has had no nsqd for two of these and a DialTimeout makes the
+	// health Degraded.
 	LookupdPollInterval time.Duration
 	// OutputBufferTimeout is how long nsqd may hold a write before flushing
 	// it to this client. It is either zero (the default) or at least
@@ -321,7 +323,8 @@ type Config struct {
 	Clock mq.Clock
 	// Hooks are the observability hooks. Only OnReconnect is fired
 	// from here: the rest belong to the core, which has the publication and
-	// the delivery.
+	// the delivery. It can run on a goroutine that a source's Close waits
+	// for, so it must not block and must not close the source or its client.
 	Hooks mq.Hooks
 }
 

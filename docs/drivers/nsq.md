@@ -245,6 +245,8 @@ fail at `Open`. It has no nsqd to probe, so its `Ping` asks the next lookupd for
 `GET /ping`, over the admin transport (so `Config.TLS` reaches an `https://`
 entry) and without `AuthSecret`, which goes to nsqd alone; a lookupd that does
 not answer it fails `Ping` with `CodeUnavailable` and makes health `Degraded`.
+A `Ping` that passes says nothing about the nsqds, and does not hide a consumer
+that has none (see *Reconnect*).
 
 ## Ack / nack / extend mapping
 
@@ -560,10 +562,39 @@ for its stop: what it held is given back by then, and go-nsq finishes the
 stop on its own. `Client.Shutdown` drains its consumers side by side, so its
 close time was never affected.
 
-The consequence is stated rather than hidden: **go-nsq offers no reconnection
-callback**, so the specification's `OnReconnect` has only one source on this driver — a
-`Ping` that succeeds after a failure. It is coarse, and a caller that never
-calls `Ping` never sees one.
+**A consumer with no nsqd makes health `Degraded`.** go-nsq tells nobody when a
+consumer loses a connection or gets one, so the driver counts each consumer's
+connections once a second, which costs no request. A consumer that has had none
+for two `Config.LookupdPollInterval`s and a `Config.DialTimeout`, 15s by
+default, since it opened or since it last had one, makes health `Degraded`, with
+a `CodeUnavailable` that names its topic and channel. An nsqd that restarts in
+less is not reported. Health is `Ready` again once that consumer has an nsqd, or
+has closed, and nothing else is failing: a `Ping` that passes does not clear it.
+Health used to stay `Ready` however long the consumer received nothing.
+
+- **One nsqd out of several is not reported.** While a consumer is connected to
+  any nsqd, health stays `Ready`, even when another one is down or refuses its
+  subscription. That nsqd's messages wait in its channel until the consumer
+  connects, so watch the depth of the channel on every nsqd.
+- `Ping` asks the nsqds in `Config.Addrs` in turn. With one of two down, every
+  other `Ping` fails, so health goes back and forth between `Degraded` and
+  `Ready`, and `OnReconnect` fires each time a `Ping` passes again.
+- A consumer of a topic that no nsqd has yet is `Degraded` until one does. If a
+  readiness probe reads `Health`, create the topic before you deploy the
+  consumer.
+- go-nsq counts a dropped connection until each delivery it carried has been
+  settled or has outlived its lease, so an outage can take up to an
+  `AckDeadline` longer to show. A connection to an nsqd that has stopped
+  answering counts until `Config.ReadTimeout` closes it.
+
+`Config.Hooks.OnReconnect` fires when what had made health `Degraded` works
+again: a consumer has an nsqd, or a `Ping` passes after a `Ping` or a
+publication failed. go-nsq offers no callback for its producers either, so
+without a `Ping` the driver does not see the publishing half come back, and a
+failed publication leaves health `Degraded`. A consumer's call runs on a
+goroutine that its `Close` waits for, so the hook must not block and must not
+close the consumer or its client. `Backend.Reconnects()` counts the calls, and
+`Backend.DegradedTransitions()` how often health has left `Ready`.
 
 **`Ping` cannot see an nsqd that has stopped answering.** It writes a `NOP` to
 the next nsqd, connecting first if it has to, and nsqd never answers a `NOP`,
@@ -573,9 +604,7 @@ passes and health stays `Ready` until `Config.ReadTimeout` (60s by default)
 closes the connection, while each publication waits out its context and fails
 as ambiguous. A producer connection has no command nsqd answers without a side
 effect, and nsqd's HTTP `/ping` is on a port a deployment need not expose, so
-the driver does not probe it. `Backend.Health()` is what
-carries the state, and `Backend.Reconnects()` and
-`Backend.DegradedTransitions()` are the numbers.
+the driver does not probe it.
 
 A lost connection does **not** make nsqd requeue what that connection was
 holding. Each message stays in flight until its own timeout, `AckDeadline`
@@ -801,16 +830,18 @@ on the wire.
    connections are another matter, as for a refused subscription (below): one
    to an nsqd found through `Config.LookupdAddrs`, and a reconnection to an
    nsqd that has stopped offering TLS, fail the same way but are retried every
-   `Config.LookupdPollInterval` and reported to nobody, so the source receives
-   nothing from that nsqd and `Health()` stays ready.
+   `Config.LookupdPollInterval`. The source receives nothing from that nsqd,
+   and `Health()` says so only when it has no other (see *Reconnect*).
 12. **A subscription refused after `OpenSource`, or by an nsqd nsqlookupd
-   found, is not reported.** When an nsqd in `Config.Addrs` refuses `SUB`,
-   `OpenSource` fails with its refusal (`E_UNAUTHORIZED` reads as
-   `CodeUnauthorized`). go-nsq's own connections are another matter: one to an
-   nsqd found through `Config.LookupdAddrs`, and a reconnection after nsqd's
-   auth server has stopped letting this identity subscribe, are retried every
-   `Config.LookupdPollInterval` and reported to nobody, so the source receives
-   nothing from that nsqd and `Health()` stays ready.
+   found, is not reported while the source has another nsqd.** When an nsqd in
+   `Config.Addrs` refuses `SUB`, `OpenSource` fails with its refusal
+   (`E_UNAUTHORIZED` reads as `CodeUnauthorized`). go-nsq's own connections are
+   another matter: one to an nsqd found through `Config.LookupdAddrs`, and a
+   reconnection after nsqd's auth server has stopped letting this identity
+   subscribe, are retried every `Config.LookupdPollInterval`. The source
+   receives nothing from that nsqd. `Health()` is degraded once it has no other
+   (see *Reconnect*), and says that the consumer has no nsqd, not that one
+   refused it.
 
 ## Maturity & tier
 
