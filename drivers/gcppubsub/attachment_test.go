@@ -2,6 +2,7 @@ package gcppubsub_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -248,8 +249,8 @@ func (a racedAdmin) GetSubscription(ctx context.Context, sub string) (psapi.Subs
 }
 
 // TestAnOpenNeverDeletesASubscriptionItsCreateFoundThere: at StartEarliest an
-// open that may have created a subscription and could not finish deletes it
-// again, because one left unsought reads none of the history. A create that
+// open that created a subscription and could not seek it deletes it again,
+// because one left unsought reads none of the history. A create that
 // answered AlreadyExists made nothing: what is there may be another
 // consumer's, as when replicas open one new subscription together. The read
 // the topic check added after AlreadyExists returned its failure as a create
@@ -257,7 +258,7 @@ func (a racedAdmin) GetSubscription(ctx context.Context, sub string) (psapi.Subs
 // ending there, deleted the other process's subscription with the history it
 // had been sought to. Such a failure is answered as a failed seek of a
 // subscription this open did not create is: a conflict that names it, and no
-// deletion.
+// deletion. An open whose own context ended is told that instead.
 func TestAnOpenNeverDeletesASubscriptionItsCreateFoundThere(t *testing.T) {
 	for _, how := range []string{"unavailable", "cancelled"} {
 		t.Run(how, func(t *testing.T) {
@@ -290,9 +291,23 @@ func TestAnOpenNeverDeletesASubscriptionItsCreateFoundThere(t *testing.T) {
 				_ = cons.Close()
 				t.Fatalf("the open succeeded though the read after AlreadyExists failed")
 			}
-			if mq.CodeOf(err) != mq.CodeConflict || mq.IsRetryable(err) {
-				t.Errorf("the open = %v (code %v, retryable %v), want a CodeConflict that is not retryable: a retry "+
-					"would open the unsought subscription as an existing one", err, mq.CodeOf(err), mq.IsRetryable(err))
+			if mq.IsRetryable(err) {
+				t.Errorf("the open = %v, retryable: a retry would not seek the subscription", err)
+			}
+			switch how {
+			case "cancelled":
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("the open = %v, want its context's error", err)
+				}
+			default:
+				if mq.CodeOf(err) != mq.CodeConflict {
+					t.Errorf("the open = %v (code %v), want a CodeConflict", err, mq.CodeOf(err))
+				}
+			}
+			// The work of an open that was cancelled goes on, and has ended
+			// when Close returns.
+			if err := c.Close(); err != nil {
+				t.Errorf("Close: %v", err)
 			}
 			id, _ := cfg.SubscriptionID(tp, "s")
 			if info, gerr := srv.Admin().GetSubscription(context.Background(), id); gerr != nil || !info.Exists {

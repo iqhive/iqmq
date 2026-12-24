@@ -11,6 +11,7 @@ import (
 
 	"cloud.google.com/go/pubsub/v2"
 	pubsubpb "cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
+	"github.com/googleapis/gax-go/v2"
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -37,8 +38,9 @@ type Client struct {
 }
 
 var (
-	_ psapi.Client        = (*Client)(nil)
-	_ psapi.TopicRetainer = (*admin)(nil)
+	_ psapi.Client         = (*Client)(nil)
+	_ psapi.TopicRetainer  = (*admin)(nil)
+	_ psapi.CreateReporter = (*admin)(nil)
 )
 
 // Wrap adapts a *pubsub.Client the caller already holds.
@@ -325,6 +327,13 @@ func (a *admin) ListTopics(ctx context.Context, fn func(topic string) bool) erro
 
 // CreateSubscription creates one subscription.
 func (a *admin) CreateSubscription(ctx context.Context, spec psapi.SubscriptionSpec) error {
+	_, err := a.CreateSubscriptionReported(ctx, spec)
+	return err
+}
+
+// CreateSubscriptionReported creates one subscription, and reports how many
+// times the library sent the request.
+func (a *admin) CreateSubscriptionReported(ctx context.Context, spec psapi.SubscriptionSpec) (int, error) {
 	sub := &pubsubpb.Subscription{
 		Name:                      qualifySub(a.project, spec.Subscription),
 		Topic:                     qualifyTopic(a.project, spec.Topic),
@@ -345,8 +354,39 @@ func (a *admin) CreateSubscription(ctx context.Context, spec psapi.SubscriptionS
 			MaxDeliveryAttempts: int32(spec.MaxDeliveryAttempts),
 		}
 	}
-	_, err := a.cl.SubscriptionAdminClient.CreateSubscription(ctx, sub)
-	return translateStatus(err)
+	var again repeats
+	_, err := a.cl.SubscriptionAdminClient.CreateSubscription(ctx, sub, &again)
+	return 1 + again.n, translateStatus(err)
+}
+
+// repeats is a call option that counts how often the library repeats the call.
+// It leaves the client's own retry settings as they are, a caller's included.
+type repeats struct {
+	own gax.Retryer
+	n   int
+}
+
+// Resolve puts r in front of the retry policy the client resolved before it.
+func (r *repeats) Resolve(s *gax.CallSettings) {
+	policy := s.Retry
+	if policy == nil {
+		return
+	}
+	s.Retry = func() gax.Retryer {
+		if r.own = policy(); r.own == nil {
+			return nil
+		}
+		return r
+	}
+}
+
+// Retry is the client's own decision, counted.
+func (r *repeats) Retry(err error) (time.Duration, bool) {
+	pause, again := r.own.Retry(err)
+	if again {
+		r.n++
+	}
+	return pause, again
 }
 
 // DeleteSubscription removes one subscription.

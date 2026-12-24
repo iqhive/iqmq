@@ -186,20 +186,23 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 	return nil
 }
 
-// ensuredSub is what [Backend.ensureSubscription] did, which is what
-// StartEarliest's clean-up turns on: a subscription the open created may be
-// deleted again when its seek fails, and one that was already there may be
-// another consumer's and never is.
+// ensuredSub is what [Backend.ensureSubscription] did, which is what an open's
+// seek and its clean-up turn on ([creation.createAndSeek]): a subscription whose
+// create succeeded is sought to the start position, and deleted again when that
+// fails. One that was already there, or whose create got no answer, may be
+// another consumer's and is never deleted.
 type ensuredSub struct {
 	// created is this call creating the subscription. sent is its
 	// CreateSubscription request having been sent at all: false when the
 	// failure came before the request, from the topic's creation or the
 	// dead-letter topic's name, so that nothing can have been created.
 	created, sent bool
-	// existed is the create answering AlreadyExists: no request of this call
-	// made what is there. It is also what the client library's own retry of
-	// a create whose first attempt landed looks like.
+	// existed is the create answering AlreadyExists.
 	existed bool
+	// requests is how many times the client library sent the create, and 0 for
+	// an arm that cannot say ([psapi.CreateReporter]). The answer is that of the
+	// last request, and an earlier one may have made the subscription.
+	requests int
 	// info is the subscription read back after AlreadyExists, for the topic
 	// check ([Backend.checkAttached]). Its Exists is false when nothing was
 	// read: the create succeeded, or the credential may not read it
@@ -217,9 +220,8 @@ type ensuredSub struct {
 //
 // It is read back instead, because AlreadyExists does not say which topic
 // the subscription is on, and the caller checks that before it acts on it.
-// The read failing is reported with existed set: what is there was made by
-// no request of this call, so StartEarliest's clean-up must not take the
-// failure for a create that may have landed and delete it.
+// The read failing is reported with existed set: the create was answered, so an
+// open must not take the failure for a create whose outcome is unknown.
 func (b *Backend) ensureSubscription(ctx context.Context, topic, sub string, deadline time.Duration) (ensuredSub, error) {
 	if deadline <= 0 {
 		deadline = b.cfg.AckDeadline
@@ -249,12 +251,14 @@ func (b *Backend) ensureSubscription(ctx context.Context, topic, sub string, dea
 		}
 		spec.DeadLetterTopic = dlq
 	}
-	err := b.api.Admin().CreateSubscription(callCtx, spec)
+	requests, err := b.createSubscription(callCtx, spec)
+	got := ensuredSub{sent: true, requests: requests}
 	switch {
 	case err == nil:
-		return ensuredSub{created: true, sent: true}, nil
+		got.created = true
+		return got, nil
 	case errors.Is(err, psapi.ErrAlreadyExists):
-		got := ensuredSub{sent: true, existed: true}
+		got.existed = true
 		info, _, err := b.readBack(callCtx, sub)
 		if err != nil {
 			return got, b.errs.Map(mq.OpAdmin, topic, sub, err)
@@ -262,8 +266,17 @@ func (b *Backend) ensureSubscription(ctx context.Context, topic, sub string, dea
 		got.info = info
 		return got, nil
 	default:
-		return ensuredSub{sent: true}, b.errs.Map(mq.OpAdmin, topic, sub, err)
+		return got, b.errs.Map(mq.OpAdmin, topic, sub, err)
 	}
+}
+
+// createSubscription sends one create, and reports how many times the client
+// library sent it, 0 for an arm that cannot say ([psapi.CreateReporter]).
+func (b *Backend) createSubscription(ctx context.Context, spec psapi.SubscriptionSpec) (requests int, err error) {
+	if b.reporter == nil {
+		return 0, b.api.Admin().CreateSubscription(ctx, spec)
+	}
+	return b.reporter.CreateSubscriptionReported(ctx, spec)
 }
 
 // readBack reads a subscription for the topic check, and reports whether it
@@ -327,12 +340,20 @@ func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error
 	if exists, err := a.checkOwn(callCtx, topic, sub, id); err != nil || !exists {
 		return err
 	}
+	a.b.mu.Lock()
+	known := a.b.unsought[id]
+	a.b.mu.Unlock()
 	if derr := a.b.api.Admin().DeleteSubscription(callCtx, id); derr != nil {
 		if errors.Is(derr, psapi.ErrNotFound) {
 			return nil
 		}
 		return a.b.errs.Map(mq.OpAdmin, topic, sub, derr)
 	}
+	// Whatever an earlier create left there is gone. One that is still on its
+	// way is not, which is why a deletion that found nothing changes nothing.
+	a.b.mu.Lock()
+	defer a.b.mu.Unlock()
+	a.b.settle(id, known)
 	return nil
 }
 
@@ -341,7 +362,7 @@ func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error
 // On this broker that is a Seek to NOW, which acknowledges the whole backlog
 // in one call. It needs no retained messages — seeking FORWARD is always
 // available — which is why this is native while seeking backwards is
-// conditional on [Config.RetainAcked].
+// conditional on [Config.RetainAcked] or on topic message retention.
 //
 // Like DeleteSubscription it refuses a subscription attached to another
 // topic, whose backlog this would discard.

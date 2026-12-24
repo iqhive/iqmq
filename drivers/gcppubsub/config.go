@@ -89,7 +89,7 @@ const (
 	DefaultPublishTimeout = 60 * time.Second
 	// DefaultAPITimeout bounds one administration call whose caller gave no
 	// deadline of its own. It is never a second deadline on a caller that
-	// has one.
+	// has one, except where [Config.APITimeout] says so.
 	DefaultAPITimeout = 30 * time.Second
 	// DefaultPrefetch is MaxOutstandingMessages when the consumer named no
 	// prefetch. It is the ring's capacity too.
@@ -239,8 +239,12 @@ type Config struct {
 	Filter string
 
 	// RetainAcked and Retention are retainAckedMessages and
-	// messageRetentionDuration for subscriptions this driver creates. They
-	// are what a seek back in time has to read.
+	// messageRetentionDuration for subscriptions this driver creates. With
+	// RetainAcked the service's own seek, through the native client or
+	// gcloud, can hand a subscription again what it has acknowledged. No
+	// start position does that: StartAt and StartEarliest leave a
+	// subscription that exists where it is, and a new one has acknowledged
+	// nothing, so what they need is TopicRetention.
 	RetainAcked bool
 	Retention   time.Duration
 
@@ -250,18 +254,17 @@ type Config struct {
 	// acknowledge, and the service bills the stored messages to the topic's
 	// project. Zero, the default, creates topics without retention.
 	//
-	// It is what makes ConsumerConfig.Start = StartEarliest work on a
-	// subscription that does not exist yet. A Pub/Sub subscription begins at
-	// its own creation, so the open creates it and then seeks it back past
-	// the start of the topic's retention window, which is the only way a
-	// subscription reads messages published before it existed. Whether the
-	// topic retains is read from the topic, so a topic provisioned elsewhere
-	// with retention works without this field, and a topic that already
-	// exists is not reconfigured by it; StartAt without RetainAcked reads it
-	// the same way. The service takes ten minutes to 31 days. It needs a
-	// client arm that can create and read a topic's retention:
-	// drivers/gcppubsub/v1compat up to v1.1.1 cannot, and the open refuses
-	// the field over it.
+	// It is what makes ConsumerConfig.Start = StartEarliest or StartAt work
+	// on a subscription that does not exist yet. A Pub/Sub subscription
+	// begins at its own creation, so the open creates it and then seeks it
+	// back, past the start of the topic's retention window or to StartAt's
+	// time, which is the only way a subscription reads messages published
+	// before it existed. Whether the topic retains is read from the topic, so
+	// a topic provisioned elsewhere with retention works without this field,
+	// and a topic that already exists is not reconfigured by it. The service
+	// takes ten minutes to 31 days. It needs a client arm that can create and
+	// read a topic's retention: drivers/gcppubsub/v1compat up to v1.1.1
+	// cannot, and the open refuses the field over it.
 	TopicRetention time.Duration
 
 	// DeadLetterTopic and MaxDeliveryAttempts are the dead-letter policy for
@@ -279,7 +282,9 @@ type Config struct {
 	AutoCreate bool
 
 	// APITimeout bounds one administration call whose caller gave no
-	// deadline of its own.
+	// deadline of its own. An open at StartEarliest or StartAt that creates its
+	// subscription makes the create and the seek under it whatever the caller's
+	// deadline, because they go on when the caller gives up.
 	APITimeout time.Duration
 
 	// Clock is the clock this driver reads. Nil means the real one.

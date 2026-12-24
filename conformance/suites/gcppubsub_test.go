@@ -30,12 +30,13 @@ import (
 // but it also hands a new subscription on a retaining topic the retained
 // messages without any seek, which the managed service does not. A Replay pass
 // here would also be a pass for a driver that never sought, and topic
-// retention would fail start/positions for every driver, so this run gives no
-// topic retention, keeps start/positions, and records nothing about Replay.
-// The seek is pinned by the scripted fake in the driver's own tests; a run
-// against a real project proves the claim. SeekByTime does run here: the
-// retained-message scenarios are unordered, and the emulator seeks an
-// unordered subscription back over its own acknowledged messages.
+// retention would fail start/positions for every driver, so this run gives
+// neither topic retention, keeps start/positions, and records nothing about
+// Replay. The seek is pinned by the scripted fake in the driver's own tests; a
+// run against a real project proves the claim. SeekByTime does run here, on a
+// topic with retention: it opens a new subscription at a time between two
+// publications, the emulator hands that subscription both, and only the
+// driver's seek takes the first away.
 // docs/drivers/gcppubsub.md has the measurements.
 //
 // The profile is the CLIENT GENERATION ("v2"), because the specification is a

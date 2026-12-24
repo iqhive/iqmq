@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +46,10 @@ type Backend struct {
 	// retainer is the arm's topic retention, nil for an arm without it:
 	// drivers/gcppubsub/v1compat up to v1.1.1. See [psapi.TopicRetainer].
 	retainer psapi.TopicRetainer
+	// reporter says how many times the client library sent a create, nil for an
+	// arm that never can: drivers/gcppubsub/v1compat up to v1.1.6. See
+	// [psapi.CreateReporter].
+	reporter psapi.CreateReporter
 
 	// health is the reporter, held separately from BaseBackend's copy so
 	// that a construction that fails can report Degraded before the base
@@ -56,6 +62,14 @@ type Backend struct {
 	srcs   map[*source]struct{}
 	sinks  map[*sink]struct{}
 	closed bool
+	// creating is the work under way on new subscriptions, by identifier
+	// ([creation]), and opening the opens on their way to a subscription.
+	// unsought is the subscriptions such work may have left without their seek,
+	// until a later creation succeeds, or an open takes the subscription as it is
+	// or a deletion removes it ([Backend.settle]). mu guards all three.
+	creating map[string]*creation
+	opening  map[*opening]struct{}
+	unsought map[string]*doubt
 
 	// sick is true once a background failure has been reported and until the
 	// next success. It exists so that the recovery half of the state
@@ -69,7 +83,9 @@ func (b *Backend) init(api psapi.Client, own driverkit.Ownership) error {
 	b.api = api
 	b.clock = b.cfg.Clock
 	b.srcs, b.sinks = map[*source]struct{}{}, map[*sink]struct{}{}
+	b.creating, b.opening, b.unsought = map[string]*creation{}, map[*opening]struct{}{}, map[string]*doubt{}
 	b.retainer, _ = api.Admin().(psapi.TopicRetainer)
+	b.reporter, _ = api.Admin().(psapi.CreateReporter)
 	if b.cfg.TopicRetention > 0 && b.retainer == nil {
 		return errArmWithoutRetention
 	}
@@ -236,58 +252,20 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 	if err := b.checkStart(cfg.Start); err != nil {
 		return nil, err
 	}
-	replay, err := b.checkEarliest(ctx, cfg, topic, subID)
-	if err != nil {
-		return nil, err
-	}
-	if err := b.checkStartAt(ctx, cfg, topic); err != nil {
-		return nil, err
-	}
 	enc, err := newEncoder(b.cfg, b.caps, cfg.Metadata)
 	if err != nil {
 		return nil, err
 	}
-	sought := false
-	var info psapi.SubscriptionInfo
-	if b.cfg.AutoCreate {
-		got, err := b.ensureSubscription(ctx, topic, subID, cfg.AckDeadline)
-		switch {
-		case err == nil:
-		case replay && got.existed:
-			// The create answered AlreadyExists and the read after it
-			// failed. No request of this open made what is there, which may
-			// be another consumer's, so it is never deleted: it is left as a
-			// failed seek of a subscription this open did not create is.
-			return nil, leftBehind(cfg, err, nil)
-		case replay && got.sent && mayHaveLanded(err):
-			return nil, b.abandonCreate(ctx, cfg, subID, err)
-		default:
-			return nil, err
-		}
-		// One that was already there is checked before the seek below
-		// can move it.
-		if err := b.checkAttached(got.info, topic); err != nil {
-			return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
-		}
-		info = got.info
-		if replay {
-			// The seek comes straight after the create, before anything
-			// else in this open can fail. A subscription created for
-			// StartEarliest and not sought reads from its creation, and a
-			// retry would accept it as an existing one: so from the
-			// create to a successful seek every failure ends in a
-			// deletion or a conflict, and once the seek has succeeded a
-			// failure leaves a subscription whose backlog is the history.
-			if err := b.seekToHistory(ctx, cfg, subID, got.created); err != nil {
-				return nil, err
-			}
-			sought = true
-		}
+	got, err := b.attach(ctx, cfg, topic, subID)
+	if err != nil {
+		return nil, err
 	}
+	info := got.info
 	if !info.Exists {
 		// Not read yet: created by this open, or not readable after
-		// AlreadyExists, or AutoCreate is off. This read is older than the
-		// topic check and needs pubsub.subscriptions.get as it always did.
+		// AlreadyExists, or AutoCreate is off and checkNew had no reason to
+		// look. This read is older than the topic check and needs
+		// pubsub.subscriptions.get as it always did.
 		info, err = b.subscriptionInfo(ctx, subID)
 		if err != nil {
 			return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
@@ -304,16 +282,13 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 	if err := b.checkAttached(info, topic); err != nil {
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
-	if replay && !sought {
-		// AutoCreate is off and the subscription appeared after
-		// checkEarliest found it missing: another process made it a moment
+	if got.seek {
+		// StartEarliest with AutoCreate off, and the subscription appeared
+		// after checkNew found it missing: another process made it a moment
 		// ago, and it is sought as one whose create answered AlreadyExists.
-		if err := b.seekToHistory(ctx, cfg, subID, false); err != nil {
-			return nil, err
+		if err := b.seek(ctx, cfg, subID); err != nil {
+			return nil, leftBehind(cfg, err, nil)
 		}
-	}
-	if err := b.applyStart(ctx, subID, cfg.Start); err != nil {
-		return nil, err
 	}
 	// The receiver does not take the opening context, and contextcheck is
 	// right that it does not: a streaming pull outlives the call that opened
@@ -337,6 +312,7 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 	// was writing it. start only launches the receiver, so the lock is held
 	// across no I/O.
 	b.srcs[src] = struct{}{}
+	b.settle(subID, got.known)
 	src.start() //nolint:contextcheck // as above: a receiver outlives the call that opened it
 	b.mu.Unlock()
 	return src, nil
@@ -347,15 +323,13 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 //
 // A Pub/Sub subscription has no start position of its own: its backlog begins
 // at its own creation and a consumer reads whatever it has not acknowledged.
-// StartLatest is that position for a new subscription. StartEarliest asks for
-// more, the topic's history, which a new subscription reaches only through a
-// seek into the topic's message retention; whether the subscription is new and
-// whether the topic retains anything are known only from the service, so that
-// decision is [Backend.checkEarliest]'s. StartAt is a Seek and needs something
-// retained to seek back over, the subscription's acknowledged messages
-// ([Config.RetainAcked]) or the topic's own retention, which only the service
-// knows, so that decision is [Backend.checkStartAt]'s. A sequence is refused
-// outright, because there is no per-message sequence number to seek to.
+// StartLatest is that position for a new subscription. StartEarliest and
+// StartAt ask for more, the topic's history or part of it, which a new
+// subscription reaches only through a seek into the topic's message retention;
+// whether the subscription is new and whether the topic retains anything are
+// known only from the service, so that decision is [Backend.checkNew]'s. A
+// sequence is refused outright, because there is no per-message sequence number
+// to seek to.
 func (b *Backend) checkStart(s mq.StartPosition) error {
 	switch s.Resolve().Kind() {
 	case mq.StartKindLatest, mq.StartKindEarliest:
@@ -371,61 +345,53 @@ func (b *Backend) checkStart(s mq.StartPosition) error {
 	}
 }
 
-// checkEarliest decides what StartEarliest means for this open, before
-// Config.AutoCreate creates anything, and reports whether the subscription has
-// to be sought into its topic's history.
+// checkNew decides what StartEarliest and StartAt mean for this open, before
+// Config.AutoCreate creates anything. It reports whether the open has a new
+// subscription to seek, and the subscription when it found one.
 //
 // A start position is where a subscription with no position of its own
-// begins, and a subscription that exists has one, its backlog, which
-// StartEarliest leaves where it is. A new one begins at its own creation, so
-// it reads nothing the topic was sent before unless the topic retains
-// messages and the subscription seeks back into them, which Google documents
-// as what topic retention is for. With no retention there is nothing to read
-// and StartEarliest is refused with ErrUnsupported. This used to accept
-// StartEarliest, create the subscription and read from its creation, which is
-// StartLatest under another name: a consumer that asked for the topic's
-// history received none of it and was told nothing.
-func (b *Backend) checkEarliest(ctx context.Context, cfg mq.SourceConfig, topic, subID string) (bool, error) {
-	if cfg.Start.Resolve().Kind() != mq.StartKindEarliest {
-		return false, nil
+// begins, and a subscription that exists has one, its backlog, which every
+// start leaves where it is. StartAt used to seek it at every open, and a seek
+// acknowledges what it passes: a service that opened at "an hour ago" lost at
+// each restart what it had left unread for longer than an hour.
+//
+// A new one begins at its own creation, so it reads nothing the topic was sent
+// before unless the topic retains messages and the subscription seeks back into
+// them, which Google documents as what topic retention is for. With no
+// retention there is nothing to read, and both starts are refused with
+// ErrUnsupported: accepted, they would be StartLatest under another name.
+// Config.RetainAcked is no substitute. It keeps what the subscription has
+// acknowledged, and a new one has acknowledged nothing.
+//
+// With Config.AutoCreate off the open creates no subscription, so StartAt has
+// none to seek and reads nothing here. StartEarliest still looks, because it
+// seeks one that another process creates while the open runs, which can repeat
+// messages and loses none.
+func (b *Backend) checkNew(ctx context.Context, cfg mq.SourceConfig, topic, subID string) (bool, psapi.SubscriptionInfo, error) {
+	switch cfg.Start.Resolve().Kind() {
+	case mq.StartKindEarliest:
+	case mq.StartKindTime:
+		if !b.cfg.AutoCreate {
+			return false, psapi.SubscriptionInfo{}, nil
+		}
+	default:
+		return false, psapi.SubscriptionInfo{}, nil
 	}
 	info, err := b.subscriptionInfo(ctx, subID)
 	if err != nil {
-		return false, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
+		return false, info, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
 	if info.Exists {
-		return false, nil
+		return false, info, nil
 	}
 	retains, err := b.topicRetains(ctx, cfg, topic)
 	if err != nil {
-		return false, err
+		return false, info, err
 	}
 	if !retains {
-		return false, errNoHistory
+		return false, info, errNoHistory
 	}
-	return true, nil
-}
-
-// checkStartAt refuses a StartAt that has nothing retained to seek back over.
-//
-// With Config.RetainAcked the subscription keeps its own acknowledged
-// messages, and that is enough, as it always was. Without it the seek can
-// reach only what the topic retains, so the topic's own retention is read
-// rather than Config.TopicRetention, which applies only to topics this driver
-// creates: a topic that already exists without retention would take the seek
-// and reach nothing earlier than the backlog.
-func (b *Backend) checkStartAt(ctx context.Context, cfg mq.SourceConfig, topic string) error {
-	if cfg.Start.Resolve().Kind() != mq.StartKindTime || b.cfg.RetainAcked {
-		return nil
-	}
-	retains, err := b.topicRetains(ctx, cfg, topic)
-	if err != nil {
-		return err
-	}
-	if !retains {
-		return errNoSeek
-	}
-	return nil
+	return true, info, nil
 }
 
 // topicRetains reports whether the topic keeps messages for a seek to reach
@@ -448,52 +414,18 @@ func (b *Backend) topicRetains(ctx context.Context, cfg mq.SourceConfig, topic s
 	return retention > 0, nil
 }
 
-// seekToHistory seeks a subscription this open found missing back past the
-// start of its topic's retention window, so that it reads what the topic
-// retains rather than beginning at its own creation.
-//
-// A seek that fails leaves a subscription that reads from its creation, and
-// the next open at StartEarliest would find it and accept it as an existing
-// subscription, which is the silent StartLatest this replaces. So a
-// subscription this open created is deleted again and the seek's failure is
-// returned: a retry starts from nothing. A subscription whose create answered
-// AlreadyExists is sought too, because the open saw it missing a moment
-// before and the client library retries a create whose first attempt may
-// have landed; it may also be another consumer's, so it is not deleted. When
-// the subscription is left behind either way the error is a conflict and not
-// retryable, and says what to do about it.
-func (b *Backend) seekToHistory(ctx context.Context, cfg mq.SourceConfig, subID string, created bool) error {
+// seek moves a subscription to the open's start position: past the start of its
+// topic's retention window for StartEarliest, so that it reads what the topic
+// retains rather than beginning at its own creation, and to the time itself for
+// StartAt.
+func (b *Backend) seek(ctx context.Context, cfg mq.SourceConfig, subID string) error {
+	to := historyStart()
+	if cfg.Start.Resolve().Kind() == mq.StartKindTime {
+		to = cfg.Start.Time()
+	}
 	callCtx, cancel := b.call(ctx)
 	defer cancel()
-	err := b.api.Admin().Seek(callCtx, subID, historyStart())
-	if err == nil {
-		return nil
-	}
-	if !created {
-		return leftBehind(cfg, err, nil)
-	}
-	if derr := b.deleteDetached(ctx, subID); derr != nil {
-		return leftBehind(cfg, err, derr)
-	}
-	return b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
-}
-
-// abandonCreate answers a create that failed when StartEarliest needed it and
-// may have landed all the same.
-//
-// A create can fail after the service has made the subscription, a deadline
-// that expired with the answer on its way, and a subscription left that way
-// reads from its creation exactly as one whose seek failed. So what the create
-// may have left is deleted, and a deletion that answers NotFound means there
-// was nothing to undo. It is only called for such a failure ([mayHaveLanded]):
-// a refusal such as InvalidArgument made nothing, and a deletion after it
-// could only fail into a misleading conflict, or remove a subscription another
-// consumer's open created a moment before.
-func (b *Backend) abandonCreate(ctx context.Context, cfg mq.SourceConfig, subID string, createErr error) error {
-	if derr := b.deleteDetached(ctx, subID); derr != nil {
-		return leftBehind(cfg, createErr, derr)
-	}
-	return createErr
+	return b.api.Admin().Seek(callCtx, subID, to)
 }
 
 // mayHaveLanded reports whether a failed request may have been carried out
@@ -508,15 +440,13 @@ func mayHaveLanded(err error) bool {
 		codes.Aborted, codes.Internal, codes.Canceled)(err)
 }
 
-// deleteDetached deletes a subscription this open made and could not finish,
-// on a context that outlives the caller's, because a cancelled or expired
-// caller is one way the open fails. NotFound is success: there is nothing
-// left.
-func (b *Backend) deleteDetached(ctx context.Context, subID string) error {
-	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), b.cfg.APITimeout)
+// deleteCreated deletes a subscription whose create succeeded and whose seek
+// did not. NotFound is success: there is nothing left.
+func (b *Backend) deleteCreated(ctx context.Context, subID string) error {
+	callCtx, cancel := b.call(ctx)
 	defer cancel()
-	err := b.api.Admin().DeleteSubscription(cleanCtx, subID)
-	if err == nil || errors.Is(err, psapi.ErrNotFound) {
+	err := b.api.Admin().DeleteSubscription(callCtx, subID)
+	if errors.Is(err, psapi.ErrNotFound) {
 		return nil
 	}
 	return err
@@ -538,32 +468,20 @@ func historyStart() time.Time {
 	return time.Now().Add(-MaxRetention - 24*time.Hour)
 }
 
-// leftBehind is the error for a subscription that may exist without its
-// seek. It is built here rather than mapped from the service's answer,
-// because that answer is often retryable and this is not: a retry would open
-// the subscription as an existing one and read none of the history.
-func leftBehind(cfg mq.SourceConfig, failure, deleteErr error) error {
+// leftBehind is the error for a subscription that may exist without the seek
+// its start position needs. It is built here rather than mapped from the
+// service's answer, because that answer is often retryable and this is not: a
+// retry changes nothing until somebody deletes the subscription or takes it as
+// it is.
+func leftBehind(cfg mq.SourceConfig, failure, other error) error {
 	return &mq.OpError{
 		Driver:       DriverName,
 		Operation:    mq.OpOpen,
 		Topic:        cfg.Topic,
 		Subscription: cfg.Subscription,
 		Code:         mq.CodeConflict,
-		Err:          errors.Join(errSeekLeftBehind, failure, deleteErr),
+		Err:          errors.Join(errSeekLeftBehind, failure, other),
 	}
-}
-
-// applyStart performs the Seek a StartAt asks for.
-func (b *Backend) applyStart(ctx context.Context, subID string, s mq.StartPosition) error {
-	if s.Resolve().Kind() != mq.StartKindTime {
-		return nil
-	}
-	callCtx, cancel := b.call(ctx)
-	defer cancel()
-	if err := b.api.Admin().Seek(callCtx, subID, s.Time()); err != nil {
-		return b.errs.Map(mq.OpOpen, "", subID, err)
-	}
-	return nil
 }
 
 // subscriptionInfo reads a subscription's configuration, which is what decides
@@ -670,7 +588,16 @@ func (b *Backend) teardown() error {
 		sinks = append(sinks, s)
 	}
 	b.srcs, b.sinks = map[*source]struct{}{}, map[*sink]struct{}{}
+	creating := slices.Collect(maps.Values(b.creating))
 	b.mu.Unlock()
+	// A creation answered while the rest closes is finished. After the grace
+	// its calls are cancelled, so the wait for it below is a short one.
+	cut := time.AfterFunc(min(creationGrace, b.cfg.APITimeout), func() {
+		for _, c := range creating {
+			c.cancel()
+		}
+	})
+	defer cut.Stop()
 	var first error
 	for _, s := range srcs {
 		if err := s.Close(); err != nil && first == nil {
@@ -681,6 +608,9 @@ func (b *Backend) teardown() error {
 		if err := s.Close(); err != nil && first == nil {
 			first = err
 		}
+	}
+	for _, c := range creating {
+		<-c.done
 	}
 	// The pool is closed LAST, after every sink has stopped its publisher and
 	// therefore after every completion it submitted has been drained: a pool

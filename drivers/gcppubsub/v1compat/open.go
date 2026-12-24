@@ -4,6 +4,7 @@ import (
 	"context"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"weak"
 
 	//nolint:staticcheck // as in client.go: the deprecated v1 client library is what this package exists to wrap
@@ -49,7 +50,11 @@ func Open(ctx context.Context, cfg gps.Config) (*mq.Client, error) {
 // dials carries an interceptor that reports a publication refused on a retry,
 // after an attempt that may have been stored, as ambiguous; this one does not,
 // so there such a refusal reads as definite (docs/drivers/gcppubsub.md,
-// Publish path).
+// Publish path). Nor can this arm see how often the library sent a
+// CreateSubscription (docs/drivers/gcppubsub.md, Known gotchas). Of two
+// processes opening one new subscription at StartAt at the same moment, one gets
+// a conflict rather than a consumer. And when a create is refused, an earlier
+// request of it may have made the subscription, which the open does not notice.
 func OpenWithClient(ctx context.Context, client *pubsub.Client, own driverkit.Ownership, cfg gps.Config) (*mq.Client, error) {
 	b, err := gps.BackendWithAPI(ctx, Wrap(client), own, cfg)
 	if err != nil {
@@ -71,7 +76,7 @@ func OpenBackend(ctx context.Context, cfg gps.Config) (*gps.Backend, error) {
 	// ([retriedPublishes]).
 	retried := newRetriedPublishes()
 	client, err := pubsub.NewClient(ctx, cfg.ProjectID,
-		append(clientOptions(cfg), option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(retried.intercept)))...)
+		append(clientOptions(cfg), option.WithGRPCDialOption(grpc.WithChainUnaryInterceptor(retried.intercept, countCreates)))...)
 	if err != nil {
 		return nil, err
 	}
@@ -125,6 +130,20 @@ func clientOptions(cfg gps.Config) []option.ClientOption {
 		)
 	}
 	return opts
+}
+
+// sentCreates is the context key of the counter a CreateSubscriptionReported
+// call carries.
+type sentCreates struct{}
+
+// countCreates is the unary client interceptor that counts the requests of a
+// CreateSubscriptionReported call. The library passes the call's context to
+// every attempt it makes, so the counter reaches here with each of them.
+func countCreates(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	if sent, ok := ctx.Value(sentCreates{}).(*atomic.Int32); ok {
+		sent.Add(1)
+	}
+	return invoker(ctx, method, req, reply, cc, opts...)
 }
 
 // retriedPublishes marks, on a client this arm dials itself, the failure of a

@@ -235,8 +235,8 @@ type Admin interface {
 }
 
 // TopicRetainer is a topic's message retention: creating a topic with it and
-// reading it back. Config.TopicRetention, StartEarliest on a new subscription
-// and StartAt without RetainAcked need it.
+// reading it back. Config.TopicRetention needs it, and so do StartEarliest and
+// StartAt on a new subscription.
 //
 // It is an interface of its own, beside [Admin] rather than in it, for the
 // compatibility of a published module and for no other reason.
@@ -258,6 +258,25 @@ type TopicRetainer interface {
 	// It is read from the service rather than from the configuration because
 	// a topic provisioned elsewhere may have it.
 	TopicRetention(ctx context.Context, topic string) (time.Duration, error)
+}
+
+// CreateReporter is a CreateSubscription that says how many times the client
+// library sent it.
+//
+// Both client generations send a create again on UNAVAILABLE, ABORTED and
+// UNKNOWN, and the caller sees the last answer alone. An earlier request may
+// have made the subscription and lost its answer. [ErrAlreadyExists] is then
+// about that subscription or about one another process made: seeking the other
+// process's can discard what it has not read, and not seeking its own leaves it
+// reading from its creation. A refusal says only that the last request made
+// nothing.
+//
+// It is an interface of its own for the reason [TopicRetainer] is: releases of
+// drivers/gcppubsub/v1compat up to v1.1.6 do not implement it.
+type CreateReporter interface {
+	// CreateSubscriptionReported is [Admin]'s CreateSubscription. sent is how
+	// many times the library sent the request, and 0 when the arm cannot say.
+	CreateSubscriptionReported(ctx context.Context, spec SubscriptionSpec) (sent int, err error)
 }
 
 // SubscriptionSpec is a subscription to create.

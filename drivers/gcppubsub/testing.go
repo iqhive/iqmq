@@ -87,6 +87,11 @@ const (
 // and every one of those scenarios would look like a driver that drops
 // publications. `drivers/snssqs` recorded the same shape for the same reason,
 // and the kit still has no provisioning hook.
+//
+// The one scenario that opens its consumer at a time ([seeksByTime]) gets its
+// topic and no subscription. A start position applies to a subscription that
+// does not exist yet, so one made here beforehand would keep its position and
+// receive everything.
 func openConformance(ctx context.Context, cfg Config, n testkit.Need) (*mq.Client, error) {
 	client, err := Open(ctx, cfg)
 	if err != nil {
@@ -108,6 +113,9 @@ func openConformance(ctx context.Context, cfg Config, n testkit.Need) (*mq.Clien
 			_ = client.Close()
 			return nil, err
 		}
+	}
+	if seeksByTime(n) {
+		return client, nil
 	}
 	for _, topic := range topics {
 		for _, sub := range n.Subscriptions {
@@ -168,9 +176,9 @@ const quiesceDelay = 250 * time.Millisecond
 // The retained-message scenarios are the exception, for the reason given
 // where n.Retain is read.
 //
-// The evidence is a parameter because one setting depends on it: topic message
-// retention is given to the retained-message scenarios only on a run that is
-// not the emulator. See conformanceSkips for why.
+// The evidence is a parameter because one setting depends on it: on the
+// emulator, topic message retention is given only to the scenario that seeks to
+// a time. See conformanceSkips for why.
 func shape(cfg Config, n testkit.Need, ev testkit.Evidence) Config {
 	out := cfg
 	out.AutoCreate = true
@@ -203,19 +211,19 @@ func shape(cfg Config, n testkit.Need, ev testkit.Evidence) Config {
 		out.MaxExtension = n.AckDeadline
 	}
 	if n.Retain {
-		// A seek backwards needs acknowledged messages kept, and the
-		// service's own minimum retention is ten minutes.
-		out.RetainAcked = true
-		out.Retention = MinRetention
-		// Topic retention is what Replay needs: capability/Replay/works
+		// Topic retention is what the start positions need, and the
+		// service's own minimum is ten minutes. capability/Replay/works
 		// opens a subscription that does not exist yet at StartEarliest,
-		// after the publication it has to read, and only a seek into the
-		// topic's retention reaches it. The emulator gets none, because it
-		// hands a new subscription on a retaining topic the history without
-		// a seek, which would make the Replay probe pass for a driver that
-		// never seeks and fail start/positions for every driver; its Replay
-		// scenarios are skipped instead.
-		if ev != testkit.EvidenceEmulator {
+		// after the publication it has to read, capability/SeekByTime/works
+		// opens one at a time between two publications, and only a seek into
+		// the topic's retention reaches what came before. On the emulator only
+		// the second gets it, because the emulator hands a new subscription
+		// on a retaining topic the history without a seek. That would make the
+		// Replay probe pass for a driver that never seeks, and fail
+		// start/positions for every driver, so its Replay scenarios are
+		// skipped instead; SeekByTime's probe also fails on what came before
+		// the time, which only a seek takes away.
+		if ev != testkit.EvidenceEmulator || seeksByTime(n) {
 			out.TopicRetention = MinRetention
 		}
 		// Ordering is off for these scenarios, and only these. The pinned
@@ -272,8 +280,9 @@ func shape(cfg Config, n testkit.Need, ev testkit.Evidence) Config {
 // capability/SeekByTime/works used to be skipped here as "the emulator does not
 // implement Seek". That was true only of ordered subscriptions, and every
 // scenario ran ordered. The retained-message scenarios now run unordered, and
-// the emulator was measured redelivering a subscription's own acknowledged
-// messages after a seek back in time, so the scenario runs.
+// this one runs with topic retention: it opens a new subscription at a time
+// between two publications, the emulator hands that subscription both, and the
+// driver's seek is what takes the first away.
 func conformanceSkips(ev testkit.Evidence) map[string]string {
 	skips := map[string]string{}
 	if ev != testkit.EvidenceEmulator {
@@ -283,6 +292,13 @@ func conformanceSkips(ev testkit.Evidence) map[string]string {
 	skips["capability/Replay/works"] = replay
 	skips["capability/Replay/claim"] = replay
 	return skips
+}
+
+// seeksByTime reports whether a Need is that of the scenario that proves
+// FeatureSeekByTime. The kit gives a harness no scenario name, but TopicName
+// writes it into the topic.
+func seeksByTime(n testkit.Need) bool {
+	return strings.Contains(n.Topic, sanitise("capability/"+mq.FeatureSeekByTime.String()+"/works"))
 }
 
 // sanitise turns a scenario name into Pub/Sub identifier characters.

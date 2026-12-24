@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	cloud.google.com/go/pubsub/v2 v2.8.0
+	github.com/googleapis/gax-go/v2 v2.27.0
 	github.com/iqhive/iqmq v1.1.6
 	go.uber.org/goleak v1.3.0
 	google.golang.org/api v0.310.0
@@ -25,7 +26,6 @@ require (
 	github.com/google/s2a-go v0.1.11 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.24 // indirect
-	github.com/googleapis/gax-go/v2 v2.27.0 // indirect
 	go.opencensus.io v0.24.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.72.0 // indirect

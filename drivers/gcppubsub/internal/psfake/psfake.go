@@ -106,8 +106,9 @@ type Server struct {
 }
 
 var (
-	_ psapi.Client        = (*Server)(nil)
-	_ psapi.TopicRetainer = (*fakeAdmin)(nil)
+	_ psapi.Client         = (*Server)(nil)
+	_ psapi.TopicRetainer  = (*fakeAdmin)(nil)
+	_ psapi.CreateReporter = (*fakeAdmin)(nil)
 )
 
 // topic is one topic and the subscriptions attached to it.
@@ -891,6 +892,12 @@ func (a *fakeAdmin) CreateSubscription(_ context.Context, spec psapi.Subscriptio
 	}
 	s.subscriptionLocked(spec)
 	return nil
+}
+
+// CreateSubscriptionReported creates one subscription. This fake sends nothing
+// twice.
+func (a *fakeAdmin) CreateSubscriptionReported(ctx context.Context, spec psapi.SubscriptionSpec) (int, error) {
+	return 1, a.CreateSubscription(ctx, spec)
 }
 
 // DeleteSubscription removes one subscription.

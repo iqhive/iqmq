@@ -241,7 +241,8 @@ func TestStatsIsRefusedRatherThanAnsweredWithZeroes(t *testing.T) {
 //
 // On this broker a purge is a Seek FORWARD, which acknowledges the whole
 // backlog in one call and needs no retained messages -- which is why it is
-// native here while seeking backwards is conditional on RetainAcked.
+// native here while seeking backwards is conditional on RetainAcked or on
+// topic message retention.
 func TestPurgeDiscardsTheBacklog(t *testing.T) {
 	t.Parallel()
 	c, srv := scripted(t)

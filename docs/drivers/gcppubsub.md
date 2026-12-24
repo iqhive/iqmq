@@ -73,8 +73,9 @@ client's own project, so it refused every cross-project subscription with
 `CodeConflict`, which v1.1.3 had opened. Under `Config.AutoCreate`,
 `EnsureSubscription` and a consumer's open still ensure the portable topic in
 the client's own project first, so `consumer-proj` gets an empty `orders`
-topic beside the subscription, as earlier versions did. Leave `AutoCreate`
-off on such a consumer if you do not want it.
+topic beside the subscription, as earlier versions did. An open at
+`StartEarliest` or `StartAt` that finds the subscription creates nothing. Leave
+`AutoCreate` off on such a consumer if you do not want the topic.
 
 A `~` in a subscription name stands as it is, so `eu~billing` and `eu/billing`
 of one topic name one subscription, `orders~eu~billing`, and consumers of the
@@ -919,40 +920,114 @@ subscription existed. Without retention the open answers `ErrUnsupported`
 before `Config.AutoCreate` creates anything, and the error names the setting.
 Earlier versions created the subscription and read from its creation, which is
 `StartLatest` under another name. On a subscription that exists,
-`StartEarliest` leaves its backlog where it is, as any start position other
-than `StartAt` does.
+`StartEarliest` leaves its backlog where it is, as every start position does.
 
-**`StartAt` needs something retained, and the topic's retention is read, not
-assumed.** With `Config.RetainAcked` the subscription keeps its own
-acknowledged messages and `StartAt` seeks over them, as before. Without it the
-open reads the topic's own retention, as `StartEarliest` does: a topic with
-retention takes the seek, and a topic without it is refused with
-`ErrUnsupported`, whatever `Config.TopicRetention` says, because that setting
-applies only to topics this driver creates.
+**`StartAt` moves only a subscription the open creates.** With
+`Config.AutoCreate`, an open at `StartAt` on a subscription that does not exist
+yet creates it and seeks it to that time, and the consumer reads every message
+from then on that the topic still retains, including those published before the
+subscription existed. That needs message retention on the topic itself, read
+from the service as it is for `StartEarliest`, and on a topic without it the
+open answers `ErrUnsupported`, whatever `Config.TopicRetention` says, because
+that setting applies only to topics this driver creates. `Config.RetainAcked`
+does not stand in for it: it keeps what a subscription has acknowledged, and a
+new one has acknowledged nothing. Versions up to v1.1.6 accepted it, and the
+consumer read from the subscription's creation.
 
-**From the create to a successful seek, every failure is undone or reported
-as a conflict.** A subscription created for `StartEarliest` and never sought
-reads from its creation, and the next open at `StartEarliest` would find it and
-accept it as an existing subscription. So the seek comes straight after the
-create, before the open reads the subscription back or does anything else that
-can fail. When the create fails in a way that may have landed all the same (a
-transient code, a cancellation or a deadline that expired with the answer on
-its way) or the seek fails, the open deletes the subscription on a context
-that outlives a cancelled caller and returns the failure, and a retry starts
-from nothing. A create the service refused, such as an `InvalidArgument` for a
-filter it cannot parse, made nothing, and the open returns that refusal as it
-is without deleting anything. When the deletion fails, or the
-create answered `AlreadyExists` (the client library retries a create whose
-first attempt may have landed, and another consumer may have made it at the
-same moment, so the driver seeks it but will not delete it), or the
-`AlreadyExists` was followed by a read of the subscription for the topic check
-that failed, the open returns
-`CodeConflict`, not retryable, for that subscription: it may exist without its
-seek, so delete it, or open it with `StartAt`, before opening it at
-`StartEarliest` again. A failure after the seek leaves a subscription whose
-backlog is the history, which a retry reads. One path is not covered: a
-process that dies between the create and the seek leaves a subscription that
-reads from its creation.
+A subscription that exists keeps its position, whether an earlier open,
+`Admin.EnsureSubscription` or another tool made it, and opening it needs no
+retention. With `Config.AutoCreate` off the driver creates none, so there
+`StartAt` moves nothing. Versions up to v1.1.6 sought at every open. A seek
+acknowledges what it passes, so a service that opened at "an hour ago" lost, at
+each restart, the messages it had left unread for longer than an hour, and one
+that opened at a fixed time received again everything it had acknowledged since.
+To move a subscription that exists, use the service's own seek, with `gcloud
+pubsub subscriptions seek` or through the native client. It can go back over
+acknowledged messages when the subscription was created with
+`Config.RetainAcked` or its topic retains them.
+
+**The create and the seek of a new subscription go on when the open is given
+up.** A subscription created for `StartEarliest` or `StartAt` and never sought
+reads from its creation, and the next open would find it and accept it as an
+existing subscription. So the client makes the two calls one after the other,
+before anything else in the open can fail, and on a context of its own:
+`Config.APITimeout` bounds each of them, and the open's context does not. An
+open whose context ends returns that context's error at once, and the client
+finishes the work without it. Another open of the subscription on the same
+client waits for the work, under its own context, and then finds a subscription
+that starts where the first open asked. When the service does not answer the
+create, the opens that wait take turns: each then tries for up to
+`Config.APITimeout` itself, so at the default of 30 seconds the sixth fails
+after three minutes. Give an open a deadline if that is too long. `Close` waits
+for the work too, for up to five seconds, or `Config.APITimeout` if that is
+shorter, and then cancels it. `Client.Shutdown` closes the driver last, so it
+can return that much later than the bound you gave it.
+
+What a failure leaves depends on what the service answered:
+
+- **It refused the create**, with an `InvalidArgument` for a filter it cannot
+  parse, say. Nothing was made, and the open returns the refusal. If the client
+  library had sent the create before and lost the answer, the refusal does not
+  say what that first request did, and the outcome is unknown.
+- **The create succeeded and the seek failed.** The client deletes the
+  subscription it has just made, and the open returns the seek's failure. A
+  retry starts from nothing. When the deletion fails too, the open returns
+  `CodeConflict`.
+- **The outcome of the create is unknown**, because it timed out, failed with a
+  transient code, or was refused when the library sent it again. It may have
+  landed or still land, and what is there may be another consumer's, so the
+  client deletes nothing and looks. When the subscription is missing, the open
+  returns the create's own failure. When it is there, or the look fails, the
+  open returns `CodeConflict`.
+- **The create answered `AlreadyExists`**, though the open had found the
+  subscription missing. It may be another consumer's, or the client's own,
+  because the client library sends a create again when the answer to the first
+  was lost. `StartEarliest` seeks it whoever made it, and returns `CodeConflict`
+  when the seek fails, or the read of the subscription for the topic check does.
+  `StartAt` opens it where it is, because a seek could acknowledge messages the
+  other consumer has not read. When the library did send the create more than
+  once, or the outcome of an earlier create on this client is unknown, `StartAt`
+  returns `CodeConflict`: the subscription may be the client's own, and never
+  sought.
+
+`CodeConflict` here says that the subscription may read from its creation. It is
+not retryable, because opening the subscription again does not seek it. The
+client remembers the conflict, and any create whose outcome is unknown: as long
+as the subscription is there, each open at `StartEarliest` or `StartAt` on this
+client gets the conflict, and once it is gone the next one starts from nothing.
+If no other consumer uses the subscription, delete it with
+`Admin.DeleteSubscription` and open it again. If one does, open it with
+`StartLatest`, which takes it as it is. The client forgets after either. With
+`Config.AutoCreate` off it does not remember the conflict, and the next open
+takes the subscription as it is.
+
+**Replicas that start together while the service is failing can get the
+conflict too, all but the one that made the subscription.** The creates of the
+others time out or are sent twice, so their clients cannot tell whose
+subscription they found. Each open at a start position gets the conflict there
+until the process starts again or opens with `StartLatest`, and both read from
+where the first replica sought it. Do not delete the subscription then, because
+the first replica is reading it.
+
+**A new process cannot tell that a subscription was never sought.** What a
+client remembers ends with it, and no other client has it. In these cases the
+next open finds the subscription and reads from its creation, with no error, and
+the consumer never sees what the topic was sent before that:
+
+- a process died between the create and the seek;
+- a create whose outcome was unknown did land, and another process or client is
+  the next to open the subscription;
+- a `Close` cancelled a create that landed all the same, or the seek after it;
+- a create whose outcome was unknown landed only after the subscription had been
+  deleted. The same client cannot tell here either, because the deletion, or an
+  open that succeeded before it, ended what it remembered.
+
+So when a process ended while it was opening a new subscription, or after such
+an open had failed, put the subscription right before the next start: delete it
+if no other consumer uses it, or seek it with `gcloud pubsub subscriptions
+seek`. To rule the case out, create the subscription and seek it before any
+consumer starts. Every open then finds it, and reads from where that seek put
+it.
 
 **While a seek settles, a consumer can receive a message twice.** Google
 describes delivery as eventually consistent with a seek, for up to a minute,
@@ -961,25 +1036,31 @@ message can be delivered more than once, on an exactly-once subscription too.
 The receiver starts only after the seek returns, so no delivery of the open
 that sought predates it.
 
-**Two consumers opening the same new subscription at once can re-seek it, or
+**Two clients opening the same new subscription at once can re-seek it, or
 delete it under each other.** Both find it missing. One creates it and the
-other's create answers `AlreadyExists`, and both seek. The second seek marks
-unacknowledged again whatever the first consumer acknowledged in between, so
-that consumer receives those messages again: duplicates, not loss. If the
+other's create answers `AlreadyExists`. At `StartEarliest` both seek. The second
+seek marks unacknowledged again whatever the first consumer acknowledged in
+between, so that consumer receives those messages again: duplicates, not loss.
+At `StartAt` only the creator seeks, because a second seek, to a later time,
+would acknowledge messages the first consumer had not read. The other opens the
+subscription where it is, so both read from the creator's time. If the
 creator's seek fails, it deletes the subscription, which the other consumer may
 already be reading. That consumer's streaming pull then fails with NotFound,
 its health reports `Degraded` and it receives nothing until the subscription
 exists again; a retry of the failed open re-creates and re-seeks it, and the
-other consumer's pull then picks it up and receives the history again. If the
-other consumer's own seek fails instead, its `CodeConflict` asks the caller to
-delete a subscription the creator may be reading. Making either safe would
-need the two opens to agree on who owns the subscription, which Pub/Sub has no
-primitive for, so it is documented rather than handled. Open a new
-subscription at `StartEarliest` from one process, or create it before the
-consumers start. With `Config.AutoCreate` off the same race takes another
-shape: a subscription another process creates between the open's first check
-and its read of the subscription is sought back too, as one whose create
-answered `AlreadyExists` is, so a consumer that provisioned it for
+other consumer's pull then picks it up and receives the history again. The
+other client deletes nothing: when its own seek fails, or the outcome of its
+create is unknown, its `CodeConflict` is about a subscription the creator may be
+reading, so open that one with `StartLatest` and do not delete it. In versions
+up to v1.1.6 an open at `StartEarliest` deleted the subscription after such a
+create, the creator's included. Making the rest safe would need the two opens to
+agree on who owns the subscription, which Pub/Sub has no primitive for, so it is
+documented rather than handled. Open a new subscription at `StartEarliest` or
+`StartAt` from one process, or create it before the consumers start, which then
+read from its creation. With `Config.AutoCreate` off the race at `StartEarliest`
+takes another shape: a subscription another process creates between the open's
+first check and its read of the subscription is sought back too, as one whose
+create answered `AlreadyExists` is, so a consumer that provisioned it for
 `StartLatest` receives the topic's history, and a failed seek there is a
 `CodeConflict` about a subscription the open did not create.
 
@@ -994,9 +1075,26 @@ so can `drivers/gcppubsub/v1compat` from the release that ships with this
 driver. `v1compat` up to v1.1.1 cannot: it still compiles and works against
 this driver, because the retention methods are a separate interface the
 driver asserts rather than part of the one every arm implements, and over it
-`Config.TopicRetention` is refused at open, and `StartEarliest` on a new
-subscription and `StartAt` without `Config.RetainAcked` are refused at
-`OpenSource`, each with `ErrUnsupported` naming the `v1compat` upgrade.
+`Config.TopicRetention` is refused at open, and `StartEarliest` and `StartAt`
+on a new subscription are refused at `OpenSource`, each with `ErrUnsupported`
+naming the `v1compat` upgrade.
+
+**`v1compat` cannot always say who made a new subscription.** The v1 library
+tells its caller nothing about a create it sent twice, so this arm counts the
+requests on the connections it dials. On a client passed to `OpenWithClient`,
+and in releases of `v1compat` up to v1.1.6, there is no count. When the create
+answers `AlreadyExists` there, the driver assumes it may have been repeated. Of
+two processes that open one new subscription at `StartAt` at the same moment,
+one then gets the `CodeConflict` above instead of a consumer, and so does each
+later open at `StartAt` on its client. Open the subscription there with
+`StartLatest`, which reads from where the other process sought it, or start the
+process again, which does the same.
+
+When the create is refused on such a client, the driver assumes it was sent
+once and returns the refusal. If an earlier request had made the subscription,
+the next open finds it and reads from its creation, with no error. So after a
+refused create at `StartEarliest` or `StartAt`, look for the subscription
+before you open it again, and delete it if no other consumer uses it.
 
 **The emulator hands a new subscription a retained topic's history without a
 seek, and refuses a seek on an ordered subscription.** Google lists
@@ -1005,7 +1103,7 @@ first difference is the one that matters here. A Replay pass on the emulator
 would also be a pass for a driver that created the subscription and never
 sought, and giving its topics retention would make `start/positions` (which
 checks that a `StartLatest` subscription created after a publication does not
-receive it) fail for every driver. So the emulator run gives no topic
+receive it) fail for every driver. So the emulator run gives neither topic
 retention, keeps `start/positions`, and skips `capability/Replay/works` and
 `capability/Replay/claim` with that reason; a run against a real project
 gives the retained-message scenarios ten minutes of topic retention and drops
@@ -1015,11 +1113,12 @@ subscription at its creation as the managed service does
 with the seek target moved to now), and the behaviour it models was measured
 against the managed service. The second difference is why the conformance
 harness turns ordering off for the scenarios that ask for retained messages.
-With ordering off, the emulator seeks an unordered subscription back over its
-own acknowledged messages (measured: two acknowledged messages came back after
-a seek to before their publication), so `capability/SeekByTime/works` runs on
-the emulator. It used to be skipped as "the emulator does not implement Seek",
-which was true only because every scenario ran ordered.
+With ordering off the emulator does seek, so `capability/SeekByTime/works` runs
+there, on a topic with retention. It opens a new subscription at a time between
+two publications. The emulator hands that subscription both, and the driver's
+seek takes the first away again, so a driver that never sought fails the
+scenario. It used to be skipped as "the emulator does not implement Seek", which
+was true only because every scenario ran ordered.
 
 **Deleting a topic leaves its subscriptions.** They are detached, with the
 backlog they already had. `Admin.DeleteTopic` does not delete subscriptions it

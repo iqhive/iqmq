@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	//nolint:staticcheck // the deprecated v1 client library IS this package: the specification measures it against pubsub/v2, and the deprecation is its own "while buildable" clause
@@ -352,6 +353,23 @@ func (a *admin) CreateSubscription(ctx context.Context, spec psapi.SubscriptionS
 	}
 	_, err = a.cl.CreateSubscription(ctx, id, cfg)
 	return translate(err)
+}
+
+// CreateSubscriptionReported creates one subscription, and reports how many
+// times the v1 library sent the request. The driver asks because the answer to
+// a second request leaves open what the first one did. AlreadyExists may then
+// be about a subscription this call made, or about another process's, which
+// must not be sought, and a refusal does not say that this call made none.
+//
+// The v1 library takes no call options here, so the requests are counted where
+// they leave a client this package dials ([countCreates]). Nothing counts those
+// of a client passed to [OpenWithClient], and 0 is how an arm says that it
+// cannot tell. Like TopicRetention it is a method the driver asserts beside
+// psapi.Admin, for the same reason.
+func (a *admin) CreateSubscriptionReported(ctx context.Context, spec psapi.SubscriptionSpec) (int, error) {
+	var sent atomic.Int32
+	err := a.CreateSubscription(context.WithValue(ctx, sentCreates{}, &sent), spec)
+	return int(sent.Load()), err
 }
 
 // DeleteSubscription removes one subscription.
