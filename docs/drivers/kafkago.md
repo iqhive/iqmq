@@ -361,16 +361,14 @@ position is asked for once more, and one that still carries it is treated the
 same way for that partition alone, and reported through health. It used to be
 read as no position, so the consumer opened `Ready` and the start position was
 committed over the group's own. A partition whose start position could not be
-read, or whose topic the client's metadata did not hold when the consumer
-opened, starts at the group's start offset when its reader starts, which is
+read starts at the group's start offset when its reader starts, which is
 `LastOffset` for every start but `StartEarliest`: a record published between
 the open and that moment is not delivered to it, and a start by time or by
-sequence is lost for it. Both are reported through health; a topic the metadata
-did not hold used to be passed over without a word. These reads used to give up
-at the first failure, and the open had no bound of its own under a context with
-no deadline. A sequence of 2^63 or more, beyond the range of a Kafka offset, is
-beyond the end of the log; it used to turn negative and resolve to the start,
-so the whole log was delivered.
+sequence is lost for it. That is reported through health. These reads used to
+give up at the first failure, and the open had no bound of its own under a
+context with no deadline. A sequence of 2^63 or more, beyond the range of a
+Kafka offset, is beyond the end of the log; it used to turn negative and
+resolve to the start, so the whole log was delivered.
 
 The coordinator refuses the open's commit while another consumer of the same
 subscription name is connected, on this topic or another. The consumer still
@@ -394,12 +392,46 @@ both. Nobody used to commit the start, so a record still unsettled when its
 partition moved to another consumer, and everything published while the
 subscription had no consumer, was skipped by the next one.
 
+**A consumer can open before its topic exists.** The group has nothing to
+assign it then, and the health is `Degraded`, naming the topic, until the group
+has assigned again with the topic there. One of the group's consumers, its
+leader, looks for the topic in its client's metadata, which is read again every
+`Config.MetadataTTL` (1 s by default), and once it is there has the whole group
+assign again, one rebalance for every consumer of the subscription name. The
+new topic's partitions start at their beginning whatever the start position,
+`StartLatest` and a start by time or by sequence among them, because everything
+in them was published after the open, and a partition the topic gains after the
+open does the same. The consumer used to receive nothing until something else
+made the group rebalance, with the health `Ready`, and so did every other
+consumer of the same subscription name, on topics that did exist.
+
+The client's metadata is one broker's list of the topics the client may
+describe, up to `Config.MetadataTTL` old. So the open asks up to three brokers
+by name for a topic missing from it, before it takes the topic for one that does
+not exist. When one of them has the topic, the open waits until the metadata
+holds it, within the bound above. A broker that hangs adds 3 s to such an open.
+A topic the client may not describe is reported as that, and once access is
+granted its partitions start as those whose start position could not be read do.
+Until then the whole group assigns again and again, about twice a second on
+Kafka 4.3.1, and the health of the other consumers of the name goes back and
+forth between `Degraded` and `Ready`. They still receive every record of the
+topics they may read. The partitions of a topic the metadata holds are not asked
+for, so one created less than `Config.MetadataTTL` before the open counts as
+newer than the open, and what it already held is delivered.
+
+A partition the topic gained before a consumer opened is older than that open,
+even if another consumer of the subscription was open by then. If the group has
+no position on it yet, the consumer starts it where it was asked to: with
+`StartLatest`, what was published to it before the open is skipped.
+`StartEarliest` reads it all, and moves no partition that has a position.
+
 A generation is the assignment. The driver starts **one** function per
 generation through `Generation.Start` — not one per partition — because
 kafka-go ends a generation as soon as any started function returns and waits
 for all of them before it rejoins, so one function is the only place the specification's
 sequence can run. That function spawns a reader goroutine
-per assigned partition, waits for the generation's context, and then performs
+per assigned partition, waits for the generation to end, or in the group's
+leader for a topic that the group has to assign again for, and then performs
 the sequence below.
 
 `Fetch` is one blocking receive from the fetch loops' shared bounded channel
@@ -671,9 +703,10 @@ dial loop. So the events this driver reports are the ones it drives itself:
   consuming until the next one is established, except when it ended because
   its consumer was closed: nothing rejoins then, and nothing is reported;
 - a fetch error, a commit failure, an undecodable record, a start position
-    the consumer could not read or a commit could not record, or a
-    `ConfirmNone` or `PublishOwned` record the broker refused, is `Degraded`
-    with the mapped reason until the path it happened on works again:
+    the consumer could not read or a commit could not record, a topic that
+    does not exist, or a `ConfirmNone` or `PublishOwned` record the broker
+    refused, is `Degraded` with the mapped reason until the path it happened on
+    works again:
 
     - a partition's fetch error, until that partition's next error-free
       fetch, an empty one included (the reader long-polls, so a quiet topic
@@ -685,10 +718,12 @@ dial loop. So the events this driver reports are the ones it drives itself:
       stream of records that all fail to decode stays `Degraded`;
     - a failed commit, a revoke that ran out of `RevokeWait`, or a start
       position the consumer could not read, or whose commit the group
-      refused, when it opened, its topic not held by the client's metadata
-      among them, until the group has assigned it its partitions and a commit
-      round has committed, or found nothing to commit, with no start position
-      left to commit;
+      refused, when it opened, until the group has assigned it its partitions
+      and a commit round has committed, or found nothing to commit, with no
+      start position left to commit, or until the group has assigned the
+      partitions of those start positions to other consumers;
+    - a topic that does not exist, from the open of its consumer, or from a
+      generation that finds it gone, until a generation finds it there;
     - a start position `EnsureSubscription` could not commit, until that
       subscription works (its next clean `EnsureSubscription`, a consumer of
       it opening with a clean start position, or a commit by any consumer of
@@ -805,7 +840,20 @@ error built from a configuration can carry it.
    no context: the round trip is bounded by the coordinator connection's own
    timeout, which is `Config.RequestTimeout`.
 9. **`WatchPartitionChanges` is off by default.** A rebalance is eager here, so
-   a poll that notices a new partition stops every member's consumption.
+   noticing a new partition stops every member's consumption for as long as the
+   rebalance takes. Left off, a partition a topic gains is assigned at the
+   group's next rebalance. Turned on, the group's leader looks at every topic
+   the group consumes each `PartitionWatchInterval` (5 s by default). A topic
+   that did not exist when the group assigned its partitions does not need the
+   setting (see the start positions above). A topic that is deleted and made
+   again with fewer partitions causes no rebalance, with the setting on or off.
+   The partitions it still has are consumed from the new topic's beginning, and
+   the health of a consumer that had one of the others stays `Degraded` until
+   the group's next rebalance. The driver does this looking and not kafka-go,
+   whose watcher ended the generation at once while a topic was missing: the
+   group rebalanced more than 100 times a second on Kafka 4.3.1, and could still
+   miss the topic when it appeared. Nor could that watcher have a new partition
+   assigned when a consumer of another topic led the group.
 10. **Every delivery copies its key, value and headers once.** A fetched
     record points into the fetch response's page buffers, which kafka-go
     documents as valid only until the record set is closed, and a delivery

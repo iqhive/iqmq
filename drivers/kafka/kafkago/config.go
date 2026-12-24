@@ -96,8 +96,8 @@ const (
 	// subscription; one second is still a backoff and is inside the session
 	// timeout.
 	DefaultJoinBackoff = time.Second
-	// DefaultPartitionWatchInterval is how often the group re-reads the
-	// topic's partition list when [Config.WatchPartitionChanges] is on.
+	// DefaultPartitionWatchInterval is how often the group's leader looks at
+	// its topics' partitions when [Config.WatchPartitionChanges] is on.
 	DefaultPartitionWatchInterval = 5 * time.Second
 	// DefaultBatchMaxRecords is how many records the writer accumulates
 	// before it produces, and it is ONE.
@@ -380,14 +380,18 @@ type Config struct {
 	RebalanceTimeout  time.Duration
 	HeartbeatInterval time.Duration
 	JoinBackoff       time.Duration
-	// WatchPartitionChanges makes the group rebalance when the topic gains a
-	// partition. It is off by default: a rebalance is eager on this client,
-	// so a poll that notices a new partition stops every member's
-	// consumption, and a topic that does not grow pays nothing for the
-	// polling either way.
+	// WatchPartitionChanges makes the group rebalance when a topic it
+	// consumes gains a partition, which is otherwise assigned at the group's
+	// next rebalance. It is off by default: a rebalance is eager on this
+	// client, so noticing a new partition stops every member's consumption,
+	// and a topic that does not grow pays nothing for the looking either way.
+	//
+	// It is not about a topic that did not exist when the group assigned its
+	// partitions. The group assigns again once that one appears, whatever
+	// this says.
 	WatchPartitionChanges bool
-	// PartitionWatchInterval is how often that poll happens. Zero means
-	// DefaultPartitionWatchInterval.
+	// PartitionWatchInterval is how often the group's leader looks for a new
+	// partition. Zero means DefaultPartitionWatchInterval.
 	PartitionWatchInterval time.Duration
 
 	// CommitInterval is how often the driver commits the watermark its

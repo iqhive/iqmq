@@ -62,6 +62,9 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(kgo.LeaderNotAvailable, kgo.NotLeaderForPartition, kgo.FencedLeaderEpoch, kgo.UnknownLeaderEpoch, kgo.PreferredLeaderNotAvailable, kgo.EligibleLeadersNotAvailable), Code: mq.CodeUnavailable, Retryable: true},
 		{Match: driverkit.MatchIs(kgo.NetworkException, kgo.KafkaStorageError, kgo.LogDirNotFound), Code: mq.CodeUnavailable, Retryable: true},
 		{Match: driverkit.MatchIs(kgo.ThrottlingQuotaExceeded, kgo.GroupMaxSizeReached), Code: mq.CodeResourceExhausted, Retryable: true},
+		// A topic that exists, and that the client's metadata does not hold
+		// yet: asking again once it does succeeds.
+		{Match: driverkit.MatchIs(errTopicNotVisible), Code: mq.CodeUnavailable, Retryable: true},
 	}
 	shape := []driverkit.Rule{
 		{Match: driverkit.MatchIs(kgo.InvalidTopic, kgo.InvalidPartitionNumber, kgo.InvalidReplicationFactor, kgo.InvalidReplicaAssignment, kgo.InvalidConfiguration, kgo.InvalidGroupId, kgo.InvalidRequest, kgo.InvalidSessionTimeout, kgo.InvalidTimestamp), Code: mq.CodeInvalidArgument},
@@ -118,9 +121,6 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		// IsSubscriptionNotFound reports it; it used to be CodeUnknown.
 		{Match: driverkit.MatchIs(kgo.GroupIdNotFound), Code: mq.CodeNotFound},
 		{Match: driverkit.MatchIs(kgo.NotController), Code: mq.CodeUnavailable, Retryable: true},
-		// A topic EnsureTopic created, or found, that the client's metadata
-		// does not hold yet: asking again once it does succeeds.
-		{Match: driverkit.MatchIs(errTopicNotVisible), Code: mq.CodeUnavailable, Retryable: true},
 		// Matched before the broker's own answer, which it wraps.
 		{Match: driverkit.MatchIs(errLiveGroup), Code: mq.CodeConflict},
 	}

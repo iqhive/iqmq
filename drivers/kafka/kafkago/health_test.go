@@ -430,6 +430,37 @@ func TestHealthStaysDegradedWhileAStartALiveGroupRefusedIsNotCommitted(t *testin
 	}
 }
 
+// TestHealthIsReadyOnceAStartItCouldNotSaveIsAnotherMembers: a start whose
+// commit is refused stays in the health of the member that owes it, and its
+// partition can move to another member, which then owes the start itself. With
+// no commit round to clear it, the failure stayed in the first member's health
+// for as long as that member had nothing to commit.
+func TestHealthIsReadyOnceAStartItCouldNotSaveIsAnotherMembers(t *testing.T) {
+	t.Parallel()
+	const sub = "g-health-moved"
+	orders, payments := newTopic("orders"), newTopic("payments")
+	cl := cluster(t, 1, []string{orders, payments})
+	liveOn(t, openOn(t, cl), orders, sub)
+	refusal := refuseMemberCommits(cl, payments)
+	// The balancer gives the one partition to the member that sorts last.
+	named := func(id string) func(*kq.Config) {
+		return func(cfg *kq.Config) { cfg.ClientID, cfg.CommitInterval = id, -1 }
+	}
+	c, b := openPair(t, cl, named("a"))
+	consumerOn(t, c, payments, sub)
+	waitFor(t, 5*time.Second, "the refused commit of the start in health", func() bool {
+		return refusal.Hits() > 0 && b.Health().State == mq.HealthDegraded
+	})
+	consumerOn(t, openOn(t, cl, named("z")), payments, sub)
+	generation(t, cl, sub, 3)
+	for _, m := range cl.GroupInfo(sub).Members {
+		if m.ClientID == "a" && len(m.Assignment[payments]) > 0 {
+			t.Fatal("the partition stayed with its first member, so the test proves nothing")
+		}
+	}
+	waitFor(t, 5*time.Second, "Ready in the member that no longer owes the start", func() bool { return b.Health().State == mq.HealthReady })
+}
+
 // TestHealthKeepsASoftEnsureFailureThroughAnotherTopicsCommit: a consumer
 // group spans topics and a subscription does not, so a commit the same name
 // makes on another topic is no sign that this subscription has a position. It

@@ -108,10 +108,11 @@ type source struct {
 	strategy nack.Strategy
 	cfg      mq.SourceConfig
 	trcfg    offset.Config
-	// genPath, commitPath and decodePath are the health paths of the
-	// source's generations, its commits and the records it decodes; each
-	// partition reader numbers its own fetch path ([paths]).
-	genPath, commitPath, decodePath healthPath
+	// genPath, commitPath, decodePath and topicPath are the health paths of
+	// the source's generations, its commits, the records it decodes and a
+	// topic that does not exist ([source.topicMissing]); each partition
+	// reader numbers its own fetch path ([paths]).
+	genPath, commitPath, decodePath, topicPath healthPath
 	// decodeFailures counts the records this source could not decode, so
 	// that a reader's quiet round can tell whether one failed while it
 	// waited ([source.quietRound]).
@@ -173,6 +174,14 @@ type source struct {
 	// position on: what the open resolved, or, for a partition the open could
 	// not read, what its first reader did ([source.startResolved]).
 	startAt map[int]int64
+	// held is how many partitions the topic had at the open: none when it did
+	// not exist, and -1 when nobody could say whether it did. The partitions
+	// from there on are newer than the open ([source.startLocked]).
+	held int
+	// assignedFrom is how many partitions of each of the group's topics this
+	// source, as the group's leader, assigned the coming generation from
+	// ([assignor.AssignGroups]).
+	assignedFrom map[string]int
 	// owed are the starts this source has yet to commit: one for every
 	// partition assigned to it that the group has no position on, until a
 	// commit of the partition lands. A start its reader has still to resolve
@@ -223,10 +232,11 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	// client, because kafka-go's group start offset is FirstOffset or
 	// LastOffset and nothing else.
 	//
-	// It is bounded as an Admin call is: its wait for a coordinator that is
-	// not ready yet, and its reads of a start position the broker cannot list
-	// yet, run until their context ends, so under the caller's own context
-	// with no deadline they could hold the open for ever.
+	// It is bounded as an Admin call is: its waits for the client's metadata
+	// to hold a topic that exists and for a coordinator that is not ready yet,
+	// and its reads of a start position the broker cannot list yet, run until
+	// their context ends, so under the caller's own context with no deadline
+	// they could hold the open for ever.
 	rctx, release := b.bound(ctx)
 	start, err := b.ensureGroupPosition(rctx, &s.commitPath, topic, cfg.Subscription, cfg.Start.Resolve())
 	release()
@@ -234,27 +244,31 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 		s.cancel()
 		return nil, err
 	}
-	s.startAt = make(map[int]int64, len(start.offsets))
+	s.held, s.startAt = start.held, make(map[int]int64, len(start.offsets))
 	for _, c := range start.offsets {
 		s.startAt[c.Partition] = c.Offset
+	}
+	if start.held == 0 {
+		s.topicMissing()
 	}
 	if start.refused != nil {
 		b.failed(&s.commitPath, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, start.refused))
 	}
 	gcfg := kgo.ConsumerGroupConfig{
-		ID:                     cfg.Subscription,
-		Brokers:                b.cfg.Brokers,
-		Dialer:                 b.dialer,
-		Topics:                 []string{topic},
-		GroupBalancers:         groupBalancers(b.cfg),
-		HeartbeatInterval:      b.cfg.HeartbeatInterval,
-		SessionTimeout:         b.cfg.SessionTimeout,
-		RebalanceTimeout:       b.cfg.RebalanceTimeout,
-		JoinGroupBackoff:       b.cfg.JoinBackoff,
-		PartitionWatchInterval: b.cfg.PartitionWatchInterval,
-		WatchPartitionChanges:  b.cfg.WatchPartitionChanges,
-		StartOffset:            startOffset(cfg.Start.Resolve()),
-		Timeout:                b.cfg.RequestTimeout,
+		ID:                cfg.Subscription,
+		Brokers:           b.cfg.Brokers,
+		Dialer:            b.dialer,
+		Topics:            []string{topic},
+		GroupBalancers:    []kgo.GroupBalancer{assignor{groupBalancer(b.cfg), s}},
+		HeartbeatInterval: b.cfg.HeartbeatInterval,
+		SessionTimeout:    b.cfg.SessionTimeout,
+		RebalanceTimeout:  b.cfg.RebalanceTimeout,
+		JoinGroupBackoff:  b.cfg.JoinBackoff,
+		StartOffset:       startOffset(cfg.Start.Resolve()),
+		Timeout:           b.cfg.RequestTimeout,
+		// WatchPartitionChanges is left off whatever the caller's setting,
+		// which the driver sees to itself ([source.holdGeneration]).
+		//
 		// RetentionTime is left zero, which kafka-go resolves to its own -1ms
 		// sentinel meaning "the broker's offsets.retention.minutes". Writing
 		// -1 here would be minus one NANOSECOND, which kafka-go's own
@@ -265,9 +279,10 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	group, err := kgo.NewConsumerGroup(gcfg)
 	if err != nil {
 		s.cancel()
-		// A start position whose commit failed above was this source's,
-		// and no Close will clear it.
+		// What was reported above was this source's, and no Close will
+		// clear it.
 		b.recovered(&s.commitPath)
+		b.recovered(&s.topicPath)
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
 	s.group = group
@@ -843,6 +858,7 @@ func (s *source) Close() error {
 		s.b.recovered(&s.genPath)
 		s.b.recovered(&s.commitPath)
 		s.b.recovered(&s.decodePath)
+		s.b.recovered(&s.topicPath)
 	})
 	return err
 }

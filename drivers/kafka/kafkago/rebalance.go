@@ -108,15 +108,18 @@ func (s *source) run() {
 func (s *source) runGeneration(ctx context.Context, gen *kgo.Generation) {
 	assigned := s.beginGeneration(ctx, gen)
 	s.commitStarts(ctx)
+	rctx, stop := context.WithCancel(ctx)
+	defer stop()
 	var wg sync.WaitGroup
 	for _, a := range gen.Assignments[s.topic] {
 		wg.Add(1)
 		go func(a kgo.PartitionAssignment) {
 			defer wg.Done()
-			s.readPartition(ctx, a)
+			s.readPartition(rctx, a)
 		}(a)
 	}
-	<-ctx.Done()
+	s.holdGeneration(ctx)
+	stop()
 	s.endGeneration(gen, assigned, &wg)
 }
 
@@ -131,7 +134,8 @@ func (s *source) runGeneration(ctx context.Context, gen *kgo.Generation) {
 // source owes the group ([source.owed]). kafka-go read the position after the
 // group assigned the partition, and from then on only its owner can commit it,
 // so a position that is there is never moved. What an earlier generation
-// owed is dropped: the partition is another member's now, or is here again.
+// owed is dropped: the partition is another member's now, or is here again. With
+// nothing owed any more, a failure to save a start is not this source's either.
 func (s *source) beginGeneration(ctx context.Context, gen *kgo.Generation) map[int]bool {
 	assigned := make(map[int]bool, len(gen.Assignments[s.topic]))
 	s.mu.Lock()
@@ -139,14 +143,12 @@ func (s *source) beginGeneration(ctx context.Context, gen *kgo.Generation) map[i
 	s.gens++
 	s.ending = false
 	first := s.gens == 1
+	unsaved := first || len(s.owed) > 0
 	s.owed = map[int]int64{}
 	for _, a := range gen.Assignments[s.topic] {
 		assigned[a.ID] = true
 		if a.Offset < 0 {
-			s.owed[a.ID] = a.Offset
-			if at, has := s.startAt[a.ID]; has {
-				s.owed[a.ID] = at
-			}
+			s.owed[a.ID] = s.startLocked(a)
 		}
 		if p := s.parts[a.ID]; p != nil {
 			// The partition is back. Its state is kept so that its generation
@@ -155,9 +157,39 @@ func (s *source) beginGeneration(ctx context.Context, gen *kgo.Generation) map[i
 			p.stale = true
 		}
 	}
+	owing := len(s.owed) > 0
 	s.mu.Unlock()
+	if unsaved && !owing {
+		// What the open, or the last generation, could not read or commit, the
+		// group has by now, or another member owes it.
+		s.b.recovered(&s.commitPath)
+	}
+	if len(assigned) > 0 {
+		s.b.recovered(&s.topicPath)
+	} else {
+		s.lookForTopic(ctx)
+	}
 	s.b.generationUp(ctx, &s.genPath, first)
 	return assigned
+}
+
+// startLocked is where a partition the group has no position on starts, with
+// s.mu held: where the open, or an earlier reader of the partition, resolved
+// it, or the group's own start offset, which the partition's reader resolves.
+//
+// A partition the topic did not have at the open starts at its beginning
+// whatever the start position: it held nothing then, and everything in it was
+// published since. Such a start used to be resolved at the assignment, which
+// skipped what was published before that, and a start by time or by sequence
+// was lost.
+func (s *source) startLocked(a kgo.PartitionAssignment) int64 {
+	if at, has := s.startAt[a.ID]; has {
+		return at
+	}
+	if s.held >= 0 && a.ID >= s.held {
+		return 0
+	}
+	return a.Offset
 }
 
 // endGeneration is the sequence: stop, drain, wait, commit, invalidate.
@@ -306,11 +338,6 @@ func (s *source) readPartition(ctx context.Context, a kgo.PartitionAssignment) {
 	// reader of the partition has one of its own ([paths]).
 	path := &healthPath{}
 	defer s.b.recovered(path)
-	s.mu.Lock()
-	gen := s.gens
-	rewinds := s.rewinds[a.ID]
-	start, has := s.startAt[a.ID]
-	s.mu.Unlock()
 	// The assignment's offset is a committed position, or kafka-go's
 	// FirstOffset/LastOffset sentinel when the group has none. The sentinel is
 	// resolved ONCE, here: `Fetch` would resolve it on every call, and a
@@ -323,9 +350,13 @@ func (s *source) readPartition(ctx context.Context, a kgo.PartitionAssignment) {
 	// topic is enough -- and LastOffset resolved now, at assignment, skips
 	// whatever the caller published since Consumer returned.
 	want := a.Offset
-	if has && want < 0 {
-		want = start
+	s.mu.Lock()
+	gen := s.gens
+	rewinds := s.rewinds[a.ID]
+	if want < 0 {
+		want = s.startLocked(a)
 	}
+	s.mu.Unlock()
 	off, ok := s.resolveOffset(ctx, path, a.ID, want)
 	if !ok {
 		return

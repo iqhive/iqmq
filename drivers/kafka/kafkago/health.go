@@ -29,7 +29,10 @@ import (
 //     because its consumer is closing, which nothing rejoins;
 //   - a fetch error, a commit failure or an undecodable record is Degraded
 //     with the mapped reason, until the path it happened on works again
-//     ([paths]).
+//     ([paths]);
+//   - a topic that does not exist is Degraded from the open of its consumer,
+//     or from a generation that finds it gone, until a generation finds it
+//     there ([source.lookForTopic]).
 //
 // A backend with no source therefore stays Ready from the moment Open's
 // metadata round trip succeeded, except while a publication nobody waited for
@@ -76,9 +79,9 @@ type paths struct {
 type subscription struct{ topic, group string }
 
 // healthPath is one background path: a sink's unconfirmed publications, a
-// source's generations, its commits or its decoding, a partition reader's
-// fetches, or one subscription's start position as EnsureSubscription left
-// it.
+// source's generations, its commits, its decoding or its topic, a partition
+// reader's fetches, or one subscription's start position as EnsureSubscription
+// left it.
 type healthPath struct {
 	// failing is set while the path's latest outcome is a failure. It is
 	// written under healthMu, and read without it, so that a success on a

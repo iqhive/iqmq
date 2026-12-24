@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -66,7 +68,7 @@ func (a *admin) EnsureTopic(ctx context.Context, spec mq.TopicSpec) error {
 	if terr := resp.Errors[name]; terr != nil && !errors.Is(terr, kgo.TopicAlreadyExists) {
 		return a.fail(spec.Name, terr)
 	}
-	if err := a.b.awaitTopic(wctx, name); err != nil {
+	if _, err := a.b.awaitTopic(wctx, name); err != nil {
 		// The transport's own wait inside CreateTopics ends silently with
 		// the context, so a caller's context that ended there is found here.
 		if cerr := ctx.Err(); cerr != nil {
@@ -185,7 +187,7 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 	defer cancel()
 	wctx, wcancel := a.b.topicWait(rctx)
 	defer wcancel()
-	if err := a.b.awaitTopic(wctx, name); err != nil {
+	if _, err := a.b.awaitTopic(wctx, name); err != nil {
 		if cerr := ctx.Err(); cerr != nil {
 			return a.fail(spec.Topic, cerr)
 		}
@@ -199,13 +201,19 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 		// joined.
 		start, err = a.b.ensureGroupPosition(rctx, path, name, spec.Name, mq.StartLatest())
 	}
+	var refusal error
 	switch {
+	case err == nil && start.held <= 0: // the metadata has dropped the topic since the wait
+		refusal = a.fail(spec.Topic, cmp.Or(start.refused, error(kgo.UnknownTopicOrPartition)))
 	case errors.Is(start.refused, kgo.UnknownMemberId):
-		// The caller is told, so the health is not.
-		a.b.recovered(path)
-		return a.failSub(spec.Topic, spec.Name, fmt.Errorf("%w: %w", errLiveGroup, start.refused))
+		refusal = a.failSub(spec.Topic, spec.Name, fmt.Errorf("%w: %w", errLiveGroup, start.refused))
 	case start.refused != nil:
 		a.b.failed(path, a.b.errs.Map(mq.OpOpen, spec.Topic, spec.Name, start.refused))
+	}
+	if refusal != nil {
+		// The caller is told, so the health is not.
+		a.b.recovered(path)
+		return refusal
 	}
 	a.b.subscriptionFailed(subscription{topic: name, group: spec.Name}, path)
 	return err
@@ -538,9 +546,10 @@ type timeOffset struct {
 	err error
 }
 
-// awaitTopic waits, until ctx ends, for the client's metadata to hold topic
-// with its partitions, and returns why it did not: UNKNOWN_TOPIC_OR_PARTITION
-// while it does not, or the failure of a request no retry can cure.
+// awaitTopic waits, until ctx ends, for the client's metadata to hold topic,
+// and lists its partitions, or returns why it did not:
+// UNKNOWN_TOPIC_OR_PARTITION while it does not, or the failure of a request no
+// retry can cure.
 //
 // The metadata is kafka-go's transport's, read again every
 // [Config.MetadataTTL] and once after every CreateTopics. A broker learns of
@@ -548,33 +557,110 @@ type timeOffset struct {
 // seconds: the transport waits for a topic it created only until ctx ends,
 // and not at all for one CreateTopics answers already exists. The opens and
 // the Admin calls that follow read the same metadata.
-func (b *Backend) awaitTopic(ctx context.Context, name string) error {
+func (b *Backend) awaitTopic(ctx context.Context, name string) ([]int, error) {
 	const backoff = 100 * time.Millisecond
 	var last error
 	for {
 		parts, err := b.partitionsOf(ctx, name)
 		switch {
 		case err == nil && len(parts) > 0:
-			return nil
+			return parts, nil
 		case err == nil:
 			err = kgo.UnknownTopicOrPartition
 		case ctx.Err() != nil:
-			return cmp.Or(last, err)
+			return nil, cmp.Or(last, err)
 		}
 		last = err
 		if !readAgain(err) {
-			return err
+			return nil, err
 		}
 		select {
 		case <-ctx.Done():
-			return err
+			return nil, err
 		case <-time.After(backoff):
 		}
 	}
 }
 
-// partitionsOf lists a topic's partition ids, or nothing when the topic does
-// not exist.
+// findTopic lists the partitions of a topic the client's metadata does not
+// hold, once it does. It is UNKNOWN_TOPIC_OR_PARTITION at once for a topic that
+// does not exist, and any other error is why nobody could say whether it does,
+// or why the topic cannot be used yet.
+func (b *Backend) findTopic(ctx context.Context, name string) ([]int, error) {
+	if err := b.askForTopic(ctx, name); err != nil {
+		return nil, err
+	}
+	wctx, cancel := b.topicWait(ctx)
+	defer cancel()
+	parts, err := b.awaitTopic(wctx, name)
+	if errors.Is(err, kgo.UnknownTopicOrPartition) {
+		err = errTopicNotVisible
+	}
+	return parts, err
+}
+
+// askForTopic asks up to three brokers for topic by name, and is nil once one
+// of them has it. Otherwise it is UNKNOWN_TOPIC_OR_PARTITION when one of them
+// says so, and what the last of them answered, or why it could not be asked,
+// when none does.
+//
+// The client's metadata cannot tell. It is one broker's list of the topics the
+// client may describe, up to a [Config.MetadataTTL] old, so a topic created
+// since, one that broker has not learned of and one the client may not describe
+// are missing from it too. A topic that does not exist holds nothing, and is
+// read from its beginning once it appears ([source.startLocked]). Each of the
+// others can have a history, which would be delivered.
+func (b *Backend) askForTopic(ctx context.Context, name string) error {
+	const most = 3
+	known, err := b.cl.Metadata(ctx, &kgo.MetadataRequest{Topics: []string{name}})
+	if err != nil {
+		return err
+	}
+	brokers := known.Brokers[:min(most, len(known.Brokers))]
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	answers := make(chan error, len(brokers))
+	for _, at := range brokers {
+		go func() { answers <- b.askBroker(ctx, at, name) }()
+	}
+	var missing error
+	other := error(kgo.BrokerNotAvailable)
+	for range brokers {
+		switch err := <-answers; {
+		case err == nil:
+			return nil
+		case errors.Is(err, kgo.UnknownTopicOrPartition):
+			missing = err
+		default:
+			other = err
+		}
+	}
+	return cmp.Or(missing, other)
+}
+
+// askBroker is what one broker answers when it is asked for topic by name, and
+// nil when it has it.
+//
+// It asks through a transport of its own, because the client's answers from the
+// metadata it read last, and kafka-go's other way to ask by name,
+// [kgo.Conn.ReadPartitions], has the broker create the topic. A broker that
+// hangs is given up after dialPerAddress for the connection and as long again
+// for the answer.
+func (b *Backend) askBroker(ctx context.Context, at kgo.Broker, name string) error {
+	tr := transportFor(b.cfg, b.dialer.SASLMechanism, b.links)
+	defer tr.CloseIdleConnections()
+	tr.MetadataTopics = []string{name}
+	tr.DialTimeout, tr.MetadataTTL = dialPerAddress, dialPerAddress
+	cl := kgo.Client{Addr: kgo.TCP(net.JoinHostPort(at.Host, strconv.Itoa(at.Port))), Transport: tr}
+	resp, err := cl.Metadata(ctx, &kgo.MetadataRequest{Topics: []string{name}})
+	if err != nil {
+		return err
+	}
+	return resp.Topics[0].Error // the one topic asked for
+}
+
+// partitionsOf lists the ids of the partitions the client's metadata holds of
+// a topic, and none when it does not hold the topic ([Backend.askForTopic]).
 func (b *Backend) partitionsOf(ctx context.Context, name string) ([]int, error) {
 	resp, err := b.cl.Metadata(ctx, &kgo.MetadataRequest{Topics: []string{name}})
 	if err != nil {
@@ -749,11 +835,15 @@ func (b *Backend) commitForGroup(ctx context.Context, group, name string, commit
 // groupStart is what [Backend.ensureGroupPosition] found of a subscription's
 // start position.
 type groupStart struct {
+	// held is how many partitions the topic has: none when it does not exist,
+	// and -1 when nobody could say whether it does.
+	held int
 	// offsets is the position resolved for each partition the group was not
 	// found to have one on, whether or not it has been committed.
 	offsets []kgo.OffsetCommit
 	// refused is why the group's coordinator did not take the commit of
-	// them, and nil when it did or there was nothing to commit.
+	// them, or why nobody could say whether the topic exists, and nil when
+	// the commit landed or there was nothing to commit.
 	refused error
 }
 
@@ -801,21 +891,22 @@ type groupStart struct {
 // is reported on path, and starts at the group's StartOffset when its reader
 // starts (see [Backend.startOffsets] for what is asked again first).
 //
-// So is a topic the client's metadata does not hold: one that does not exist
-// yet, or one the brokers had not learned of when the metadata was last read.
-// It used to say nothing. It is not asked again, so that a consumer of a
-// topic that does not exist yet still opens at once; [admin.EnsureTopic] is
-// what waits for a topic it created to be held.
+// A topic that does not exist has nothing to resolve a start against. It is not
+// waited for, so that its consumer opens at once. One that a broker has and the
+// client's metadata does not hold yet is ([Backend.findTopic]).
 func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, name, group string, start mq.StartPosition) (groupStart, error) {
 	parts, err := b.partitionsOf(ctx, name)
 	if err != nil {
 		return groupStart{}, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, err)
 	}
 	if len(parts) == 0 {
-		// There is nothing to resolve a start position against, and the
-		// group's own StartOffset covers the case when it appears.
-		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, kgo.UnknownTopicOrPartition))
-		return groupStart{}, nil
+		parts, err = b.findTopic(ctx, name)
+		switch {
+		case errors.Is(err, kgo.UnknownTopicOrPartition):
+			return groupStart{}, nil
+		case err != nil:
+			return groupStart{held: -1, refused: err}, nil
+		}
 	}
 	// One read of every partition's start comes first, asked once and
 	// reported nowhere. The group's read can wait out the whole bound for a
@@ -856,7 +947,7 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 	if len(want) == 0 {
 		b.recovered(path)
 		b.subscriptionWorks(subscription{topic: name, group: group})
-		return groupStart{}, nil
+		return groupStart{held: len(parts)}, nil
 	}
 	starts, rerr := b.startOffsets(ctx, name, want, start, early)
 	if unread != nil {
@@ -871,17 +962,18 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 			commits = append(commits, c)
 		}
 	}
+	found := groupStart{held: len(parts), offsets: starts}
 	if len(commits) == 0 {
-		return groupStart{offsets: starts}, nil
+		return found, nil
 	}
-	if cerr := b.commitForGroup(ctx, group, name, commits); cerr != nil {
-		return groupStart{offsets: starts, refused: cerr}, nil
+	if found.refused = b.commitForGroup(ctx, group, name, commits); found.refused != nil {
+		return found, nil
 	}
 	if rerr == nil && unread == nil {
 		b.recovered(path)
 		b.subscriptionWorks(subscription{topic: name, group: group})
 	}
-	return groupStart{offsets: starts}, nil
+	return found, nil
 }
 
 // startOffsets resolves the start position into one offset per partition.

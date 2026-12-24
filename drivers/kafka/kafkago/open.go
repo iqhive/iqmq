@@ -300,16 +300,19 @@ func mechanism(cfg Config) (sasl.Mechanism, error) {
 
 // transportFor is the transport the producer and the protocol client share.
 // It dials through ls, which is what lets Close end the round trips the
-// writers are still making ([links]).
+// writers are still making ([links]), and by itself when there are none.
 func transportFor(cfg Config, mech sasl.Mechanism, ls *links) *kgo.Transport {
-	return &kgo.Transport{
-		Dial:        ls.dial,
+	tr := &kgo.Transport{
 		ClientID:    cfg.ClientID,
 		DialTimeout: cfg.RequestTimeout,
 		MetadataTTL: cfg.MetadataTTL,
 		TLS:         tlsFor(cfg),
 		SASL:        mech,
 	}
+	if ls != nil {
+		tr.Dial = ls.dial
+	}
+	return tr
 }
 
 // links are the connections the transport has open, and the means by which
@@ -438,21 +441,21 @@ func tlsFor(cfg Config) *tls.Config {
 	return cfg.TLS
 }
 
-// groupBalancers is the assignor list offered to the coordinator.
+// groupBalancer is the assignor offered to the coordinator.
 //
-// One entry, not a fallback list: the coordinator picks the first protocol
+// One, not a fallback list: the coordinator picks the first protocol
 // every member supports, and a member that offered two would let a member
 // configured differently decide which one the group uses. Naming one makes a
 // misconfigured fleet fail to form a group — INCONSISTENT_GROUP_PROTOCOL —
 // rather than silently assign partitions by a strategy nobody chose.
-func groupBalancers(cfg Config) []kgo.GroupBalancer {
+func groupBalancer(cfg Config) kgo.GroupBalancer {
 	switch cfg.Balancer {
 	case BalancerRoundRobin:
-		return []kgo.GroupBalancer{kgo.RoundRobinGroupBalancer{}}
+		return kgo.RoundRobinGroupBalancer{}
 	case BalancerRange:
-		return []kgo.GroupBalancer{kgo.RangeGroupBalancer{}}
+		return kgo.RangeGroupBalancer{}
 	default:
-		return []kgo.GroupBalancer{kgo.RangeGroupBalancer{}}
+		return kgo.RangeGroupBalancer{}
 	}
 }
 
@@ -472,10 +475,10 @@ func startOffset(start mq.StartPosition) int64 {
 	case mq.StartKindLatest, mq.StartKindUnset:
 		return kgo.LastOffset
 	case mq.StartKindTime, mq.StartKindSequence:
-		// Neither can be expressed as a group start offset. The committed
-		// position is what carries them, and the honest fallback for a topic
-		// with no records at all is the end: a time or a sequence in a log
-		// that does not exist resolves to "nothing yet".
+		// Neither can be expressed as a group start offset. The position the
+		// open resolves is what carries them, and the honest fallback for one
+		// it could not resolve is the end, which is where a time or a sequence
+		// the log has not reached yet resolves to as well.
 		return kgo.LastOffset
 	default:
 		return kgo.LastOffset

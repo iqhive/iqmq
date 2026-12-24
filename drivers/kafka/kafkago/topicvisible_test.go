@@ -15,14 +15,14 @@ import (
 	kq "github.com/iqhive/iqmq/drivers/kafka/kafkago"
 )
 
-// notReportedFor makes the broker leave topic out of every metadata answer
-// until d has passed, as a broker does for a moment after CreateTopics
-// returns, and for seconds when it is loaded, before it has applied the new
-// topic. reported tells whether that time is over, and visible is closed once
-// the broker reports the topic again.
-func notReportedFor(t *testing.T, cl *kfake.Cluster, topic string, d time.Duration) (reported func() bool, visible <-chan struct{}) {
+// notReportedFor makes the brokers in nodes, or every broker, leave topic out
+// of every metadata answer until d has passed, as a broker does for a moment
+// after CreateTopics returns, and for seconds when it is loaded, before it has
+// applied the new topic. reported tells whether that time is over, and visible
+// is closed once the topic is reported again.
+func notReportedFor(t *testing.T, cl *kfake.Cluster, topic string, d time.Duration, nodes ...int32) (reported func() bool, visible <-chan struct{}) {
 	t.Helper()
-	f := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Metadata}, Topic: topic, Err: kerr.UnknownTopicOrPartition, Count: -1})
+	f := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Metadata}, Nodes: nodes, Topic: topic, Err: kerr.UnknownTopicOrPartition, Count: -1})
 	var over atomic.Bool
 	ch := make(chan struct{})
 	timer := time.AfterFunc(d, func() {
@@ -42,19 +42,21 @@ func notReportedFor(t *testing.T, cl *kfake.Cluster, topic string, d time.Durati
 // publication is not refused for a topic the client does not know yet.
 func awaitListed(t *testing.T, adm mq.Admin, topic string) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		for name, err := range adm.ListTopics(t.Context()) {
-			if err != nil {
-				t.Fatalf("ListTopics: %v", err)
-			}
-			if name == topic {
-				return
-			}
+	waitFor(t, 10*time.Second, "the client's metadata to hold "+topic, func() bool { return listed(t, adm, topic) })
+}
+
+// listed reports whether the client's metadata holds topic.
+func listed(t *testing.T, adm mq.Admin, topic string) bool {
+	t.Helper()
+	for name, err := range adm.ListTopics(t.Context()) {
+		if err != nil {
+			t.Fatalf("ListTopics: %v", err)
 		}
-		time.Sleep(50 * time.Millisecond)
+		if name == topic {
+			return true
+		}
 	}
-	t.Fatalf("the client's metadata never held %s", topic)
+	return false
 }
 
 // TestARecordPublishedAfterEnsureTopicAndTheOpenArrives is kf8-4 on this
@@ -324,11 +326,8 @@ func TestListTopicsOnAnEndedContextIsTheContextsError(t *testing.T) {
 }
 
 // TestAConsumerOfATopicTheBrokerDoesNotReportIsReported: a consumer opened
-// while the client's metadata does not hold its topic still opens, and its
-// partitions start where a group with no position starts once their readers
-// start. It used to say nothing, with health Ready; the open now reports it,
-// on the path of the consumer's commits, as for a start position it could not
-// read.
+// while the client's metadata does not hold its topic still opens. It used to
+// say nothing, with health Ready; the open now reports it.
 func TestAConsumerOfATopicTheBrokerDoesNotReportIsReported(t *testing.T) {
 	topic := newTopic("unreported")
 	cl := cluster(t, 1, nil)
