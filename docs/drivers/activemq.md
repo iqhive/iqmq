@@ -260,9 +260,24 @@ native on Artemis, and the condition is stated: it is the broker's *default*
 virtual-destination configuration, and a deployment that changed the prefix
 would take the fan-out away with no error anywhere.
 
-A delivery this driver cannot decode is **not** handed over and **not**
-acknowledged: acknowledging it would destroy it, so it stays unsettled and the
-broker gets it back.
+A delivery this driver cannot decode, such as an `amqp-value` that holds a map
+or a number, is not handed over and not acknowledged, which would destroy it.
+The driver settles it `modified` with `delivery-failed` and
+`undeliverable-here`, and the messages behind it keep arriving. Artemis keeps
+it in the queue for another consumer and does not offer it to this link again.
+Classic moves it to the dead-letter queue, `ActiveMQ.DLQ` by default, if it was
+published as persistent and discards it if not, which is Classic's default for
+any message it dead-letters (measured on 2.44.0 and 6.2.0).
+
+**A message go-amqp cannot read stops the consumer.** go-amqp v1.8.0 closes the
+link when a message holds a `char` or a decimal anywhere, such as a JMS
+`MapMessage` with a `char` entry, a map with a binary, a list or a map as a
+key, or values nested more than 64 levels deep. The driver never sees that
+message to settle it. The broker offers it again on the next link, so every
+`Receive` fails with `Unavailable`, and a consumer alone on its queue gets
+nothing from behind it until another client takes it off. Neither broker's
+redelivery limit ends that: one consumer met the same message 11,384 times in
+10 seconds on Artemis 2.44.0 and 227 times on Classic 6.2.0.
 
 ## Ack / nack / extend mapping
 

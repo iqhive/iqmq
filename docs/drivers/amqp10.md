@@ -41,8 +41,11 @@ deep (lists, maps, arrays, described types) is a decoding error, which closes
 the link, where it used to be decoded however deep it went. And a receiver's
 own message size limit is kept when the peer advertises none, which changes
 nothing here, since the driver sets none. A delivery go-amqp cannot decode,
-for either reason or for an unhashable key, is given back by the link's close
-and offered again; this driver never sees it to settle it.
+for either reason, for an unhashable key, or because it holds a `char` or a
+decimal, is given back by the link's close and offered again. This driver never
+sees it to settle it. A consumer alone on the queue gets nothing from behind it
+until another client takes it off, and several get past it only at a small
+`Prefetch`.
 
 The native baseline for AMQP 1.0 lives with the profile that has a broker to
 measure against; this module measures the protocol mapping, which is variant

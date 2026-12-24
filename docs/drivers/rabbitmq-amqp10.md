@@ -225,6 +225,17 @@ in the queue twice. With `Config.DeadLetter` the delivery is rejected instead,
 and the queue's dead-letter exchange takes it. `Source.Undecodable` counts
 both.
 
+**A message go-amqp cannot read is not covered, and stops the consumer.**
+go-amqp v1.8.0 closes the link when a message holds a `char` or a decimal
+anywhere, such as a JMS `MapMessage` with a `char` entry, a map with a binary, a
+list or a map as a key, or values nested more than 64 levels deep. The driver
+never sees that message to settle it, with or without `Config.DeadLetter`.
+RabbitMQ offers it again on the next link, so every `Receive` fails with
+`Unavailable`, and a consumer alone on its queue gets nothing from behind it
+until another client takes it off. A quorum queue's delivery limit does not end
+that: one consumer met the same message 2,033 times in 10 seconds there, and
+5,854 times on a classic queue (measured on 4.3.5).
+
 The copy leaves out the `x-cc` annotation, the more routing keys the
 original's producer chose: an AMQP 1.0 producer's, or the `CC` header of an
 AMQP 0-9-1 one, which RabbitMQ hands this consumer as `x-cc`. RabbitMQ routes a
