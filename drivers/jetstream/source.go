@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -39,7 +40,6 @@ const tokenHeadroom = 4
 type source struct {
 	b            *Backend
 	consumer     js.Consumer
-	consume      js.ConsumeContext
 	push         *driverkit.PushAdapter
 	table        *driverkit.TokenTable
 	set          *settler
@@ -64,14 +64,35 @@ type source struct {
 	batch  int
 	expiry time.Duration
 
+	// allowed is how many messages the durable lets go unacknowledged: its
+	// MaxAckPending, or math.MaxInt without one. Where that is no more than
+	// batch, what the client library asks for past its count brings no more
+	// messages, so its consume loop stays ([source.late]).
+	allowed int
+
+	// loopMu guards consume, the consume loop the source pulls with, and
+	// renewing, whether [source.renew] is replacing it. renewals waits for
+	// the goroutine that does.
+	loopMu   sync.Mutex
+	consume  js.ConsumeContext
+	renewing bool
+	renewals sync.WaitGroup
+
 	// arrivals is the consume callback's account of how long a message may
-	// have waited in the client library. Only the callback touches it, and
-	// nats.go calls the callback from one goroutine. Its prefetch is the
-	// pull's batch, because that is what the library asks for.
+	// have waited in the client library. Only the callback touches it, one
+	// message at a time, and [source.startConsume] before a loop's first.
+	// Its prefetch is the pull's batch, because that is what the library
+	// asks for.
 	arrivals arrivals
 
-	// reconnected is the connection's reconnection count when the source
-	// opened, and repulls is how many times the consume loop has reported
+	// next is the durable's own number of the delivery after the last one that
+	// came here, and inARow how many have come since one went to another
+	// consumer, or was lost on its way ([source.answered]).
+	next   uint64
+	inARow int
+
+	// reconnected is the connection's reconnection count when the consume
+	// loop started, and repulls is how many times the loop has reported
 	// pulling a whole prefetch again ([pullsAgain]). Together they are how
 	// often the client library may have asked for more than its own count
 	// allows ([source.pulledAgain]).
@@ -164,7 +185,6 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, filter str
 		ackWait:      ackWait,
 		batch:        cfg.Prefetch,
 		arrivals:     arrivals{prefetch: cfg.Prefetch, longest: ackWait},
-		reconnected:  b.nc.Stats().Reconnects,
 		seqs:         make(map[uint64]uint64, cfg.Prefetch),
 	}
 	// Not the caller's ctx: it bounds the open, and the source outlives it.
@@ -202,10 +222,6 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, filter str
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
 	src.consumer = consumer
-	pull := []js.PullConsumeOpt{js.PullMaxMessages(src.batch), js.ConsumeErrHandler(b.consumeErrHandler(src))}
-	if src.expiry > 0 {
-		pull = append(pull, js.PullExpiry(src.expiry))
-	}
 	// The counts first, then the last error. A refusal heard between the two
 	// reads then shows in both or in the last error alone, never in the
 	// counts alone: read the other way round, such a refusal was in the
@@ -217,12 +233,10 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, filter str
 		b.betweenReads()
 	}
 	before := b.nc.LastError()
-	consume, err := consumer.Consume(src.onMessage, pull...)
-	if err != nil {
+	if err := src.startConsume(); err != nil {
 		_ = src.push.Close()
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
-	src.consume = consume
 	if err := b.confirmConsume(ctx, src, before, mark); err != nil {
 		_ = src.Close()
 		return nil, err
@@ -602,6 +616,10 @@ func (s *source) bindDurable(info *js.ConsumerInfo, prefetch int) error {
 	if c.MaxRequestExpires > 0 && c.MaxRequestExpires < js.DefaultExpires {
 		s.expiry = c.MaxRequestExpires
 	}
+	s.allowed = c.MaxAckPending
+	if s.allowed <= 0 {
+		s.allowed = math.MaxInt
+	}
 	return nil
 }
 
@@ -638,18 +656,22 @@ func (s *source) leaseOf(delivered uint64) time.Duration {
 func (s *source) onMessage(m js.Msg) {
 	start := s.b.now()
 	s.handle(m, earliestArrival(&s.arrivals, start))
-	countCallback(&s.arrivals, s.pulledAgain(), start, s.b.now())
+	pulled := s.pulledAgain()
+	countCallback(&s.arrivals, pulled, start, s.b.now())
+	if s.late(m, pulled) {
+		s.renew(lastAnswer)
+	}
 }
 
 // pulledAgain is how many times the client library may have asked for a
-// whole prefetch without counting what it already held, since the source
-// opened: once at every reconnection, and once at every re-pull its consume
+// whole prefetch without counting what it already held, since the consume
+// loop started: once at every reconnection, and once at every re-pull the
 // loop reports.
 //
 // The reconnections are the connection's own count and not the backend's
-// reconnect handler's. A connection handed to [OpenWithClient] carries none of
-// this driver's handlers, and the handler runs on the library's callback
-// goroutine, which can fall behind the consume loop's re-pull. nats.go counts
+// reconnect handler's. A caller can replace that handler on a connection they
+// handed to [OpenWithClient], and it runs on the library's callback goroutine,
+// which can fall behind the consume loop's re-pull. nats.go counts
 // a reconnection under the connection's lock before it reports the connection
 // back, so the count has moved before the re-pull is asked for. Reading it
 // takes that lock once a callback, and while a reconnection is dialling, the
@@ -657,6 +679,200 @@ func (s *source) onMessage(m js.Msg) {
 // leases after it rather than lengthening them.
 func (s *source) pulledAgain() uint64 {
 	return s.b.nc.Stats().Reconnects - s.reconnected + s.repulls.Load()
+}
+
+// startConsume starts a consume loop. A new loop holds nothing, so the account
+// of what it holds ([arrivals]) starts again with it.
+func (s *source) startConsume() error {
+	s.arrivals = arrivals{prefetch: s.arrivals.prefetch, longest: s.arrivals.longest}
+	s.reconnected = s.b.nc.Stats().Reconnects
+	s.repulls.Store(0)
+	pull := []js.PullConsumeOpt{js.PullMaxMessages(s.batch), js.ConsumeErrHandler(s.b.consumeErrHandler(s))}
+	if s.expiry > 0 {
+		pull = append(pull, js.PullExpiry(s.expiry))
+	}
+	consume, err := s.consumer.Consume(s.onMessage, pull...)
+	if err != nil {
+		return err
+	}
+	s.loopMu.Lock()
+	defer s.loopMu.Unlock()
+	s.consume = consume
+	if s.isClosing() {
+		// Close began meanwhile and drained the loop before this one.
+		consume.Drain()
+	}
+	return nil
+}
+
+// late reports whether the consume loop has to go ([source.renew]), because
+// what the client library has asked for past its count, pulled times, keeps
+// messages waiting for too long. m is the message in hand.
+//
+// The library never takes such a request back: when one expires, it asks again
+// for what the request still wanted. So a loop that has seen k reconnections
+// goes on asking for k prefetches past its own. On a durable whose
+// MaxAckPending allows that many, a message waits behind all of them and then
+// in the ring, while its lease runs and nobody extends it. At the default
+// lease and prefetch and 50ms a message, the lease ends in the library after
+// four reconnections, and the delivery is spent before a handler has it.
+//
+// Taking a loop down can cost messages as well ([source.replaceLoop]), so how
+// long m may have waited in the library depends on the loop. The losses below
+// are with a MaxDeliver of 1.
+//
+// Where it costs nothing ([source.answered]), a quarter of a lease is enough, so
+// that the next reconnection finds little there. A backlog of 3,000 at 45ms
+// each, with ten reconnections seven seconds apart, lost 354 without this limit
+// and none with it.
+//
+// Any other loop goes at half a lease, which leaves time for what it still
+// holds. A limit near the end of the lease leaves none: 1,500 messages at once
+// after ten missed heartbeats, at 50ms each, lost 191 with one, and none with
+// half a lease.
+//
+// After a single event the library holds two prefetches at most, so a loop that
+// stays may lose nothing. It goes once m will be late: when its wait in the
+// library, and in the ring at the same pace, take it to the guard of its lease.
+// The pace is the wait spread over all that the library can hold, so that one
+// handler that stalls does not count as a ring full of them. Half a lease was
+// too soon here: 400 messages at once and 600 one by one at 65ms each, with
+// somebody who listens to every inbox, lost 156. A loop that stays loses none.
+func (s *source) late(m js.Msg, pulled uint64) bool {
+	if pulled == 0 || s.allowed <= s.batch {
+		return false
+	}
+	waits, lease := s.arrivals.sum, s.leaseOf(1)
+	if waits > lease/4 && s.answered(m, (int(pulled)+1)*s.batch) {
+		return true
+	}
+	if pulled > 1 {
+		return waits > lease/2
+	}
+	inRing := waits / time.Duration(s.arrivals.size) * time.Duration(s.push.Len())
+	return waits+inRing > lease-leaseGuard(lease)
+}
+
+// answered reports whether the server has answered every request of a consume
+// loop that has asked for that many messages, so that next to nothing is sent
+// to the loop once it has gone. m is the message in hand.
+//
+// It has while three things hold. As many messages were still waiting when it
+// sent m. The durable's MaxAckPending has room for them beside those this
+// source holds. And none of the last that many went to another consumer, which
+// takes up room as well. Where the server ran out of room first, it goes on
+// answering once acks make some, and with somebody who listens to every inbox
+// that is lost to a loop that has gone. With one reconnection and a MaxDeliver
+// of 1, a consumer on a durable with a MaxAckPending of 384 lost 72 of 900
+// messages without the second condition, and three consumers on one with 1000
+// lost 431 of 3,000 without the third. Loops that stay lose none there.
+func (s *source) answered(m js.Msg, asked int) bool {
+	if s.inARow < asked || s.table.Live()+asked > s.allowed {
+		return false
+	}
+	meta, err := m.Metadata()
+	return err == nil && meta.NumPending >= uint64(asked)
+}
+
+// lastAnswer is how long a loop that is late goes on, so that the server has
+// answered what the client library asked for last. At the default prefetch the
+// library asks after one callback in 65, which can be the one that finds the
+// loop late. More reconnections can come in that time, so it is short. Of 1,000
+// runs with a backlog of 3,000, a MaxDeliver of 1 and a reconnection every 5 to
+// 20 seconds, 72 lost messages with this wait, 108 with none and 244 with one
+// of three seconds.
+const lastAnswer = 100 * time.Millisecond
+
+// renew replaces the consume loop with one that asks for a prefetch and no
+// more, unless that is under way. The old loop is drained once wait has passed.
+func (s *source) renew(wait time.Duration) {
+	s.loopMu.Lock()
+	defer s.loopMu.Unlock()
+	if s.consume == nil || s.renewing || s.isClosing() {
+		return
+	}
+	s.renewing = true
+	s.renewals.Go(func() {
+		s.replaceLoop(wait)
+		s.loopMu.Lock()
+		defer s.loopMu.Unlock()
+		s.renewing = false
+	})
+}
+
+// replaceLoop waits, drains the consume loop and starts another once the old
+// one has handed over all it held. So messages keep their order, and none waits
+// behind a message the new loop's account does not count.
+//
+// What the server sends as the loop ends reaches nobody. It has been delivered
+// once, so it comes back as a second attempt, at once or a lease later, or with
+// a MaxDeliver of 1 not at all. A server on its own does that to a message or
+// two. A cluster has more on its way at any moment, and one with gateways or
+// leafnodes goes on answering a request until it is two seconds old, whoever
+// listens (nats-server v2.15.2). While somebody's subscription covers every
+// inbox, as `nats sub ">"` does, any server answers the old loop's requests
+// until they expire.
+func (s *source) replaceLoop(wait time.Duration) {
+	if !s.pause(wait) || !s.awaitServer() {
+		return
+	}
+	s.loopMu.Lock()
+	old := s.consume
+	s.loopMu.Unlock()
+	select {
+	case <-old.Closed():
+		// The library ended it, because the durable is gone.
+		return
+	default:
+	}
+	old.Drain()
+	select {
+	case <-old.Closed():
+	case <-s.closing.Done():
+	}
+	if s.isClosing() || s.b.nc.IsClosed() {
+		return
+	}
+	if err := s.startConsume(); err != nil {
+		s.b.onConsumeError(s, err)
+	}
+}
+
+// quiet is how long the source waits before it asks a server that has not
+// answered again.
+const quiet = 3 * time.Second
+
+// awaitServer waits until the server answers, and reports whether it did before
+// the source or the connection closed. What one that has stopped answering
+// sends once it answers again would find its loop gone.
+func (s *source) awaitServer() bool {
+	for s.b.flush(s.closing) != nil {
+		if !s.pause(quiet) {
+			return false
+		}
+	}
+	return true
+}
+
+// pause waits for d, and reports whether it did before the source or the
+// connection closed.
+func (s *source) pause(d time.Duration) bool {
+	nc := s.b.nc
+	closed := nc.StatusChanged(natsgo.CLOSED)
+	defer nc.RemoveStatusListener(closed)
+	if nc.IsClosed() {
+		// It closed before the listener was there.
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-closed:
+	case <-s.closing.Done():
+	}
+	return false
 }
 
 // handle is one message of the consume callback, which may have reached the
@@ -685,6 +901,11 @@ func (s *source) handle(m js.Msg, since time.Time) {
 		s.b.onConsumeError(s, err)
 		return
 	}
+	if meta.Sequence.Consumer != s.next {
+		s.inARow = 0
+	}
+	s.next = meta.Sequence.Consumer + 1
+	s.inARow++
 	msg, err := s.decode(m)
 	if err != nil {
 		s.undecodable(m, meta, err, since)
@@ -1004,11 +1225,11 @@ func (s *source) pastGuard(h *held, now time.Time) bool {
 // re-arms its heartbeat monitor too, which pulls again every two heartbeats a
 // blocked callback keeps it from reading. What each of those asked for past
 // the count is never counted off, so the window is a prefetch less one, plus
-// a prefetch for each ([source.pulledAgain]), and it never shrinks: nothing
-// tells the driver when the extra requests are used up. So after the first
-// such event a long callback cuts the lease of the fresh message after it
-// again, and on a durable whose callback waits for token slots the cut grows
-// with every event, until fresh messages are dropped at the guard.
+// a prefetch for each ([source.pulledAgain]), and it never shrinks while the
+// consume loop runs: nothing tells the driver when the extra requests are used
+// up. So after the first such event a long callback cuts the lease of the fresh
+// message after it again. Where the cut grows so far that messages would run
+// out of time, a new loop starts the account again ([source.late]).
 // docs/drivers/jetstream.md sets out the cost.
 //
 // The window is kept exactly, as the last callbacks' durations in a ring and
@@ -1380,6 +1601,8 @@ func (s *source) startClose() {
 	s.started.Do(func() {
 		s.stop()
 		_ = s.push.Close()
+		s.loopMu.Lock()
+		defer s.loopMu.Unlock()
 		if s.consume != nil {
 			s.consume.Drain()
 		}
@@ -1390,6 +1613,9 @@ func (s *source) startClose() {
 // steps. A second call waits for the first.
 func (s *source) finishClose(drained time.Time) {
 	s.finished.Do(func() {
+		// The closing flag has ended a renewal's waits, and after it
+		// s.consume is the last loop.
+		s.renewals.Wait()
 		if s.consume != nil {
 			timer := time.NewTimer(time.Until(drained))
 			select {

@@ -558,25 +558,114 @@ every missed heartbeat its consume loop reports (a reconnection during a block
 re-arms the heartbeat check, which then fires every 30 seconds while the
 callback stays blocked) and at a change of the consumer's leader, where it
 sets its count to zero and so forgets what it already holds. Each of those
-adds a prefetch to the count for good, so more than two prefetches can queue
-behind one long block. The reconnections are read off the connection itself,
-so a connection handed to `OpenWithClient` is counted the same way.
+adds a prefetch to the count, so more than two prefetches can queue behind one
+long block. The reconnections are read off the connection itself, so a
+connection handed to `OpenWithClient` is counted the same way. A missed
+heartbeat counts even when its re-pull never reached a consumer: during a
+JetStream outage the library misses one every 30 seconds and the server answers
+each re-pull with a 503, which the library reports without correcting its own
+count, and the driver cannot tell those re-pulls from ones the server took.
 
-The count never goes down, because nothing tells the driver when the
-library's extra requests have been used up, and that has a cost. After the
-first of those events, a long callback (a wait for a token slot, a dead-letter
-PubAck) cuts the lease of the fresh message after it again, for the rest of
-the source's life. On a durable bound with a `MaxAckPending` above the
-prefetch, where the callback waits for a slot as a matter of course, the cut
-grows with every event. Once the prefetch less one, plus a prefetch per
-event, reaches the number of messages the source settles in one lease, fresh
-messages are dropped without a nak, in cycles, and each drop uses a
-`MaxDeliver` attempt. A missed heartbeat counts even when its re-pull never
-reached a consumer: during a JetStream outage the library misses one every 30
-seconds and the server answers each re-pull with a 503, which the library
-reports without correcting its own count, and the driver cannot tell those
-re-pulls from ones the server took. Reopening the source starts the count
-again.
+The library never takes such a request back. When one expires it asks again for
+what the request still wanted. So the count stays up for as long as the consume
+loop runs, and a long callback (a wait for a token slot, a dead-letter PubAck)
+can cut the lease of more messages than it held up.
+
+On a durable the driver made, that is all it costs. The `MaxAckPending` there is
+the prefetch, so the server sends no more however much the library asks for. On
+a durable whose `MaxAckPending` is above the consumer's prefetch (an operator
+made it, or the prefetch has been lowered since) or has no limit, the extra
+messages queue in the library with their leases running. Two reconnections used
+to stop a consumer there, with the default lease and prefetch, a
+`MaxAckPending` of 1000 and a handler that takes 50ms: every message reached its
+handler with its lease spent, every ack was refused, and the backlog stood still
+until the source was reopened.
+
+So on such a durable the driver starts a new consume loop once messages have
+waited in the library for half a lease. After a single event it waits until a
+message would spend its lease in the library and the ring, because up to there a
+loop that stays loses nothing. And it goes sooner, after a quarter of a lease,
+where a new loop costs next to nothing: when at least as many messages wait at
+the server as the library has asked for, the `MaxAckPending` has room for them
+all, and no other consumer of the durable gets any.
+
+The new loop asks for one prefetch, and the count starts again with it. It
+starts once the old one has handed over everything it held, so what the library
+had already received stays in order. It has a cost of its own:
+
+- What the old loop held can still be late: its lease ends before the consumer
+  has it, and the server sends it again. In tests with those settings, that was
+  about 590 of 3,000 messages sent at once after 8 or more reconnections, and
+  about 900 while somebody subscribed to every inbox. With no `MaxAckPending` the
+  server sends everything the library has asked for at once, and about 2,300 were
+  late after 20 or more reconnections.
+- What the server sends to a loop as it ends can reach nobody. Such a message
+  comes out of its place and as a second attempt, up to one lease later, as it
+  does at a `Close`. In a cluster more messages are on their way at any moment,
+  and a server with gateways or leafnodes can send to a loop that has gone for up
+  to two seconds. While somebody subscribes to every inbox (`nats sub ">"` does),
+  the server goes on answering the old loop's requests until they expire, for up
+  to 30 seconds.
+- **With a `MaxDeliver` of 1, a message is lost if its lease ends before its
+  handler has it, or if it reaches nobody.** It has used its one attempt, so the
+  server does not send it again. The same tests lost about 590 of the 3,000 that
+  way, about 1,160 while somebody subscribed to every inbox, and about 2,300 with
+  no `MaxAckPending`. Leave `MaxDeliver` unlimited, which is the default, or set
+  it to two or more.
+
+Reconnections while a backlog is being handled cost less. In 1,000 tests with a
+backlog of 3,000, handlers that took 40ms to 60ms and a reconnection every 5 to
+20 seconds, 928 had no late or lost message. The others had 86 on average, and at
+most 328.
+
+A `MaxAckPending` of at most twice a consumer's `Prefetch` avoids all of this for
+that consumer, however many others share the durable, because `Run` and the ring
+then have room for every message the server sends:
+`nats consumer edit <stream> <durable> --max-pending <number>`. With a
+`WithMaxInFlight` below the `Prefetch` it is one `Prefetch` plus that number. The
+driver reads the limit when a consumer opens, so reopen the consumers after you
+change it.
+
+For two consumers that is the sum of their `Prefetch`. For three or more the sum
+is higher, and a consumer whose connection has come back can still be sent part
+of the others' share. In tests with three to eight consumers of 128, about 710 of
+3,000 messages were late at worst, and about 820 while somebody subscribed to
+every inbox. A smaller `Prefetch` makes that rarer.
+
+Slow handlers cost deliveries with no reconnection at all, wherever the
+`MaxAckPending` is above one consumer's prefetch. That includes the sum for
+several consumers. The server sends a consumer more than it has fetched, and the
+rest waits ahead of it in the library and the ring, where nobody extends the
+leases. Every lease that ends there uses up a delivery. With a `MaxDeliver`, the
+server can then give up messages that no handler has seen: 246 of 600 in a test
+with a `MaxAckPending` of 1000, a `MaxDeliver` of 5 and 1 worker that took a
+second for each.
+
+Without a reconnection or a `Close`, every message reaches its handler in `Run`
+on its first delivery while *ahead* × the time a handler takes ÷ the concurrency
+stays below the lease by at least a second, and by at least the time a handler
+takes. *Ahead* is the most that can wait ahead of one consumer's run:
+
+- `MaxAckPending` minus `WithMaxInFlight`, as long as the `MaxAckPending` is no
+  more than `Prefetch` and `WithMaxInFlight` together.
+- 2 × `Prefetch` above that, because the driver then counts a whole prefetch in
+  the library, however few messages wait there.
+
+`WithMaxInFlight` is the `Prefetch` unless you set it lower. A concurrency above
+it counts as that number. With a lease of 30 seconds, the default prefetch of 128
+and no `WithMaxInFlight`:
+
+| `MaxAckPending` | Consumers | Ahead | Fast enough |
+|---|---|---|---|
+| 128, as the driver makes it | 1 | 0 | any speed up to the lease, and any at all with `WithLeaseExtension` |
+| 256, the sum of two prefetches | 2 | 128 | 1 worker each at 220ms a message, or 5 at a second |
+| 257 or more | any | 256 | 1 worker each at 110ms a message, 3 at 300ms, or 9 at a second |
+
+Where the handlers are slower than that, lower the `Prefetch`, raise the
+concurrency or lengthen the durable's `AckWait`. Two things still use up a
+delivery. A consumer that closes gives back what it holds. And each reconnection
+can cost one for what was on its way to the consumer or waited in the library,
+which is seldom more than a `Prefetch`.
 
 The count costs no memory of its own. The source keeps one duration (8 bytes)
 for each callback it is counting, never more than the count, and drops the
@@ -1201,6 +1290,13 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestTheLeaseOfARedeliveryFollowsTheDurablesBackOff` / `TestTheLeaseFollowsTheDurablesBackOff` | on a durable with a `BackOff` each delivery's lease, longest `Extend` and guard follow its own step, so a valid ack on a longer redelivery is taken |
 | `TestARedeliveryThatWaitedInTheClientIsNotSettledLate` / `TestAMessageThatWaitedBehindABlockedCallbackKeepsTheServersLease` | a message that queued in the client library while the callback was blocked gets no fresh lease, so its late ack does not settle another consumer's copy |
 | `TestMessagesQueuedBehindABlockAcrossReconnectionsKeepTheServersLease` / `TestAMessageQueuedBehindABlockAcrossAReconnectionOfABorrowedConnectionKeepsTheServersLease` / `TestMessagesTheLibraryPulledAgainDuringABlockKeepTheServersLease` | the messages the client library pulled outside its count during a block (reconnections, on a dialled or a borrowed connection, and missed heartbeats) keep the server's lease, however many queued behind it |
+| `TestABacklogDrainsAfterTheLibraryPulledAgain` / `TestABacklogDrainsWhileTheConnectionComesAndGoes` | on a durable whose `MaxAckPending` is above the prefetch, at the default lease and prefetch, a backlog the handlers can keep up with drains after several reconnections or missed heartbeats, and while the connection goes on dropping |
+| `TestReconnectionsCostABusyConsumerNothing` | with a `MaxDeliver` of 1, ten reconnections while a backlog drains on such a durable cost no message |
+| `TestALoopIsReplacedOnlyWhenItsMessagesWaitTooLong` / `TestTheLimitsOnALoopsWait` | such an event has the consume loop replaced only on a durable whose `MaxAckPending` is above the prefetch, or unlimited, and only once a message has waited in the library for half a lease, or after a single event would spend its lease there and in the ring, or has waited for a quarter of one while the server is certain to have answered every request; one pull request waits at the server afterwards |
+| `TestABacklogIsInTimeAfterHeartbeatsMissedInAnOutage` | with a `MaxDeliver` of 1, ten missed heartbeats while no server took the library's requests cost the next backlog no message |
+| `TestAReconnectionLosesNothingToAListenerOnEveryInbox` | with a `MaxDeliver` of 1 and somebody subscribed to everything, a reconnection or a missed heartbeat costs no message on a durable like the driver's own, and nor does one reconnection where the `MaxAckPending` is above the prefetch, with slower handlers, with a limit of three prefetches or with three consumers that share the durable |
+| `TestALoopIsNotReplacedUntilTheServerAnswers` / `TestALateLoopTakesWhatItAskedForLast` / `TestALoopHandsOverWhatItHoldsBeforeTheNext` | no loop is replaced before the server answers, so what it sent over a stalled link does not wait out a lease; what the library asked for last still reaches the loop; and what the library holds reaches the handler in its first delivery before the next loop starts |
+| `TestCloseDuringARenewalGivesEverythingBack` / `TestCloseTakesALoopThatIsStartingDown` | a `Close` at any moment of a replacement gives every message back at once, and takes a new loop that is starting down as well |
 | `TestAFreshMessageAfterASlotWaitKeepsItsWholeLease` / `TestAFreshMessageAfterAGivenUpSlotWaitIsHandedOut` / `TestOnlyTheCallbacksThatCanHaveBeenAheadOfAMessageCountAgainstItsLease` | a message the library asked for only after a callback returned is not charged for it, so its ack is taken and it is not dropped |
 | `TestTheWindowKeepsTheCallbacksItHoldsWhenItWidens` | the window keeps the callbacks it holds, in order, when a re-pull widens it |
 | `TestTheArrivalWindowHoldsOnlyTheCallbacksItCounts` / `TestTheArrivalWindowKeepsNoCallbacksPastTheLongestLease` | a day of missed heartbeats costs the window no memory, and a source that is never idle keeps only the callbacks that add up to its longest lease |
