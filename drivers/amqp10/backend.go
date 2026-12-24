@@ -113,6 +113,8 @@ type counters struct {
 	// movesAbandoned is how many undecodable deliveries [UndecodableToBack]
 	// settled as the zero rule does instead of moving them.
 	movesAbandoned atomic.Uint64
+	// movesRepeated is how many it had moved to the back before.
+	movesRepeated atomic.Uint64
 	// lossyFields is how many message fields a decode could not represent.
 	lossyFields atomic.Uint64
 	// ambiguous is how many publications ended with an unknown outcome.
@@ -148,6 +150,12 @@ type Stats struct {
 	// otherwise, a copy a full queue rejects among them, gives the delivery
 	// back to be tried again, and shows as Undecodable rising.
 	MovesAbandoned uint64
+	// MovesRepeated is how many of them [UndecodableToBack] had moved to the
+	// back of their queue before. Such a delivery waits before it is moved
+	// again, unless 256 of its source's are waiting already or the broker has
+	// taken it back 10 times. A number that keeps rising is a message that no
+	// consumer of its queue can decode, going round it.
+	MovesRepeated uint64
 	// LossyFields is how many individual message fields a decode could not
 	// represent. Unlike Undecodable the delivery was still handed over: what
 	// was lost is one property or one header.
@@ -165,6 +173,7 @@ func (b *Backend) Stats() Stats {
 		StaleSettlements:      b.stale.Load(),
 		Undecodable:           b.undecodable.Load(),
 		MovesAbandoned:        b.movesAbandoned.Load(),
+		MovesRepeated:         b.movesRepeated.Load(),
 		LossyFields:           b.lossyFields.Load(),
 		AmbiguousPublications: b.ambiguous.Load(),
 	}

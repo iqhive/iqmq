@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	amqp "github.com/iqhive/go-amqp"
 
@@ -103,6 +104,9 @@ type Source struct {
 	// undecodable delivery on this source is settled as UndecodableNotHere
 	// settles it, without another attach ([Source.giveBackUndecodable]).
 	unmovable atomic.Bool
+	// paused holds a place for each delivery that waits to be moved to the
+	// back again ([Source.moveLater]).
+	paused chan struct{}
 
 	// fetchMu makes one Fetch at a time, which is the specification's "one active Receive
 	// per consumer unless the driver documents otherwise". Settlement is NOT
@@ -200,6 +204,7 @@ func (b *Backend) newSource(cfg mq.SourceConfig) (*Source, error) {
 	}
 	s.set = &settler{src: s}
 	s.closing, s.movesEnded = make(chan struct{}), make(chan struct{})
+	s.paused = make(chan struct{}, maxPausedMoves)
 	s.dead = sendSlot{b: b, opts: s.copyOptions, closing: s.closing, errClosed: s.errClosed}
 	s.back = sendSlot{b: b, opts: s.copyOptions, closing: s.movesEnded, errClosed: s.errClosed}
 	return s, nil
@@ -590,6 +595,9 @@ func (s *Source) giveBackUndecodable(rcv client.Receiver, m *amqp.Message, epoch
 		rule = UndecodableNotHere
 		s.b.movesAbandoned.Add(1)
 	}
+	if rule == UndecodableToBack && s.moveLater(rcv, m, epoch) {
+		return
+	}
 	if s.offFetch(func() {
 		defer s.window.freed(epoch)
 		switch rule {
@@ -610,6 +618,104 @@ func (s *Source) giveBackUndecodable(rcv client.Receiver, m *amqp.Message, epoch
 	}
 	// The source is closing, and its close's detach gives the delivery back.
 	s.window.freed(epoch)
+}
+
+// moveLater has a delivery that was moved to the back before wait before it is
+// moved again ([movePause]), and reports false when it is to be moved at once:
+// on its first move, when it has come back [returnsBeforeMove] times, and while
+// [maxPausedMoves] others wait.
+//
+// A message that no consumer of a queue can decode is back as soon as it has
+// been moved, and one that was alone in its queue went round at the broker's
+// round-trip speed: about 570 times a second on a quorum queue and 3,000 on a
+// classic one (measured on RabbitMQ 4.3.5).
+//
+// The delivery's slot in the credit window is free while it waits, so that a
+// source with a prefetch of 1 goes on receiving the messages behind it.
+//
+// A source that closes during the wait releases the delivery, which RabbitMQ 4.0
+// to 4.2 counts towards a quorum queue's delivery limit. Consumers that all close
+// early would use the limit up, so a delivery that has come back often does not
+// wait. Its copy is counted from zero.
+func (s *Source) moveLater(rcv client.Receiver, m *amqp.Message, epoch uint64) bool {
+	pause := movePause(movesBefore(m))
+	if pause == 0 {
+		return false
+	}
+	s.b.movesRepeated.Add(1)
+	if returnsOf(m) >= returnsBeforeMove {
+		return false
+	}
+	select {
+	case s.paused <- struct{}{}:
+	default:
+		return false
+	}
+	s.window.freed(epoch)
+	if !s.offFetch(func() {
+		defer func() { <-s.paused }()
+		t := s.b.clock.NewTimer(pause)
+		defer t.Stop()
+		select {
+		case <-t.C():
+		case <-s.closing:
+			s.release(s.b.superCtx, rcv, m, false)
+			return
+		}
+		if s.window.current() != epoch {
+			// The link went meanwhile, and the broker has the delivery back.
+			return
+		}
+		s.toBack(rcv, m)
+	}) {
+		<-s.paused
+	}
+	return true
+}
+
+// The pace of the moves to the back of one message.
+const (
+	// firstMovePause is the wait before its second move, and each later one
+	// waits twice as long as the one before, up to maxMovePause.
+	firstMovePause = 100 * time.Millisecond
+	maxMovePause   = 5 * time.Second
+	// maxPausedMoves is how many deliveries of one source wait at a time. They
+	// are held in memory beside the prefetch, so the number is bounded, and
+	// what comes on top of it is moved without a wait: holding it instead
+	// would hold up the messages behind it.
+	maxPausedMoves = 256
+	// returnsBeforeMove is half a quorum queue's default delivery limit, so
+	// that a delivery whose move fails can still come back as often again.
+	// drivers/rabbitmq has the same bound.
+	returnsBeforeMove = moveAttempts / 2
+)
+
+// movePause is how long a delivery that has been moved to the back so many
+// times waits before it is moved again.
+func movePause(moves uint64) time.Duration {
+	if moves == 0 {
+		return 0
+	}
+	return min(firstMovePause<<min(moves-1, 6), maxMovePause)
+}
+
+// movesBefore is how many times m has been moved to the back, by the count its
+// copies carry ([annotationUndecodableMoves]).
+func movesBefore(m *amqp.Message) uint64 {
+	v, _ := annotationValue(m, SlotMessageAnnotation, annotationUndecodableMoves)
+	n, _ := uintOf(v)
+	return n
+}
+
+// returnsOf is how many times the broker has taken m back from a consumer: the
+// header's delivery-count, or [annotationDeliveryCount] when that is more.
+func returnsOf(m *amqp.Message) uint64 {
+	v, _ := annotationValue(m, SlotMessageAnnotation, annotationDeliveryCount)
+	n, _ := uintOf(v)
+	if m.Header != nil {
+		n = max(n, uint64(m.Header.DeliveryCount))
+	}
+	return n
 }
 
 // undecodableDescription is the description a rejected undecodable delivery
@@ -733,6 +839,7 @@ func (s *Source) moved(ctx context.Context, m *amqp.Message) error {
 // may keep in its user-id.
 func (s *Source) sendToBack(ctx context.Context, m *amqp.Message, user string) error {
 	out := backCopy(m, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
+	out.Annotations[annotationUndecodableMoves] = int64(clampAttempt(movesBefore(m))) + 1
 	restateUserID(out, user)
 	link, err := s.back.take(ctx, s.address)
 	if err != nil {

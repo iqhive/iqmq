@@ -675,7 +675,10 @@ func deadLetterCopy(src *amqp.Message, reason string, dedup SlotRule, delay Dela
 //
 // It drops [annotationCC] as well, the more routing keys the original's
 // producer chose, which RabbitMQ keeps on the delivery and routes a copy to
-// again (TestAMoveToTheBackLeavesTheSenderSelectedRoutingOut).
+// again (TestAMoveToTheBackLeavesTheSenderSelectedRoutingOut), the count of the
+// returns of the queue entry it replaces ([annotationDeliveryCount]), and the
+// count of earlier moves ([annotationUndecodableMoves]), which only the next move
+// carries on.
 func backCopy(src *amqp.Message, dedup SlotRule, delay DelayRule, attempt AttemptRule) *amqp.Message {
 	drop := [...]SlotRule{
 		dedup,
@@ -684,6 +687,8 @@ func backCopy(src *amqp.Message, dedup SlotRule, delay DelayRule, attempt Attemp
 		{Slot: SlotMessageAnnotation, Key: AnnotationDeadLetterAttempt},
 		{Slot: SlotMessageAnnotation, Key: AnnotationDeadLetterReason},
 		{Slot: SlotMessageAnnotation, Key: annotationCC},
+		{Slot: SlotMessageAnnotation, Key: annotationDeliveryCount},
+		{Slot: SlotMessageAnnotation, Key: annotationUndecodableMoves},
 	}
 	out := &amqp.Message{
 		Header:                freshHeader(src.Header),
@@ -820,6 +825,29 @@ const (
 // queue a key names (measured on 4.3.5). No other broker in this tree reads
 // it.
 const annotationCC = "x-cc"
+
+// annotationDeliveryCount is where a RabbitMQ quorum queue says how often it has
+// taken a delivery back, in the count its delivery limit looks at. Up to 4.2 a
+// release is in that count, and not in the header's delivery-count (measured on
+// 4.0.9, 4.2.9 and 4.3.5). A count that a publication brings along stays on its
+// deliveries until the queue has one of its own, and on a classic queue for good.
+const annotationDeliveryCount = "x-delivery-count"
+
+// annotationUndecodableMoves is how many times a message has been moved to the
+// back of its queue because a consumer could not decode it
+// ([UndecodableToBack]). Each move writes it on the copy, which waits the longer
+// the higher it is ([movePause]), so the pace holds across consumers,
+// reconnections and restarts.
+//
+// RabbitMQ hands a message annotation whose name starts with "x-" to an AMQP
+// 0-9-1 consumer as a header, and the other way round. A long keeps its type
+// both ways, on classic and quorum queues (measured on 4.3.5), and
+// drivers/rabbitmq keeps its own count under the same name, so a message that
+// consumers of both protocols cannot decode has one count.
+//
+// It is the drivers' own: no handler is given it, and a caller's header of that
+// name is reserved ([Profile.brokerHeader]).
+const annotationUndecodableMoves = "x-iqmq-undecodable-moves"
 
 // The settler's refusals.
 var (

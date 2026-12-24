@@ -630,6 +630,14 @@ const (
 	// tried again, until the broker has given it back 20 times: the next
 	// failure settles it as UndecodableNotHere does. The copy is a new
 	// message, so a broker's count of delivery attempts starts again with it.
+	//
+	// The first move of a message is immediate. Before each later one the
+	// delivery waits, for 100 ms at first, then twice as long each time, up to
+	// 5 seconds, by a count its copies carry in the message annotation
+	// `x-iqmq-undecodable-moves`. The messages behind it keep arriving
+	// meanwhile, with a prefetch of 1 too. At most 256 deliveries of a source
+	// wait at a time, and any more are moved at once, as is one that the broker
+	// has taken back 10 times.
 	UndecodableToBack
 	// UndecodableRejected settles the delivery `rejected`, for a broker
 	// whose own dead-letter policy routes a rejection.
@@ -770,8 +778,13 @@ func (p Profile) keyTooLong(key string) bool {
 }
 
 // brokerHeader reports whether a header key is one the profile's
-// [Profile.BrokerHeader] reserves. The driver's own names are not the broker's.
+// [Profile.BrokerHeader] reserves, or the driver's own
+// [annotationUndecodableMoves], which is kept from callers in the same way. The
+// names under the driver's reserved prefix are not the broker's.
 func (p Profile) brokerHeader(key string) bool {
+	if key == annotationUndecodableMoves {
+		return true
+	}
 	return p.BrokerHeader != nil && !hasReservedPrefix(key) && p.BrokerHeader(key)
 }
 

@@ -1,6 +1,7 @@
 package amqp10_test
 
 import (
+	"context"
 	"net"
 	"strconv"
 	"testing"
@@ -73,11 +74,13 @@ func carry(dst, src net.Conn, after time.Duration) {
 
 // TestAnUndecodableMessageOutlivesShortWorkersOnABroker has 60 workers one after
 // another on a queue whose first message none of them can decode. Each takes the
-// message behind it and closes, while the undecodable one is on its way to the
-// back of the queue.
+// message behind it, or finds none, and closes while the undecodable one is on
+// its way to the back of the queue or waits for its next move.
 //
 // A close that cut the move while its link was attaching gave the message back
-// as a failed move, and it was gone after 21 workers.
+// as a failed move, and it was gone after 21 workers. One that ends the wait
+// releases the message, which RabbitMQ 4.0 to 4.2 counts towards a quorum queue's
+// delivery limit as well.
 func TestAnUndecodableMessageOutlivesShortWorkersOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
 	const workers = 60
@@ -85,9 +88,13 @@ func TestAnUndecodableMessageOutlivesShortWorkersOnABroker(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			oneWay time.Duration
+			// poll is how long a worker waits when there is nothing to take, or
+			// zero when there is.
+			poll time.Duration
 		}{
 			{name: "beside the broker"},
 			{name: "10 ms from the broker and back", oneWay: 5 * time.Millisecond},
+			{name: "that find nothing else", poll: 30 * time.Millisecond},
 		} {
 			t.Run(qtype+", "+tc.name, func(t *testing.T) {
 				prefix := "iqmq-test-workers-" + strconv.FormatInt(time.Now().UnixNano(), 36) + "."
@@ -105,17 +112,27 @@ func TestAnUndecodableMessageOutlivesShortWorkersOnABroker(t *testing.T) {
 				defer func() { _ = cl.Close() }()
 				for i := range workers {
 					job := strconv.Itoa(i)
-					send(t, sess, queue, &amqp.Message{Header: &amqp.MessageHeader{Durable: true}, Data: [][]byte{[]byte(job)}})
+					if tc.poll == 0 {
+						send(t, sess, queue, &amqp.Message{Header: &amqp.MessageHeader{Durable: true}, Data: [][]byte{[]byte(job)}})
+					}
 					cons, err := cl.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders", Subscription: "workers"})
 					if err != nil {
 						t.Fatalf("Consumer: %v", err)
 					}
-					d := receiveWithin(t, cons)
-					if string(d.Body) != job {
-						t.Errorf("worker %d received %q", i+1, d.Body)
-					}
-					if err := d.Ack(); err != nil {
-						t.Fatalf("Ack: %v", err)
+					if tc.poll == 0 {
+						d := receiveWithin(t, cons)
+						if string(d.Body) != job {
+							t.Errorf("worker %d received %q", i+1, d.Body)
+						}
+						if err := d.Ack(); err != nil {
+							t.Fatalf("Ack: %v", err)
+						}
+					} else {
+						ctx, cancel := context.WithTimeout(t.Context(), tc.poll)
+						if n, _ := cons.Receive(ctx, make([]mq.Delivery, 1)); n != 0 {
+							t.Errorf("worker %d received the undecodable message", i+1)
+						}
+						cancel()
 					}
 					if err := cons.Close(); err != nil {
 						t.Fatalf("consumer Close: %v", err)

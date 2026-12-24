@@ -244,12 +244,34 @@ undecodable message put about 1,600 copies a second in the queue a key names
 (measured on 4.3.5, with an early build of this move that kept it).
 
 The copy is a new queue entry, so a quorum queue's delivery limit never sees
-it come round: it circulates until a dead-letter route or an operator takes
-it, as it does through `drivers/rabbitmq`. On a queue with nothing else in it,
-it goes round at broker round-trip speed, which costs CPU on both sides and,
-on a quorum queue, a replicated write per round (about 570 rounds a second,
-measured on 4.3.5). A consumer that closes while a move is on its way waits
-for it, and a client closed under one can leave one extra copy behind.
+it come round: it circulates until a dead-letter route, an operator or a
+consumer that can decode it takes it, as it does through `drivers/rabbitmq`.
+
+**A message that comes round again waits before it is moved again.** The first
+move is immediate. Before the second the consumer holds the message for 100 ms,
+and before each later one for twice as long, up to 5 seconds. The messages
+behind it keep arriving meanwhile, under `Prefetch: 1` too: a message that waits
+does not count against the prefetch, though RabbitMQ shows it as
+unacknowledged. At most 256 messages of a consumer wait at a time, held whole in
+its memory beside the prefetch, and any more are moved at once.
+
+The number of moves travels with the message in the annotation
+`x-iqmq-undecodable-moves`, so the pace holds across consumers and restarts.
+RabbitMQ hands the annotation to an AMQP 0-9-1 consumer as a header, and back,
+with its value and type unchanged (measured on 4.3.5), and no handler is given
+it. `Backend.Stats().MovesRepeated` counts the deliveries that had been moved
+before. A number that keeps rising is a message no consumer of the queue can
+decode. Up to v1.1.6 there was no wait, and a message alone in its queue went
+round it about 570 times a second on a quorum queue, with a replicated write
+each time, and 3,000 times on a classic one (measured on 4.3.5).
+
+A consumer that closes gives a waiting message back to its queue, and waits for
+a move that is already on its way. RabbitMQ 4.0 to 4.2 counts such a return
+towards a quorum queue's delivery limit, and 4.3 does not (measured on 4.0.9,
+4.2.9 and 4.3.5). So a message that has come back 10 times, half the default
+limit, is moved at once, and its copy is counted from zero. On those versions a
+queue with a `delivery-limit` below 10 can still drop the message or dead-letter
+it first. A client closed under a move can leave one extra copy behind.
 
 The copy leaves out a `user-id` that is not the consumer's own user too, because
 RabbitMQ refuses a transfer that names anybody but the one logged in, and names
@@ -276,7 +298,7 @@ reason, a link that went, gives the original back the same way.
 
 **A delivery whose move keeps failing is given back 20 times, then dropped or
 dead-lettered.** The bound is the delivery's own `delivery-count`, which
-RabbitMQ raises on classic and quorum queues alike, and 20 is a quorum
+RabbitMQ 4.3 raises on classic and quorum queues alike, and 20 is a quorum
 queue's default delivery limit, so the two end such a delivery at the same
 count. The next failed move settles it `modified{undeliverable-here}`, so the
 queue's dead-letter exchange takes it or, with none, the broker drops it, as
@@ -287,6 +309,8 @@ moving the others. Without the bound a classic queue at its `max-length` under
 place a publisher filled, the copy was rejected, and the delivery came back to
 the head as the only one the consumer got (about 2,700 rejected moves a
 second, measured on 4.3.5). A copy the broker accepts starts at a count of 0.
+On a classic queue RabbitMQ 4.0 to 4.2 counts nothing (measured on 4.0.9 and
+4.2.9), so there the move is tried until it succeeds.
 
 No disposition does better on RabbitMQ 4 (measured on 4.3.5, classic and
 quorum queues): `modified` with `undeliverable-here` is a rejection, which

@@ -228,6 +228,19 @@ as a rejection, so a profile can choose instead:
   given that delivery back 20 times by the profile's attempt count: the next
   failed move settles it as the default does, `Stats.MovesAbandoned` counts
   it, and the source goes on moving the others.
+
+  A message no consumer can decode comes round again, so each move after the
+  first waits: for 100 ms, then twice as long each time, up to 5 seconds. The
+  count travels in the message annotation `x-iqmq-undecodable-moves`, which no
+  handler is given and no header may use. A delivery that waits has no slot in
+  the credit window, so a source with a prefetch of 1 goes on receiving what is
+  behind it. At most 256 of a source's deliveries wait at a time, each held
+  whole in memory, and any more are moved at once. So is one the broker has
+  taken back 10 times: the source's `Close` releases a delivery that waits, and
+  RabbitMQ 4.0 to 4.2 counts a release towards a queue's delivery limit.
+  `Stats.MovesRepeated` counts the deliveries that had been moved before. Up to
+  v1.1.6 there was no wait, and such a message went round an otherwise empty
+  queue at the broker's speed.
 - `UndecodableRejected` rejects it, for a broker whose dead-letter policy
   routes a rejection.
 
