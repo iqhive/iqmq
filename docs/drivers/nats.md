@@ -117,7 +117,8 @@ thrown away. What this does and does not promise:
   refusal and the PONG hides it: a refusal of another subject, a refused
   subscription, a slow consumer, the subscription limit. With several
   publishers refused on different subjects at once, about half the refusals
-  went unreported in a test. Health still reports every refusal.
+  went unreported in a test. Health still reports each of them, except on a
+  topic named like a JetStream look-up ([Reconnect](#reconnect)).
 - A `CodeForbidden` names the subject, not the message. Where permission
   depends on more than the subject, two publications to it can be answered
   differently and the refusal is read as both: with response permissions
@@ -430,6 +431,15 @@ later reconnection. A slow consumer on a subscription the backend did not
 open, yours or another backend's on the same connection, is not the
 backend's: it neither degrades its health nor counts in its `SlowConsumers`.
 
+A refusal for permissions makes health `Degraded` until the next reconnection,
+on every client of the connection, whichever caused it. A refused JetStream
+look-up does not, one to a subject that ends in `.STREAM.NAMES`,
+`.STREAM.INFO.<stream>` or `.CONSUMER.INFO.<stream>.<consumer>`: the JetStream
+client that asked goes on without the answer or returns `CodeForbidden`, and
+nothing of the Core client's fails. The subject alone decides, so a message
+refused on a topic whose subject ends like one is not in health either, and its
+`Publish` still returns `CodeForbidden`.
+
 What this leaves on your connection:
 
 - One set of the driver's handlers, in front of yours, serves every backend of
@@ -659,6 +669,7 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestAConnectionHandedOverBeforeItsFirstConnectionBecomesReady` | a backend handed a connection still making its first connection is `Ready` once it connects |
 | `TestClosedBackendsDoNotDeepenTheConnectionsHandlers` / `TestASlowConsumerWhileABackendOpensIsNotARace` | backends opened and closed on one connection leave an event no deeper than the backends open, and a slow consumer reported while one opens does not race with it |
 | `TestAPublicationThePermissionsRefuseIsForbidden` | a publication or a request the server discards for permissions is a definite `Forbidden`, a request ends when the refusal arrives, and a stale refusal is not read as a new one |
+| `TestHealthHearsNoRefusalOfAJetStreamLookUp` | health stays `Ready` after a refused look-up of a JetStream client on the connection, behind any API prefix or domain, and not after a refusal of another request or of a message |
 | `TestASubscriptionThePermissionsRefuseIsForbidden` | a consumer of a topic the server will not let it subscribe to fails to open with a definite `Forbidden` |
 | `TestASubscriptionTheServerRefusesForItsLimitIsResourceExhausted` | a consumer past the connection's subscription limit fails to open with a retryable `ResourceExhausted` at every attempt, dialled or handed over, and one opened once a subscription has closed receives |
 | `TestASubscriptionPastTheLimitIsRefusedWhileTheCallbacksAreBusy` | the same refusal at every attempt while nats.go's callback goroutine is held by a borrowed connection's own error handler or by `Hooks.OnReconnect`, and a consumer opened once a subscription has closed opens at the first attempt and receives |

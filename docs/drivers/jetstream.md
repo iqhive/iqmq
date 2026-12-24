@@ -872,41 +872,86 @@ consumer of the stream filters its subject, and sends the PubAck either way.
 With no consumer of the dead-letter topic yet, which is the usual state when
 one is opened only when someone looks, the copy was acknowledged and never
 stored, the original was terminated, and the message was in neither place.
-When the bound stream has interest retention and captures the dead-letter
-subject, the driver lists the stream's consumers before each copy, and sends
-the copy only when one of them filters the subject. When none does, `Reject`
-fails with a definite `CodeNotFound`, nothing is terminated and the delivery
-stays settleable, and an undecodable message is reported to health and naked
-with a delay, as any copy that could not be stored is. Open a durable consumer
-of `Config.DeadLetterTopic` and leave it open.
+Before its first copy the driver finds the stream that captures the dead-letter
+subject, the bound one or another. If that stream has interest retention, the
+driver lists its consumers before each copy, and sends the copy only when one
+of them filters the subject. When none does, `Reject` fails with a definite
+`CodeNotFound`, nothing is terminated and the delivery stays settleable, and an
+undecodable message is reported to health and naked with a delay, as any copy
+that could not be stored is. Open a durable consumer of
+`Config.DeadLetterTopic` and leave it open.
 
 The list is a request for every 256 consumers, each answered with every
-consumer's full info, and needs `$JS.API.CONSUMER.LIST.<stream>`. It stops at
-the first page that holds a consumer of the subject (the server lists them by
-name). On nats-server 2.15.2 a `Reject` took 100µs on a stream with limits
-retention, 390µs on an interest stream with one consumer, and 12ms with 300
-consumers none of which matched, so an undecodable flood on a stream with
-hundreds of consumers pays that for every message. The list is not cached:
-a cached answer would widen the gap between the list and the copy, in which a
-deleted consumer loses the copy, from one round trip to the cache's lifetime.
-A consumer deleted in that gap still loses that copy, and a stream that
-sources this one has interest the list does not show, so a copy it would have
-taken is refused. A refused list is `CodeForbidden`, as a refused copy is. The
-retention is read when the client opens: a stream an operator changes to
-interest retention afterwards loses copies the same way until the next `Open`.
-A dead-letter subject another stream captures is that stream's: on one with
-interest retention the same loss can happen, and the driver does not look.
+consumer's full info, and needs `$JS.API.CONSUMER.LIST.<stream>` for the
+stream that captures the dead-letter subject. It stops at the first page that
+holds a consumer of the subject (the server lists them by name). On
+nats-server 2.15.2 a `Reject` took 100µs on a stream with limits retention,
+390µs on an interest stream with one consumer, and 12ms with 300 consumers
+none of which matched, so an undecodable flood on a stream with hundreds of
+consumers pays that for every message. The list is not cached: a cached answer
+would widen the gap between the list and the copy, in which a deleted consumer
+loses the copy, from one round trip to the cache's lifetime. A consumer
+deleted in that gap still loses that copy. A refused list is `CodeForbidden`,
+as a refused copy is. A stream that sources the dead-letter stream counts as a
+consumer of it on servers that list the one it reads through, as 2.14.6 and
+2.15.2 do. An older server may leave it out, and a copy only that stream would
+have taken is then refused.
+
+The driver keeps the stream it found, and looks again when no consumer there
+filters the subject, when no stream takes a copy, and when the PubAck names
+another stream. So you can create the dead-letter stream while clients are
+open, or give the subject to a stream of another name and leave the old one up
+until you have read it. A copy on its way at that moment can end up on the new
+stream twice. A stream the driver found with limits retention gets no check for
+as long as it takes the copies: change its retention to interest, or put an
+interest stream of the same name in its place, and copies are lost as above
+until you open the client again.
+
+A stream with a `SubjectTransform` gets no check, and neither does one that
+takes the copy because the account maps the dead-letter subject to another. Both
+store the copy under the subject their own consumers filter, so the driver cannot
+tell whether one of them would get it. With interest retention and no such
+consumer the copy is acknowledged and lost. Where a stream with interest
+retention lists the dead-letter subject itself as well, for example by a
+wildcard over both, the driver looks for a consumer of that subject there, and
+`Reject` fails with `CodeNotFound` until there is one.
+
+A stream of another account or JetStream domain gets no check either, because
+the server does not know it by name. A client's first copies there take up to
+half a second longer: the server does not know a stream of its own either for a
+moment after it has begun to take messages, so the driver asks again before it
+goes on without an answer.
+
+**An account that may not look streams up gets no such check on another
+stream.** The driver finds that stream with `$JS.API.STREAM.NAMES` and
+`$JS.API.STREAM.INFO.<stream>`. Where the server refuses either request, or an
+import leaves it out, `Reject` goes on without the answer, and a copy to an
+interest stream with no consumer is still acknowledged and lost. Allow both
+requests, or give the dead-letter stream limits retention. The driver takes a
+refusal as its answer until the connection next comes back, so the server logs
+one for each connection and not one for each copy, and a permission you grant
+counts from the next reconnection. Health does not report the refusal.
+
+The driver sends no copy while it has to ask first and cannot, because the
+cluster has no leader or every server of the dead-letter stream is away.
+`Reject` settles nothing then, and the next one asks again. It fails with a
+retryable `CodeUnavailable` when a server answers with the outage. When nothing
+answers it fails with `CodeDeadlineExceeded`, after 2s if it was looking for the
+stream and after `Config.PublishTimeout` if it had asked for the stream's
+consumers. `Open` asks for no stream but its own.
 
 **A copy the stream may hold fails `Reject` ambiguously and frees the
 delivery's slot.** A PubAck that times out, or a reconnection or the
 connection's close that cuts the copy off once it has left, leaves nobody
-knowing whether the copy exists. `Reject` reports that as ambiguous, nothing is
-terminated, and the core settles the delivery no more, so its token slot is
-given up at once, as an ambiguous ack's is. The slot used to be kept until the
-server handed the record back to the same consumer, which never happens once
-the durable's `MaxDeliver` is reached or when another consumer of the durable
-takes the redelivery, so `Prefetch`+4 such rejects filled the token table and
-the consumer received nothing more until it was opened again.
+knowing whether the copy exists. So does a PubAck from another stream than the
+driver asked, when the server cannot say whether that one has a consumer.
+`Reject` reports that as ambiguous, nothing is terminated, and the core settles
+the delivery no more, so its token slot is given up at once, as an ambiguous
+ack's is. The slot used to be kept until the server handed the record back to
+the same consumer, which never happens once the durable's `MaxDeliver` is
+reached or when another consumer of the durable takes the redelivery, so
+`Prefetch`+4 such rejects filled the token table and the consumer received
+nothing more until it was opened again.
 
 ## Headers & limits
 
@@ -1003,6 +1048,18 @@ reconnecting starts `Degraded`, and one handed a closed connection starts
 counts in its `SlowConsumers`, yours and another backend's included: the
 consume loop's subscription belongs to nats.go's jetstream package, so the
 driver cannot tell its own from another.
+
+A refusal for permissions makes health `Degraded` until the next reconnection
+too, on every client of the connection, whichever caused it. A refused look-up
+does not: a request to a subject that ends in `.STREAM.NAMES`, in
+`.STREAM.INFO.<stream>` for a stream other than the client's, or in
+`.CONSUMER.INFO.<stream>.<consumer>`, behind any API prefix or domain. The
+driver goes on without the answer, or the call that asked returns
+`CodeForbidden`, and nothing else on the connection fails. The subject alone
+decides, so health also leaves out a look-up of your own on a connection you
+handed over, which your error handler still gets, and a message refused on a
+topic whose subject ends like one, whose `Publish` still returns
+`CodeForbidden`.
 
 What this leaves on your connection:
 
@@ -1164,8 +1221,9 @@ custom dialler or a websocket URL is reached through `OpenWithClient`: build the
    redelivery after a lost link is unacceptable.
 5. **`Reject` is `ErrUnsupported` without `Config.DeadLetterTopic`**, and the
    delivery stays settleable. That is deliberate: the alternative destroys the
-   message. On a stream with interest retention it is `CodeNotFound` until a
-   consumer of the dead-letter topic exists.
+   message. Where the stream that captures the dead-letter subject has interest
+   retention, it is `CodeNotFound` until a consumer of the dead-letter topic
+   exists.
 6. **`Nack(NackDrop())` destroys the message.** It is `+TERM`, and nothing
    brings it back.
 7. **A per-message TTL and a scheduled publication depend on the STREAM, not on
@@ -1313,7 +1371,15 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestExtendAfterTheLeaseIsLostIsRefused` | the lease guard: no handler keeps working on a delivery someone else owns |
 | `TestExtendLongerThanAckWaitIsRefused` | an extension `+WPI` cannot grant is refused, and the amount the lease scheduler asks for is not |
 | `TestDeadLetterPublishFailureNeverTerminates` | the ORDER: a failed dead-letter publication settles nothing and the message is still redeliverable |
-| `TestADeadLetterCopyOnAnInterestStreamWaitsForItsConsumer` / `TestADeadLetterCopyListsConsumersOnlyUntilOneFiltersIt` | on a stream with interest retention, `Reject` and an undecodable message keep the original until a consumer of the dead-letter topic exists, `Reject` failing with a definite `NotFound`, and both are copied once one does; the consumer list stops at the first page with a match |
+| `TestADeadLetterCopyOnAnInterestStreamWaitsForItsConsumer` / `TestADeadLetterCopyListsConsumersOnlyUntilOneFiltersIt` | where the dead-letter subject is on a stream with interest retention, the bound one or another, `Reject` and an undecodable message keep the original until a consumer of the dead-letter topic exists, `Reject` failing with a definite `NotFound`, and both are copied once one does; the consumer list stops at the first page with a match |
+| `TestAnAccountThatMayNotLookStreamsUpStillDeadLetters` / `TestAnAccountThatMayNotLookStreamsUpHearsThatItsOwnHasNoConsumer` | an account refused the look-up of the dead-letter stream dead-letters without the check, and its health stays `Ready`; where the stream is the bound one, the check needs no look-up and is made |
+| `TestARefusedLookUpIsNotMadeAgainUntilAReconnection` / `TestHealthHearsNoRefusalOfALookUp` | three `Reject`s of an account that may not look the dead-letter stream up cost one refusal, and one more after a reconnection; health stays `Ready` after a refused look-up of anybody's on the connection, and not after a refusal about the client's own stream, of another request or of a message |
+| `TestOpenDoesNotAskWhichStreamTakesDeadLetters` / `TestADeadLetterCopyIsNotSentWhileTheServerCannotSayWhereItLands` | `Open` asks nothing about the dead-letter stream; a `Reject` whose look-up gets no answer, or finds the cluster without a leader or the stream offline, fails with a retryable error and settles nothing with most of its time left, and the next one asks again |
+| `TestADeadLetterCopyIsHeldToTheStreamThatTakesItNow` | a copy goes to the stream that has the dead-letter subject at that moment, one created, replaced or changed while the client is open included, and is held to that stream's consumers |
+| `TestADeadLetterCopyFollowsItsSubjectToAnotherStream` / `TestNoDeadLetterCopyIsLostWhileItsSubjectMoves` | a copy that lands on another stream than the one the driver checked is held to that stream's consumers too, whatever the retention of the old one, which stays up; under load no copy is lost over such a move, whether the new stream's consumer comes with it or later |
+| `TestADeadLetterCopyIsHeldToAStreamTheServerHasYetToList` / `TestTwoStreamsOfAnotherAccountAreWaitedForOnceEach` | a copy that lands on a stream the server does not know yet is held to that stream's consumers; one the server never knows, another account's, takes the copies unchecked, and the driver asks about it once for each after the first, whose wait keeps to a short lease, also where two such streams take the copies in turn |
+| `TestADeadLetterCopyWhoseStreamDoesNotAnswer` | what the driver asks about the dead-letter stream and gets no answer to is a definite failure before the copy and an ambiguous one after it, and `Close` ends the wait |
+| `TestADeadLetterCopyToAStreamThatTransformsSubjectsIsSent` / `TestADeadLetterCopyTheAccountMapsToAnotherSubjectIsSent` | a copy to a stream with a `SubjectTransform`, the bound one or another, is sent without the check, and so is one whose subject the account maps to another |
 | `TestADeadLetterCopyCarriesOnlyItsOwnReason` | a copy rejected again with no reason does not carry the earlier hop's `iqmq-dead-letter-reason` |
 | `TestRejectPublishesThenTerminates` | the successful route, its three reserved headers, and an original that does not come back |
 | `TestRejectWithoutADeadLetterDestinationIsRefused` | the refusal, with the delivery still settleable |

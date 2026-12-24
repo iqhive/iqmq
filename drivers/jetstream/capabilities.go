@@ -44,12 +44,8 @@ type streamFacts struct {
 	workQueue bool
 	// duplicates is the stream's Nats-Msg-Id de-duplication window.
 	duplicates time.Duration
-	// deadLetter is the subject Reject routes to, or empty. deadLetterHeard
-	// reports that the stream captures it and has interest retention, so a
-	// copy is stored only while a consumer filters it
-	// ([Backend.deadLetterHeard]).
-	deadLetter      string
-	deadLetterHeard bool
+	// deadLetter is the subject Reject routes to, or empty.
+	deadLetter string
 	// doubleAck reports that a positive settlement is a round trip.
 	doubleAck bool
 }
@@ -269,10 +265,8 @@ func capabilities(f streamFacts) (mq.Capabilities, error) {
 	if f.deadLetter == "" {
 		dlqNote += "No destination is configured on this client, so Reject reports ErrUnsupported and settles nothing"
 	} else {
-		dlqNote += "This client routes to " + f.deadLetter
-	}
-	if f.deadLetterHeard {
-		dlqNote += ". The stream has interest retention, which acknowledges a copy no consumer filters and stores nothing, so a copy goes out only while a consumer of the stream filters the dead-letter subject, and Reject reports NotFound and settles nothing while none does"
+		dlqNote += "This client routes to " + f.deadLetter +
+			". A stream with interest retention acknowledges a copy no consumer filters and stores nothing, so where one captures that subject a copy goes out only while a consumer of the stream filters it, and Reject reports NotFound and settles nothing while none does"
 	}
 	b.Conditional(mq.FeatureDeadLetter, mq.ScopeTopic, dlqNote)
 

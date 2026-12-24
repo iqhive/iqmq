@@ -1,6 +1,7 @@
 package natsunified_test
 
 import (
+	"errors"
 	"math/rand/v2"
 	"runtime"
 	"runtime/debug"
@@ -10,10 +11,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats-server/v2/server"
 	natsgo "github.com/nats-io/nats.go"
+	sjs "github.com/nats-io/nats.go/jetstream"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
+	"github.com/iqhive/iqmq/drivers/jetstream"
 	"github.com/iqhive/iqmq/drivers/natsunified"
 )
 
@@ -249,5 +253,116 @@ func TestClientsOfBothProfilesOpenedAndClosedAtRandomDoNotDeepenTheHandlers(t *t
 	if got := s.reconnect(); got > bare {
 		t.Fatalf("an event ran %d frames deep before any client was opened and %d after every client had closed, want no deeper",
 			bare, got)
+	}
+}
+
+// TestARefusedLookUpDegradesNeitherProfile has a JetStream client look up which
+// stream takes its dead-letter copy, where the account may not ask, on a
+// connection a Core client shares. The Reject works without the answer, and
+// both clients hear the refusal, in either order of opening. The Core client
+// stood Degraded for it until the next reconnection. A refusal of its own
+// publication still degrades it.
+func TestARefusedLookUpDegradesNeitherProfile(t *testing.T) {
+	if have, older := profileDriversBefore(t, "v1.1.7"); older {
+		t.Skipf("built with %s; health hears no refused look-up from v1.1.7", have)
+	}
+	srv, err := server.NewServer(&server.Options{
+		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),
+		Users: []*server.User{
+			{Username: "admin", Password: "p"},
+			{Username: "u", Password: "p", Permissions: &server.Permissions{
+				Publish: &server.SubjectPermission{Deny: []string{"$JS.API.STREAM.NAMES", "core.denied"}},
+			}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("server: %v", err)
+	}
+	go srv.Start()
+	t.Cleanup(func() { srv.Shutdown(); srv.WaitForShutdown() })
+	if !srv.ReadyForConnections(20 * time.Second) {
+		t.Fatal("the server did not become ready")
+	}
+	admin, err := natsgo.Connect(srv.ClientURL(), natsgo.UserInfo("admin", "p"))
+	if err != nil {
+		t.Fatalf("admin: %v", err)
+	}
+	t.Cleanup(admin.Close)
+	jsc, err := sjs.New(admin)
+	if err != nil {
+		t.Fatalf("jetstream context: %v", err)
+	}
+	for name, subject := range map[string]string{"WORK": "work", "DEAD": "dead"} {
+		if _, err := jsc.CreateStream(t.Context(), sjs.StreamConfig{Name: name, Subjects: []string{subject}}); err != nil {
+			t.Fatalf("creating the stream: %v", err)
+		}
+	}
+	core := natsunified.Config{Profile: natsunified.ProfileCore}
+	js := natsunified.Config{Profile: natsunified.ProfileJetStream, JetStream: jetstream.Config{Stream: "WORK", DeadLetterTopic: "dead"}}
+
+	for _, tc := range []struct {
+		name  string
+		order []natsunified.Config
+	}{
+		{"Core first", []natsunified.Config{core, js}},
+		{"JetStream first", []natsunified.Config{js, core}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The connection's own handler runs after the drivers', so they
+			// have dealt with what it passes on.
+			reported := make(chan error, 8)
+			nc, err := natsgo.Connect(srv.ClientURL(), natsgo.UserInfo("u", "p"),
+				natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, err error) { reported <- err }))
+			if err != nil {
+				t.Fatalf("dialling: %v", err)
+			}
+			t.Cleanup(nc.Close)
+			clients := map[natsunified.Profile]*mq.Client{}
+			for _, cfg := range tc.order {
+				c, err := natsunified.OpenWithClient(t.Context(), nc, driverkit.ClientBorrowed, cfg)
+				if err != nil {
+					t.Fatalf("OpenWithClient (%v): %v", cfg.Profile, err)
+				}
+				t.Cleanup(func() { _ = c.Close() })
+				clients[cfg.Profile] = c
+			}
+			refused := func(subject string) {
+				t.Helper()
+				select {
+				case err := <-reported:
+					if !errors.Is(err, natsgo.ErrPermissionViolation) || !strings.HasSuffix(err.Error(), "Publish to "+strconv.Quote(subject)) {
+						t.Fatalf("the connection reports %v, want a refusal of %s", err, subject)
+					}
+				case <-time.After(10 * time.Second):
+					t.Fatalf("the server has not refused %s within 10s", subject)
+				}
+			}
+
+			cons, err := clients[natsunified.ProfileJetStream].Consumer(t.Context(), mq.ConsumerConfig{Topic: "work", Subscription: "workers"})
+			if err != nil {
+				t.Fatalf("Consumer: %v", err)
+			}
+			t.Cleanup(func() { _ = cons.Close() })
+			if _, err := jsc.Publish(t.Context(), "work", []byte("poison")); err != nil {
+				t.Fatalf("publishing: %v", err)
+			}
+			d := receiveOne(t, cons, 10*time.Second)
+			if err := d.Reject(); err != nil {
+				t.Errorf("Reject without the look-up: %v", err)
+			}
+			refused("$JS.API.STREAM.NAMES")
+			for profile, c := range clients {
+				if h := c.Health(); h.State != mq.HealthReady {
+					t.Errorf("the %v client is %v (%v) after the refused look-up, want ready", profile, h.State, h.Err)
+				}
+			}
+			if err := clients[natsunified.ProfileCore].Publish(t.Context(), "core.denied", &mq.Message{Body: []byte("x")}); mq.CodeOf(err) != mq.CodeForbidden {
+				t.Errorf("Publish to a subject the user may not publish to = %v, want a Forbidden", err)
+			}
+			refused("core.denied")
+			if h := clients[natsunified.ProfileCore].Health(); h.State != mq.HealthDegraded {
+				t.Errorf("the Core client is %v after its own publication was refused, want degraded", h.State)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,8 +56,13 @@ type Backend struct {
 	// ConfirmNone publication to an unbound subject is a core publish with no
 	// reply, which the server drops without telling anybody.
 	streamSubjects []string
-	env            *driverkit.Envelope
-	clock          mq.Clock
+	// deadLetters is the stream dead-letter copies land in: the bound one
+	// when it captured the dead-letter subject at Open, and what the server
+	// has said since ([Backend.lookUpDeadLetters]). It is nil while the
+	// driver knows of none.
+	deadLetters atomic.Pointer[deadLetterStream]
+	env         *driverkit.Envelope
+	clock       mq.Clock
 	counters
 
 	// chain is the driver's handlers on a handed-over connection, which
@@ -124,6 +130,10 @@ type Backend struct {
 	// so cancelling them is how Close wakes them, and a refusal of a subject
 	// the request went to ends it too ([Backend.refuseWaits]).
 	waits map[*context.CancelCauseFunc]string
+	// refusedLookUps are the look-ups the server has refused, by the end of
+	// the subject, each with the connection's reconnection count at the time
+	// ([Backend.lookUp]).
+	refusedLookUps map[string]uint64
 }
 
 // init finishes construction once a connection exists: the JetStream context,
@@ -142,6 +152,7 @@ func (b *Backend) init(ctx context.Context, nc *natsgo.Conn, own driverkit.Owner
 	b.mu.Lock()
 	b.srcs, b.sinks = map[*source]struct{}{}, map[*sink]struct{}{}
 	b.waits = map[*context.CancelCauseFunc]string{}
+	b.refusedLookUps = map[string]uint64{}
 	b.mu.Unlock()
 
 	jsc, err := b.newJetStream(nc)
@@ -157,6 +168,9 @@ func (b *Backend) init(ctx context.Context, nc *natsgo.Conn, own driverkit.Owner
 	b.stream = stream
 	b.streamSubjects = append([]string(nil), info.Config.Subjects...)
 	b.facts = b.factsOf(nc, info)
+	if b.facts.deadLetter != "" && streamCaptures(b.streamSubjects, b.facts.deadLetter) {
+		b.deadLetters.Store(deadLettersOn(stream, b.facts.deadLetter))
+	}
 
 	caps, err := capabilities(b.facts)
 	if err != nil {
@@ -241,7 +255,6 @@ func (b *Backend) factsOf(nc *natsgo.Conn, info *js.StreamInfo) streamFacts {
 	if b.cfg.DeadLetterTopic != "" {
 		if sub, err := Subject(b.cfg.SubjectPrefix, b.cfg.DeadLetterTopic); err == nil {
 			f.deadLetter = sub
-			f.deadLetterHeard = f.interest && streamCaptures(info.Config.Subjects, sub)
 		}
 	}
 	// A schedule is only usable when the stream captures the subject the
@@ -447,73 +460,329 @@ func (b *Backend) apiPatterns(rest string) []string {
 // publication: SettlementUnknown for the first, and an ambiguous Closed for
 // the second (errDeadLetterUnknownAtCut alongside the native error).
 //
-// On a stream with interest retention the copy goes out only while a consumer
-// filters its subject ([Backend.deadLetterHeard]).
+// Where the copy lands on a stream with interest retention it goes out only
+// while a consumer filters its subject ([Backend.deadLetterHeard]). The PubAck
+// names the stream that took it, and that can be another than the one asked:
+// an operator gives the subject to a new stream and leaves the old one up, with
+// its consumer, until it has been read out. Such a copy is held to the new
+// stream ([Backend.deadLetterMoved]), and sent there again when that one needs
+// a consumer and has one, because the consumer can have come after the copy. A
+// copy too many is what the specification prefers to a loss.
 func (b *Backend) publishCopy(ctx context.Context, msg *natsgo.Msg) (sent bool, err error) {
 	// nats.go writes no request under a context that has already ended.
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	if b.facts.deadLetterHeard {
-		if err := b.deadLetterHeard(ctx, msg.Subject); err != nil {
-			return false, err
+	asked, err := b.deadLetterHeard(ctx, msg.Subject)
+	if err != nil {
+		if err == errClosedMidWait { //nolint:errorlint // identity, as apiRequest returns it
+			err = mq.ErrClosed
 		}
+		return false, err
 	}
+	took, sent, err := b.sendCopy(ctx, msg)
+	if err != nil || asked.blind || took == asked.name {
+		return sent, err
+	}
+	again, err := b.deadLetterMoved(ctx, took, msg.Subject)
+	switch {
+	case err == errNoDeadLetterConsumer: //nolint:errorlint // identity, as deadLetterMoved returns it
+		return false, err
+	case err == errClosedMidWait: //nolint:errorlint // identity, as apiRequest returns it
+		return true, errDeadLetterUnknownAtClose
+	case err != nil:
+		return true, fmt.Errorf("%w: %w", err, errDeadLetterMoved)
+	case again:
+		_, _, err = b.sendCopy(ctx, msg)
+	}
+	return true, err
+}
+
+// sendCopy is [Backend.publishCopy] without the check for a consumer. took is
+// the stream whose PubAck came.
+func (b *Backend) sendCopy(ctx context.Context, msg *natsgo.Msg) (took string, sent bool, err error) {
 	wctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	if !b.track(&stop, msg.Subject) {
-		return false, mq.ErrClosed
+		return "", false, mq.ErrClosed
 	}
 	defer b.untrack(&stop)
 	// nats.go refuses a request on a connection that has already closed
 	// before it writes anything, so that refusal stays definite.
 	closedBefore := b.nc.IsClosed()
 	before := b.nc.LastError()
-	if _, err = b.js.PublishMsg(wctx, msg); err == nil {
-		return true, nil
+	ack, err := b.js.PublishMsg(wctx, msg)
+	if err == nil {
+		return ack.Stream, true, nil
 	}
 	// A connection closed before the copy wrote nothing, whatever ended the
 	// wait since.
 	if closedBefore {
-		return false, err
+		return "", false, err
 	}
 	switch ended := b.endedBy(ctx, wctx, before, msg.Subject); {
 	case ended != nil && errors.Is(ended, natsgo.ErrPermissionViolation):
-		return false, ended
+		return "", false, ended
 	case ended != nil:
-		return true, errDeadLetterUnknownAtClose
+		return "", true, errDeadLetterUnknownAtClose
 	case errors.Is(err, natsgo.ErrDisconnected):
-		return true, errPublishUnknownAtReconnect
+		return "", true, errPublishUnknownAtReconnect
 	case errors.Is(err, natsgo.ErrConnectionClosed):
-		return true, fmt.Errorf("%w: %w", err, errDeadLetterUnknownAtCut)
+		return "", true, fmt.Errorf("%w: %w", err, errDeadLetterUnknownAtCut)
+	case errors.Is(err, js.ErrNoStreamResponse):
+		// The stream the driver knew is gone, and the one that comes next
+		// can need a consumer.
+		b.deadLetters.Store(nil)
+		return "", true, err
 	default:
-		return true, err
+		return "", true, err
 	}
 }
 
-// deadLetterHeard answers nil when a consumer of the bound stream filters
-// subject, and errNoDeadLetterConsumer when none does, from the stream's
-// consumers as the server lists them.
+// deadLetterStream is the stream that captures the dead-letter subject.
+type deadLetterStream struct {
+	// name is empty when no stream does, or none the server knows.
+	name string
+	// elsewhere are the streams that have taken a copy and that the server
+	// does not know: those of another account or domain.
+	elsewhere []string
+	// blind is set, and the rest is not, when the driver may not ask.
+	blind bool
+	// interest is the stream when it stores a copy only while a consumer
+	// filters the subject, and nil when a copy needs no consumer or the
+	// driver cannot tell.
+	interest js.Stream
+}
+
+// deadLettersOn is stream, as it was last read, as the one that captures
+// subject, the dead-letter subject.
+//
+// A stream with a SubjectTransform stores the copy under another subject, the
+// one its consumers filter, so there the driver cannot tell whether one hears
+// the copy. Nor can it on a stream that takes the copy without listing subject:
+// the account maps it to another there.
+func deadLettersOn(stream js.Stream, subject string) *deadLetterStream {
+	cfg := stream.CachedInfo().Config
+	dead := &deadLetterStream{name: cfg.Name}
+	if cfg.Retention == js.InterestPolicy && cfg.SubjectTransform == nil && streamCaptures(cfg.Subjects, subject) {
+		dead.interest = stream
+	}
+	return dead
+}
+
+// lookUpTimeout bounds the requests that find the stream a dead-letter copy
+// lands in. A request a cluster's leader leaves unanswered as it goes is never
+// answered, and the copy after it asks again, so the wait need not have all the
+// time the copy has.
+const lookUpTimeout = 2 * time.Second
+
+// lookUpDeadLetters asks the server for the stream that captures the
+// dead-letter subject, and keeps the answer for the copies after this one.
+//
+// Only the bound stream was ever looked at. A copy to another one with
+// interest retention and no consumer was acknowledged and stored nowhere, and
+// the original was then terminated.
+//
+// A copy asks, and not Open, which needs no more than the bound stream and has
+// no reason to wait for this answer or to fail without it. An error other than
+// a refusal ([Backend.lookUp]) is not kept: nothing it says holds for the next
+// copy.
+func (b *Backend) lookUpDeadLetters(ctx context.Context) (*deadLetterStream, error) {
+	ctx, cancel := context.WithTimeout(ctx, lookUpTimeout)
+	defer cancel()
+	var name string
+	err := b.lookUp(ctx, "STREAM.NAMES", func(ctx context.Context) (err error) {
+		name, err = b.js.StreamNameBySubject(ctx, b.facts.deadLetter)
+		return err
+	})
+	if err != nil {
+		return failedLookUp(err)
+	}
+	return b.readDeadLetters(ctx, name)
+}
+
+// readDeadLetters reads a stream the server named as the one that captures the
+// dead-letter subject, and keeps it for the copies after this one.
+//
+// A server that makes a stream has it take messages first and registers it last
+// (nats-server v2.15.2), so for a millisecond or two a stream that has sent a
+// PubAck is one the server does not know. The driver asks again, after twice the
+// wait each time, until the next wait is more than a quarter of the time ctx has
+// left. That is half a second in all, and less for a copy whose lease is short.
+// A stream the server still does not know is another account's or domain's, and
+// the copies after that ask once.
+func (b *Backend) readDeadLetters(ctx context.Context, name string) (*deadLetterStream, error) {
+	var known []string
+	if kept := b.deadLetters.Load(); kept != nil {
+		known = kept.elsewhere
+	}
+	elsewhere := slices.Contains(known, name)
+	var stream js.Stream
+	err := b.lookUp(ctx, "STREAM.INFO."+name, func(ctx context.Context) (err error) {
+		deadline, _ := ctx.Deadline()
+		for wait := time.Millisecond; ; wait *= 2 {
+			stream, err = b.js.Stream(ctx, name)
+			if elsewhere || !errors.Is(err, js.ErrStreamNotFound) || time.Until(deadline) < 4*wait {
+				return err
+			}
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	})
+	var found *deadLetterStream
+	switch {
+	case err == nil:
+		found = deadLettersOn(stream, b.facts.deadLetter)
+		found.elsewhere = known
+	case errors.Is(err, js.ErrStreamNotFound):
+		if !elsewhere {
+			known = append(slices.Clip(known), name)
+		}
+		found = &deadLetterStream{elsewhere: known}
+	default:
+		return failedLookUp(err)
+	}
+	b.deadLetters.Store(found)
+	return found, nil
+}
+
+// failedLookUp is what a look-up that failed says of the stream that captures
+// the dead-letter subject: there is none, or the driver may not ask. Any other
+// failure says nothing, and is returned.
+func failedLookUp(err error) (*deadLetterStream, error) {
+	switch {
+	case errors.Is(err, js.ErrStreamNotFound):
+		return &deadLetterStream{}, nil
+	case errors.Is(err, natsgo.ErrPermissionViolation), errors.Is(err, natsgo.ErrNoResponders):
+		return &deadLetterStream{blind: true}, nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return nil, fmt.Errorf("asking which stream captures the dead-letter subject: %w", err)
+	default:
+		return nil, err
+	}
+}
+
+// lookUp is [Backend.apiRequest] for a request whose answer the driver can go
+// without, to the subject that ends in rest. One the server has refused is not
+// made again until the connection has come back.
+//
+// Nothing is gained by asking again, and each refusal costs a line in the
+// server's log and a call of the caller's error handler. It also takes the
+// place of the connection's last error, where a refused publication of another
+// client on the connection is looked for.
+func (b *Backend) lookUp(ctx context.Context, rest string, call func(context.Context) error) error {
+	reconnects := b.nc.Stats().Reconnects
+	b.mu.Lock()
+	at, refused := b.refusedLookUps[rest]
+	b.mu.Unlock()
+	if refused && at == reconnects {
+		return natsgo.ErrPermissionViolation
+	}
+	err := b.apiRequest(ctx, b.apiPatterns(rest), call)
+	if errors.Is(err, natsgo.ErrPermissionViolation) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.refusedLookUps[rest] = reconnects
+	}
+	return err
+}
+
+// deadLetterHeard answers which stream a copy to the dead-letter subject was
+// checked against, one that needs no consumer to store it or has one. When the
+// stream needs one and the consumers the server lists hold none, the answer is
+// errNoDeadLetterConsumer.
 //
 // On a stream with interest retention the server stores a publication only
 // when a consumer filters its subject, and sends the PubAck either way. So
 // with no consumer of the dead-letter topic yet, the copy was acknowledged
 // and never stored, the original was terminated, and the message was in
-// neither place. The list is read before every copy, at the cost of a request
-// for every 256 consumers up to the first page that holds one of the subject.
-// It is not cached: a cached answer would let a consumer deleted after it lose
-// every copy until it expired, where now it loses at most the one in flight. A
-// consumer deleted between the list and the copy still loses the copy, and a
-// stream sourcing this one has interest the list does not show, so a copy it
-// would take is refused. A request the server refuses for permissions is a
-// definite CodeForbidden ([Backend.apiRequest]), and one Close ends answers
-// ErrClosed: nothing was sent either way.
-func (b *Backend) deadLetterHeard(ctx context.Context, subject string) error {
+// neither place.
+//
+// The stream is the one the driver last knew, the bound one as Open read it
+// included, for as long as a consumer there filters the subject. When the list
+// shows none, the stream can be gone and another can have the subject, or its
+// retention can have changed, so the driver looks it up again, once, before it
+// refuses the copy. A single server says that the stream is gone; a cluster
+// answers with an empty list. A stream that needed no consumer is not asked
+// about again, so the driver does not notice when its retention becomes
+// interest, or when one of the same name takes its place.
+//
+// An account that may not look streams up, or whose imports leave the request
+// out, goes on without the check, because the alternative is to refuse every
+// copy it makes. One whose dead-letter subject no stream captures goes on too:
+// a copy there fails by itself, or a stream that came since takes it. Any other
+// failure to look the stream up is the caller's.
+func (b *Backend) deadLetterHeard(ctx context.Context, subject string) (*deadLetterStream, error) {
+	kept := b.deadLetters.Load()
+	if kept != nil {
+		heard, err := b.hears(ctx, kept, subject)
+		switch {
+		case errors.Is(err, js.ErrStreamNotFound):
+			b.deadLetters.CompareAndSwap(kept, nil)
+			kept = nil
+		case heard || err != nil:
+			return kept, err
+		}
+	}
+	found, err := b.lookUpDeadLetters(ctx)
+	switch {
+	case kept != nil && (err != nil || found.blind || found.name == kept.name && found.interest != nil):
+		return nil, errNoDeadLetterConsumer
+	case err != nil:
+		return nil, err
+	}
+	heard, err := b.hears(ctx, found, subject)
+	if err == nil && !heard {
+		err = errNoDeadLetterConsumer
+	}
+	return found, err
+}
+
+// deadLetterMoved holds a copy to the stream that took it, when that is not the
+// one the copy was checked against, and has the driver know that stream from
+// here on. again reports that the stream needs a consumer to store a copy and
+// has one now. When it needs one and has none, the copy was not stored and the
+// answer is errNoDeadLetterConsumer. A stream the driver may not read, or that
+// another account or JetStream domain has, stays unchecked, as an account that
+// may not look streams up goes unchecked.
+func (b *Backend) deadLetterMoved(ctx context.Context, took, subject string) (again bool, err error) {
+	rctx, cancel := context.WithTimeout(ctx, lookUpTimeout)
+	defer cancel()
+	dead, err := b.readDeadLetters(rctx, took)
+	if err != nil || dead.interest == nil {
+		return false, err
+	}
+	heard, err := b.hears(ctx, dead, subject)
+	if err == nil && !heard {
+		err = errNoDeadLetterConsumer
+	}
+	return heard, err
+}
+
+// hears reports whether dead stores a copy to subject: it needs no consumer
+// for that, or lists one that filters the subject.
+//
+// The list is read before every copy, at the cost of a request for every 256
+// consumers up to the first page that holds one of the subject. It is not
+// cached: a cached answer would let a consumer deleted after it lose every
+// copy until it expired, where now it loses at most the one in flight. A
+// consumer deleted between the list and the copy still loses the copy. The
+// consumer through which another stream sources this one counts where the
+// server lists it, as 2.14.6 and 2.15.2 do. A request the server refuses for
+// permissions is a definite CodeForbidden, and one Close ends is
+// errClosedMidWait ([Backend.apiRequest]): nothing was sent either way.
+func (b *Backend) hears(ctx context.Context, dead *deadLetterStream, subject string) (bool, error) {
+	if dead.interest == nil {
+		return true, nil
+	}
 	heard := false
-	err := b.apiRequest(ctx, b.apiPatterns("CONSUMER.LIST."+b.cfg.Stream), func(ctx context.Context) error {
+	err := b.apiRequest(ctx, b.apiPatterns("CONSUMER.LIST."+dead.name), func(ctx context.Context) error {
 		lctx, stop := context.WithCancel(ctx)
 		defer stop()
-		l := b.stream.ListConsumers(lctx)
+		l := dead.interest.ListConsumers(lctx)
 		// Read to the end: nats.go's lister sends on a channel nobody else
 		// reads, and closes it when its last page is in or lctx has ended.
 		for info := range l.Info() {
@@ -528,15 +797,7 @@ func (b *Backend) deadLetterHeard(ctx context.Context, subject string) error {
 		}
 		return l.Err()
 	})
-	switch {
-	case err == errClosedMidWait: //nolint:errorlint // identity, as apiRequest returns it
-		return mq.ErrClosed
-	case err != nil:
-		return err
-	case !heard:
-		return errNoDeadLetterConsumer
-	}
-	return nil
+	return heard, err
 }
 
 // filtersSubject reports whether a consumer configured as c is handed a

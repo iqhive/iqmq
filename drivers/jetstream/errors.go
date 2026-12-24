@@ -42,6 +42,8 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(natsgo.ErrConnectionDraining), Code: mq.CodeClosed},
 		{Match: driverkit.MatchIs(natsgo.ErrNoServers, natsgo.ErrDisconnected, natsgo.ErrStaleConnection, natsgo.ErrConnectionReconnecting), Code: mq.CodeUnavailable, Retryable: true},
 		{Match: driverkit.MatchIs(js.ErrServerShutdown, js.ErrNoHeartbeat, js.ErrConsumerLeadershipChanged), Code: mq.CodeUnavailable, Retryable: true},
+		{Match: matchAPICode(jsErrCodeClusterNotAvail), Code: mq.CodeUnavailable, Retryable: true},
+		{Match: matchAPICode(jsErrCodeStreamOffline), Code: mq.CodeUnavailable, Retryable: true},
 		{Match: driverkit.MatchIs(natsgo.ErrSlowConsumer), Code: mq.CodeResourceExhausted, Retryable: true},
 		{Match: driverkit.MatchIs(natsgo.ErrMaxConnectionsExceeded, natsgo.ErrMaxAccountConnectionsExceeded, natsgo.ErrMaxSubscriptionsExceeded), Code: mq.CodeResourceExhausted, Retryable: true},
 		// A TLS client's refusal arrives as a failed handshake, so this
@@ -138,6 +140,19 @@ const jsErrCodeMsgTTLDisabled js.ErrorCode = 10166
 // from a server that reads the header differently. It has no sentinel either.
 const jsErrCodeMsgTTLInvalid js.ErrorCode = 10165
 
+// The API errors of an outage: the cluster has no leader to answer the
+// request, or every server that holds the stream is away. Both pass by
+// themselves; they were Unknown, which is not retryable. The client library
+// has no sentinels for them.
+//
+// The other ways the server says that a stream is offline
+// (JSStreamOfflineReasonErrF) are not here: they wait for an operator, one who
+// moves the server to a version that knows the stream's configuration.
+const (
+	jsErrCodeClusterNotAvail js.ErrorCode = 10008
+	jsErrCodeStreamOffline   js.ErrorCode = 10118
+)
+
 // The API errors the server refuses a consumer with when the stream's
 // work-queue retention will not take it: a second consumer with no filter, a
 // second whose filter overlaps another's, and one that does not start at the
@@ -198,16 +213,43 @@ func refusesSubscription(err error, pattern string) bool {
 	return refusedTo(err, refusedSubscription, pattern)
 }
 
+// refusesLookUp reports whether the permissions violation err is the server's
+// refusal of a request by which this driver looks a stream or a consumer up,
+// under any API prefix or domain. For the stream own, the client's, that is
+// not a look-up.
+//
+// The call that asked goes on without the answer or returns the refusal, so
+// for health it is no failure, and a Degraded for it would stay until the next
+// reconnection while everything the account does works. Every client on a
+// connection hears it, whichever asked, so the subject is what tells it, here
+// and in drivers/nats.
+func refusesLookUp(err error, own string) bool {
+	subject := refusedSubject(err, refusedPublication)
+	if strings.HasSuffix(subject, ".STREAM.NAMES") || strings.Contains(subject, ".CONSUMER.INFO.") {
+		return true
+	}
+	_, stream, asks := strings.Cut(subject, ".STREAM.INFO.")
+	return asks && stream != own
+}
+
 // refusedTo reports whether err, a permissions violation, ends with what,
 // then a quoted subject that pattern matches.
 func refusedTo(err error, what, pattern string) bool {
+	subject := refusedSubject(err, what)
+	return subject != "" && subjectMatches(pattern, subject)
+}
+
+// refusedSubject is the quoted subject err, a permissions violation, ends with
+// after what, and empty when it does not end so.
+func refusedSubject(err error, what string) string {
 	msg := err.Error()
 	i := strings.LastIndex(msg, what)
 	if i < 0 {
-		return false
+		return ""
 	}
-	subject, uerr := strconv.Unquote(msg[i+len(what):])
-	return uerr == nil && subjectMatches(pattern, subject)
+	// An error leaves the subject empty.
+	subject, _ := strconv.Unquote(msg[i+len(what):])
+	return subject
 }
 
 // refusedPublication is what the server's refusal of a publication says
@@ -359,7 +401,7 @@ var (
 	errNoDeadLetter = errcode.New(errcode.Unsupported,
 		"iqmq/jetstream: no dead-letter destination is configured, so Reject has nowhere to route the message; set Config.DeadLetterTopic")
 	errNoDeadLetterConsumer = errcode.New(errcode.NotFound,
-		"iqmq/jetstream: the stream has interest retention and no consumer filters the dead-letter subject, so the server would acknowledge the copy and store nothing; the original was not terminated (open a consumer of Config.DeadLetterTopic, see docs/drivers/jetstream.md)")
+		"iqmq/jetstream: the stream that captures the dead-letter subject has interest retention and no consumer that filters it, so the server would acknowledge the copy and store nothing; the original was not terminated (open a consumer of Config.DeadLetterTopic, see docs/drivers/jetstream.md)")
 	errNoDelayAndDeliverAt = errcode.New(errcode.InvalidArgument,
 		"iqmq/jetstream: Delay and DeliverAt name the same control twice")
 	errScheduleInPast = errcode.New(errcode.InvalidArgument,
@@ -387,7 +429,9 @@ var (
 	errClosedMidWait = errcode.New(errcode.Closed,
 		"iqmq/jetstream: the backend closed while waiting for the server")
 	errDeadLetterUnknownAtClose = errcode.New(errcode.SettlementUnknown,
-		"iqmq/jetstream: the backend closed while the dead-letter copy waited for its PubAck, so whether the dead-letter subject's stream holds it is unknown; the original was not terminated")
+		"iqmq/jetstream: the backend closed before the dead-letter copy was confirmed, so whether the dead-letter subject's stream holds it is unknown; the original was not terminated")
+	errDeadLetterMoved = errcode.New(errcode.SettlementUnknown,
+		"iqmq/jetstream: a stream the driver did not know took the dead-letter copy and could not be asked for a consumer, so whether it holds the copy is unknown; the original was not terminated")
 	errDeadLetterUnknownAtCut = errcode.New(errcode.SettlementUnknown,
 		"iqmq/jetstream: the connection closed while the dead-letter copy waited for its PubAck, so whether the dead-letter subject's stream holds it is unknown; the original was not terminated")
 )

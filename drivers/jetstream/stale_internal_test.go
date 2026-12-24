@@ -544,6 +544,7 @@ func TestDeadLetterThatOutlivesTheLeaseDoesNotTerminate(t *testing.T) {
 	ctx := context.Background()
 	src, clk := newClockedSource(t, 4)
 	src.b.facts.deadLetter = "scripted.dlq"
+	src.b.deadLetters.Store(&deadLetterStream{name: "scripted"})
 	slow := &slowPublisher{clk: clk, by: src.ackWait}
 	src.b.js = slow
 	msg := &scriptedMsg{}

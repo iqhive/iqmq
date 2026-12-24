@@ -159,6 +159,62 @@ func TestAPublicationThePermissionsRefuseIsForbidden(t *testing.T) {
 	})
 }
 
+// TestHealthHearsNoRefusalOfAJetStreamLookUp holds health to refusals of what
+// this client does. A JetStream client on the same connection looks streams and
+// consumers up, goes on without the answer where the account may not ask, or
+// returns the refusal, and nats.go reports it to every client on the
+// connection. This one stood Degraded for it until the next reconnection, with
+// nothing of its own refused.
+func TestHealthHearsNoRefusalOfAJetStreamLookUp(t *testing.T) {
+	srv := permissionedServer(t)
+	for _, tc := range []struct {
+		subject  string
+		degrades bool
+	}{
+		{subject: "$JS.API.STREAM.NAMES"},
+		{subject: "$JS.API.STREAM.INFO.ORDERS"},
+		{subject: "$JS.hub.API.STREAM.INFO.ORDERS"},
+		{subject: "imported.api.CONSUMER.INFO.ORDERS.workers"},
+		{subject: "$JS.API.CONSUMER.CREATE.ORDERS.workers", degrades: true},
+		{subject: "denied.orders", degrades: true},
+	} {
+		t.Run(tc.subject, func(t *testing.T) {
+			// The connection's own handler runs after the driver's, so the
+			// driver has dealt with what it passes on.
+			reported := make(chan error, 1)
+			nc, err := natsgo.Connect(srv.ClientURL(), natsgo.UserInfo("u", "p"),
+				natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, err error) { reported <- err }))
+			if err != nil {
+				t.Fatalf("dialling: %v", err)
+			}
+			t.Cleanup(nc.Close)
+			c, err := nq.OpenWithClient(t.Context(), nc, driverkit.ClientBorrowed, nq.Config{})
+			if err != nil {
+				t.Fatalf("OpenWithClient: %v", err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			if err := nc.Publish(tc.subject, nil); err != nil {
+				t.Fatalf("publishing: %v", err)
+			}
+			select {
+			case err := <-reported:
+				if !errors.Is(err, natsgo.ErrPermissionViolation) {
+					t.Fatalf("the connection reports %v, want a refusal", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the server has not refused the publication within 10s")
+			}
+			want := mq.HealthReady
+			if tc.degrades {
+				want = mq.HealthDegraded
+			}
+			if h := c.Health(); h.State != want {
+				t.Errorf("health is %v (%v) after a refusal of %s, want %v", h.State, h.Err, tc.subject, want)
+			}
+		})
+	}
+}
+
 // subscribeOnlyOptions is a server whose one user may publish anywhere and
 // subscribe only to the subjects in sub.
 func subscribeOnlyOptions(sub ...string) *server.Options {

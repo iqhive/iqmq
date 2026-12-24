@@ -42,6 +42,9 @@ func (b *Backend) onAsyncError(_ *natsgo.Conn, sub *natsgo.Subscription, err err
 	if errors.Is(err, natsgo.ErrPermissionViolation) {
 		b.refuseWaits(err)
 		b.refuseAsync(err)
+		if refusesLookUp(err, b.cfg.Stream) {
+			return
+		}
 	}
 	if errors.Is(err, natsgo.ErrMaxSubscriptionsExceeded) {
 		b.countRefusal()

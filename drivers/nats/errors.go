@@ -125,10 +125,11 @@ func (b *Backend) failWritten(topic string, err error) error {
 // has returned has already seen it, on any connection, dialled or handed
 // over. It holds one error, so any asynchronous error arriving after the
 // refusal and before the PONG hides it (a refusal of another subject, a
-// refused subscription, a slow consumer), and health still reports it. The
-// refusal names the subject, not the message: where permission depends on
-// more than the subject (response permissions, a reload), a publication the
-// server took can be reported refused because another one to the subject was.
+// refused subscription, a slow consumer), and health still reports it, other
+// than for a subject that reads as a look-up ([refusesLookUp]). The refusal
+// names the subject, not the message: where permission depends on more than the
+// subject (response permissions, a reload), a publication the server took can be
+// reported refused because another one to the subject was.
 func (b *Backend) refusal(before error, subject, reply string) error {
 	now := b.nc.LastError()
 	if !errors.Is(now, natsgo.ErrPermissionViolation) || now == before { //nolint:errorlint // identity is what says the refusal is new
@@ -145,6 +146,21 @@ func (b *Backend) refusal(before error, subject, reply string) error {
 // refusal of a publication to subject, in the server's own words.
 func refuses(err error, subject string) bool {
 	return strings.HasSuffix(err.Error(), "Publish to "+strconv.Quote(subject))
+}
+
+// refusesLookUp reports whether the permissions violation err is the server's
+// refusal of a request by which drivers/jetstream looks a stream or a consumer
+// up, under any API prefix or domain.
+//
+// Every client on a connection hears such a refusal, and this one asks nothing
+// of the kind. The JetStream client that asked goes on without the answer or
+// returns the refusal, so a Degraded here would stay until the next
+// reconnection for nothing that fails.
+func refusesLookUp(err error) bool {
+	_, quoted, _ := strings.Cut(err.Error(), "Publish to ")
+	// An error leaves the subject empty.
+	subject, _ := strconv.Unquote(quoted)
+	return strings.HasSuffix(subject, ".STREAM.NAMES") || strings.Contains(subject, ".STREAM.INFO.") || strings.Contains(subject, ".CONSUMER.INFO.")
 }
 
 // tooManyTokens reports whether err is the server's refusal of a

@@ -206,6 +206,7 @@ func TestOnlyTheCallbacksThatCanHaveBeenAheadOfAMessageCountAgainstItsLease(t *t
 	src.meta = metaAdaptive
 	src.b.env = scriptedEnvelope(t)
 	src.b.facts.deadLetter = "scripted.dlq"
+	src.b.deadLetters.Store(&deadLetterStream{name: "scripted"})
 	src.b.js = &slowPublisher{clk: clk, by: src.ackWait * 6 / 10}
 	start := clk.Now()
 	src.onMessage(undecodableMsg(1))
@@ -513,6 +514,7 @@ func TestTheDeadLetterCopyOfAnUndecodableMessageKeepsToItsLease(t *testing.T) {
 	src.meta = metaAdaptive
 	src.b.env = scriptedEnvelope(t)
 	src.b.facts.deadLetter = "scripted.dlq"
+	src.b.deadLetters.Store(&deadLetterStream{name: "scripted"})
 	slow := &slowPublisher{clk: clk, by: src.ackWait / 2}
 	src.b.js = slow
 
@@ -561,6 +563,7 @@ func TestTheDeadLetterCopyOfAnUndecodableMessageWaitsNoLongerThanItsLease(t *tes
 		src.meta = metaAdaptive
 		src.b.env = scriptedEnvelope(t)
 		src.b.facts.deadLetter = "scripted.dlq"
+		src.b.deadLetters.Store(&deadLetterStream{name: "scripted"})
 		src.b.js = stalledPublisher{}
 		if src.ackWait >= src.b.cfg.PublishTimeout {
 			t.Fatalf("the lease %v is not shorter than PublishTimeout %v, so this test cannot tell them apart", src.ackWait, src.b.cfg.PublishTimeout)

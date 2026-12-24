@@ -190,6 +190,84 @@ func TestAPublicationThePermissionsRefuseIsForbidden(t *testing.T) {
 	})
 }
 
+// dialHearing dials addr as the user "u", with an error handler that passes on
+// what the connection reports. It runs after a driver's, so the driver has
+// dealt with what comes out of the channel.
+func dialHearing(t *testing.T, addr string) (*natsgo.Conn, <-chan error) {
+	t.Helper()
+	reported := make(chan error, 64)
+	nc, err := natsgo.Connect(addr, natsgo.UserInfo("u", "p"), natsgo.ReconnectWait(10*time.Millisecond),
+		natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, err error) { reported <- err }))
+	if err != nil {
+		t.Fatalf("dialling: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	return nc, reported
+}
+
+// TestHealthHearsNoRefusalOfALookUp holds health to refusals the client cannot
+// go on without. Every client on a connection hears a refusal, whoever caused
+// it, and one of a request that looks a stream or a consumer up left them all
+// Degraded until the next reconnection, while the call that asked had its
+// answer and everything else worked. The subject tells such a request, behind
+// any API prefix or domain. A refusal of a request about the client's own
+// stream, of any other request and of a message still degrades.
+func TestHealthHearsNoRefusalOfALookUp(t *testing.T) {
+	for _, tc := range []struct {
+		subject  string
+		degrades bool
+	}{
+		{subject: "$JS.API.STREAM.NAMES"},
+		{subject: "$JS.API.STREAM.INFO.OTHER"},
+		{subject: "$JS.API.CONSUMER.INFO.WORK.workers"},
+		{subject: "$JS.hub.API.STREAM.NAMES"},
+		{subject: "imported.api.CONSUMER.INFO.OTHER.workers"},
+		{subject: "imported.api.STREAM.INFO.WORK", degrades: true},
+		{subject: "$JS.API.CONSUMER.CREATE.WORK.workers", degrades: true},
+		{subject: "work.denied", degrades: true},
+	} {
+		t.Run(tc.subject, func(t *testing.T) {
+			addr := denyingServer(t, tc.subject)
+			admin, err := natsgo.Connect(addr, natsgo.UserInfo("admin", "p"))
+			if err != nil {
+				t.Fatalf("admin: %v", err)
+			}
+			t.Cleanup(admin.Close)
+			jsc, err := sjs.New(admin)
+			if err != nil {
+				t.Fatalf("jetstream context: %v", err)
+			}
+			if _, err := jsc.CreateStream(t.Context(), sjs.StreamConfig{Name: "WORK", Subjects: []string{"work.>"}}); err != nil {
+				t.Fatalf("creating the stream: %v", err)
+			}
+			nc, reported := dialHearing(t, addr)
+			c, err := nq.OpenWithClient(t.Context(), nc, driverkit.ClientBorrowed, nq.Config{Stream: "WORK"})
+			if err != nil {
+				t.Fatalf("OpenWithClient: %v (code %v)", err, mq.CodeOf(err))
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			if err := nc.Publish(tc.subject, nil); err != nil {
+				t.Fatalf("publishing: %v", err)
+			}
+			select {
+			case err := <-reported:
+				if !errors.Is(err, natsgo.ErrPermissionViolation) {
+					t.Fatalf("the connection reports %v, want a refusal", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the server has not refused the publication within 10s")
+			}
+			want := mq.HealthReady
+			if tc.degrades {
+				want = mq.HealthDegraded
+			}
+			if h := c.Health(); h.State != want {
+				t.Errorf("health is %v (%v) after a refusal of %s, want %v", h.State, h.Err, tc.subject, want)
+			}
+		})
+	}
+}
+
 // TestARefusalOfTheTopicDoesNotFailAScheduledBatch holds that a scheduled
 // PublishBatch is not answered by a refusal of its topic's subject. Its
 // messages go to schedule subjects of their own, which the user may publish

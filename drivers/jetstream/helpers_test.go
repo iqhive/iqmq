@@ -30,6 +30,12 @@ import (
 // test compiled in.
 func freshServer(tb testing.TB) string {
 	tb.Helper()
+	return embeddedServer(tb).ClientURL()
+}
+
+// embeddedServer is freshServer for a test that also has to set the server up.
+func embeddedServer(tb testing.TB) *server.Server {
+	tb.Helper()
 	dir, err := os.MkdirTemp("", "iqmq-js-*")
 	if err != nil {
 		tb.Fatalf("store dir: %v", err)
@@ -51,7 +57,7 @@ func freshServer(tb testing.TB) string {
 		srv.WaitForShutdown()
 		_ = os.RemoveAll(dir)
 	})
-	return srv.ClientURL()
+	return srv
 }
 
 // streamSeq names a fresh stream and topic per call, so nothing in one test

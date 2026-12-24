@@ -318,6 +318,7 @@ facade rather than about either driver:
 | `TestFacadeNamesAStreamItDoesNotCreate` | `CodeNotFound`, the stream named, and the stream still absent afterwards |
 | `TestOpenWithClientServesBothProfilesOnOneConnection` | one borrowed `*nats.Conn`, two profiles, and the connection still usable afterwards |
 | `TestClientsOfBothProfilesDoNotDeepenTheConnectionsHandlers` / `TestReplacingClientsOfBothProfilesDoesNotDeepenTheConnectionsHandlers` / `TestClientsOfBothProfilesOpenedAndClosedAtRandomDoNotDeepenTheHandlers` | clients of both profiles opened, replaced and closed in any order on one connection leave an event no deeper than one set of each driver's handlers, and as deep as before any opened once they have all closed |
+| `TestARefusedLookUpDegradesNeitherProfile` | a `Reject` whose look-up of the dead-letter stream the server refuses works, and leaves the JetStream client and a Core client on the same connection `Ready`, whichever opened first; the Core client's own refused publication still degrades it |
 | `TestSharedConfigurationFields` | the 19/2/22 configuration partition, recomputed by reflection |
 | `TestConformanceHarnessOpensThroughTheFacade` | the conformance run really goes through the facade's `Open` and not the driver's |
 | `TestInfoAndNativeAfterClose` | the kit's `client/info-and-native` scenario, which the kit cannot run here (below) |
