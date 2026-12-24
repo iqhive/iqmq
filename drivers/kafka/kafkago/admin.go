@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"math"
 	"slices"
@@ -166,6 +167,12 @@ func (a *admin) ListTopics(ctx context.Context) iter.Seq2[string, error] {
 // and the subscription does not exist. A run that did not see the topic used
 // to return nil having committed nothing, so everything published until the
 // subscription's first consumer opened was skipped.
+//
+// A run whose commit a live group refuses did the same, and one consumer of
+// the same name on another topic makes the group live. It is CodeConflict and
+// not retryable: nothing was committed, and nothing will be while that consumer
+// is connected ([errLiveGroup] says what to do instead). A subscription that
+// has its positions already is ensured whoever is connected.
 func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec) error {
 	name, err := Topic(a.b.cfg.TopicPrefix, spec.Topic)
 	if err != nil {
@@ -185,8 +192,22 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 		return a.fail(spec.Topic, err)
 	}
 	path := &healthPath{}
-	_, err = a.b.ensureGroupPosition(rctx, path, name, spec.Name, mq.StartLatest())
-	a.b.subscriptionFailed(spec.Name, path)
+	start, err := a.b.ensureGroupPosition(rctx, path, name, spec.Name, mq.StartLatest())
+	if errors.Is(start.refused, kgo.UnknownMemberId) {
+		// Looked at again: a consumer that opened meanwhile, in another
+		// process that is starting as well, committed the positions before it
+		// joined.
+		start, err = a.b.ensureGroupPosition(rctx, path, name, spec.Name, mq.StartLatest())
+	}
+	switch {
+	case errors.Is(start.refused, kgo.UnknownMemberId):
+		// The caller is told, so the health is not.
+		a.b.recovered(path)
+		return a.failSub(spec.Topic, spec.Name, fmt.Errorf("%w: %w", errLiveGroup, start.refused))
+	case start.refused != nil:
+		a.b.failed(path, a.b.errs.Map(mq.OpOpen, spec.Topic, spec.Name, start.refused))
+	}
+	a.b.subscriptionFailed(subscription{topic: name, group: spec.Name}, path)
 	return err
 }
 
@@ -223,7 +244,7 @@ func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error
 		if err := a.deleteTopicOffsets(rctx, topic, sub, name, positions[name]); err != nil {
 			return err
 		}
-		a.b.subscriptionWorks(sub) // deleted: its start position is nobody's concern
+		a.b.subscriptionWorks(subscription{topic: name, group: sub}) // deleted: its start position is nobody's concern
 		return nil
 	}
 	resp, err := a.b.cl.DeleteGroups(rctx, &kgo.DeleteGroupsRequest{GroupIDs: []string{sub}})
@@ -233,7 +254,7 @@ func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error
 	if gerr := resp.Errors[sub]; gerr != nil && !errors.Is(gerr, kgo.GroupIdNotFound) {
 		return a.failSub(topic, sub, gerr)
 	}
-	a.b.subscriptionWorks(sub) // deleted: its start position is nobody's concern
+	a.b.subscriptionWorks(subscription{topic: name, group: sub}) // deleted: its start position is nobody's concern
 	return nil
 }
 
@@ -725,6 +746,17 @@ func (b *Backend) commitForGroup(ctx context.Context, group, name string, commit
 	return err
 }
 
+// groupStart is what [Backend.ensureGroupPosition] found of a subscription's
+// start position.
+type groupStart struct {
+	// offsets is the position resolved for each partition the group was not
+	// found to have one on, whether or not it has been committed.
+	offsets []kgo.OffsetCommit
+	// refused is why the group's coordinator did not take the commit of
+	// them, and nil when it did or there was nothing to commit.
+	refused error
+}
+
 // ensureGroupPosition commits the resolved start position for every partition
 // of the topic that the group has no committed offset for.
 //
@@ -741,16 +773,18 @@ func (b *Backend) commitForGroup(ctx context.Context, group, name string, commit
 // group configuration at all and this commit is the only place it can be
 // honoured.
 //
-// It is deliberately soft about failure. Committing on behalf of a group is
-// only possible while the group has no live member, and the coordinator
-// refuses it otherwise. A cluster whose ACLs forbid the commit is reported
-// through health and still works.
+// A commit the coordinator refuses is handed back with the positions, and is
+// the caller's to judge. Committing on behalf of a group is only possible
+// while the group has no live member, so EnsureSubscription, which has none to
+// commit with, is refused, and a consumer that opens commits its start itself
+// once it is a member ([source.owed]). A cluster whose ACLs forbid the commit
+// still works, with the failure in health.
 //
-// What it returns is the position it RESOLVED for each partition the group had
-// no committed offset for, whether or not the commit landed, and the source
-// starts there when the commit did not (see [source.readPartition]). A refused
-// commit used to be taken to mean "the group is live, so it already has a
-// position", which does not follow: a Kafka group spans topics and a portable
+// The positions it returns are those it RESOLVED for the partitions the group
+// had no committed offset for, whether or not the commit landed, and the
+// source starts there when the commit did not (see [source.readPartition]). A
+// refused commit used to be taken to mean "the group is live, so it already has
+// a position", which does not follow: a Kafka group spans topics and a portable
 // subscription does not, so the same subscription name on a second topic joins
 // a live group that has never committed anything for that topic. The partition
 // then started at LastOffset resolved at ASSIGNMENT, skipping everything
@@ -772,16 +806,16 @@ func (b *Backend) commitForGroup(ctx context.Context, group, name string, commit
 // It used to say nothing. It is not asked again, so that a consumer of a
 // topic that does not exist yet still opens at once; [admin.EnsureTopic] is
 // what waits for a topic it created to be held.
-func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, name, group string, start mq.StartPosition) ([]kgo.OffsetCommit, error) {
+func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, name, group string, start mq.StartPosition) (groupStart, error) {
 	parts, err := b.partitionsOf(ctx, name)
 	if err != nil {
-		return nil, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, err)
+		return groupStart{}, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, err)
 	}
 	if len(parts) == 0 {
 		// There is nothing to resolve a start position against, and the
 		// group's own StartOffset covers the case when it appears.
 		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, kgo.UnknownTopicOrPartition))
-		return nil, nil
+		return groupStart{}, nil
 	}
 	// One read of every partition's start comes first, asked once and
 	// reported nowhere. The group's read can wait out the whole bound for a
@@ -821,8 +855,8 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 	}
 	if len(want) == 0 {
 		b.recovered(path)
-		b.subscriptionWorks(group)
-		return nil, nil
+		b.subscriptionWorks(subscription{topic: name, group: group})
+		return groupStart{}, nil
 	}
 	starts, rerr := b.startOffsets(ctx, name, want, start, early)
 	if unread != nil {
@@ -838,21 +872,16 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 		}
 	}
 	if len(commits) == 0 {
-		return starts, nil
+		return groupStart{offsets: starts}, nil
 	}
 	if cerr := b.commitForGroup(ctx, group, name, commits); cerr != nil {
-		// A live group refuses the commit. The subscription still starts
-		// where it was asked to, because the caller keeps the resolved
-		// position; what is lost is the DURABILITY of that position until
-		// the member first commits.
-		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, cerr))
-		return starts, nil
+		return groupStart{offsets: starts, refused: cerr}, nil
 	}
 	if rerr == nil && unread == nil {
 		b.recovered(path)
-		b.subscriptionWorks(group)
+		b.subscriptionWorks(subscription{topic: name, group: group})
 	}
-	return starts, nil
+	return groupStart{offsets: starts}, nil
 }
 
 // startOffsets resolves the start position into one offset per partition.

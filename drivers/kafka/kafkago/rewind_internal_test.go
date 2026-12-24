@@ -1,11 +1,14 @@
 package kafkago
 
 import (
+	"maps"
 	"sync"
 	"testing"
 	"time"
 
 	kgo "github.com/segmentio/kafka-go"
+	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kmsg"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit/offset"
@@ -67,7 +70,7 @@ func TestABoundaryReadBeforeARewindIsNotCommitted(t *testing.T) {
 	s.cond = sync.NewCond(&s.mu)
 
 	// The commit loop's first half: the boundary is 5, and not yet sent.
-	offsets, parts := s.pendingCommits(nil)
+	offsets := s.pendingCommits(nil)
 	if got := offsets["t"][0]; got != 5 {
 		t.Fatalf("the boundary read is %d, want 5", got)
 	}
@@ -80,10 +83,58 @@ func TestABoundaryReadBeforeARewindIsNotCommitted(t *testing.T) {
 				sent = true
 			}
 		}()
-		_ = s.commit(&kgo.Generation{}, offsets, parts)
+		_ = s.commit(&kgo.Generation{}, offsets)
 		return false
 	}()
 	if sent {
 		t.Fatal("the old log's boundary was sent after the rewind")
+	}
+}
+
+// TestACommitAnsweredAfterARewindIsOfTheOldLog: the reader can leave the log a
+// commit is of while the commit is on its way. Its answer says nothing of the
+// new log, whose start is still owed. Taken for it, the group's position stayed
+// at the old log's offset, and the partition's next owner skipped the new log's
+// records below it.
+func TestACommitAnsweredAfterARewindIsOfTheOldLog(t *testing.T) {
+	t.Parallel()
+	const topic = "in-flight"
+	cl, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+	group, err := kgo.NewConsumerGroup(kgo.ConsumerGroupConfig{ID: "g", Brokers: cl.ListenAddrs(), Topics: []string{topic}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = group.Close() }()
+	gen, err := group.Next(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, err := offset.New(offset.MapScan, offset.Config{Base: 5, Window: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &partState{partition: 0, tr: tr, firstAt: map[int64]time.Time{}}
+	s := &source{
+		b: &Backend{errs: newErrorMapper()}, topic: topic, groupID: "g", gens: 1,
+		parts: map[int]*partState{0: p}, order: []*partState{p},
+		startAt: map[int]int64{0: 5}, owed: map[int]int64{0: 5},
+	}
+	s.cond = sync.NewCond(&s.mu)
+	cl.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
+		s.rewind(0, 0)
+		return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers
+	})
+	if err := s.commit(gen, s.pendingCommits(nil)); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if at := cl.GroupInfo("g").Commits[topic][0].Offset; at != 5 {
+		t.Fatalf("the commit left the group at offset %d, want the old log's, 5, so the test proves nothing", at)
+	}
+	if got, want := s.pendingCommits(nil)[topic], map[int]int64{0: 0}; !maps.Equal(got, want) {
+		t.Errorf("left to commit after the answer: %v, want the new log's start, %v", got, want)
 	}
 }

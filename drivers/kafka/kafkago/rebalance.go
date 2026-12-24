@@ -107,6 +107,7 @@ func (s *source) run() {
 // runGeneration owns one consumer group generation from end to end.
 func (s *source) runGeneration(ctx context.Context, gen *kgo.Generation) {
 	assigned := s.beginGeneration(ctx, gen)
+	s.commitStarts(ctx)
 	var wg sync.WaitGroup
 	for _, a := range gen.Assignments[s.topic] {
 		wg.Add(1)
@@ -124,8 +125,13 @@ func (s *source) runGeneration(ctx context.Context, gen *kgo.Generation) {
 //
 // It creates no tracker: a partition's tracking window is based at the offset
 // of its first record, which is the only number that is certainly the offset
-// the broker is delivering from. An assignment with no records to follow it
-// has nothing to commit and nothing to lose.
+// the broker is delivering from.
+//
+// A partition assigned with no committed position is one whose start this
+// source owes the group ([source.owed]). kafka-go read the position after the
+// group assigned the partition, and from then on only its owner can commit it,
+// so a position that is there is never moved. What an earlier generation
+// owed is dropped: the partition is another member's now, or is here again.
 func (s *source) beginGeneration(ctx context.Context, gen *kgo.Generation) map[int]bool {
 	assigned := make(map[int]bool, len(gen.Assignments[s.topic]))
 	s.mu.Lock()
@@ -133,8 +139,15 @@ func (s *source) beginGeneration(ctx context.Context, gen *kgo.Generation) map[i
 	s.gens++
 	s.ending = false
 	first := s.gens == 1
+	s.owed = map[int]int64{}
 	for _, a := range gen.Assignments[s.topic] {
 		assigned[a.ID] = true
+		if a.Offset < 0 {
+			s.owed[a.ID] = a.Offset
+			if at, has := s.startAt[a.ID]; has {
+				s.owed[a.ID] = at
+			}
+		}
 		if p := s.parts[a.ID]; p != nil {
 			// The partition is back. Its state is kept so that its generation
 			// keeps rising, and the re-base happens when the first record
@@ -166,13 +179,14 @@ func (s *source) endGeneration(gen *kgo.Generation, assigned map[int]bool, reade
 	settled := s.waitInflight(assigned)
 
 	// (4) Commit the safe boundary, synchronously and through the ENDING
-	// generation. A refusal here is the lost case: the coordinator has already
-	// given the partitions away, so the records completed since the last
-	// commit are redelivered. The boundary is read in the same locked section
-	// that ends the wait's acceptance of settlements ([source.lastBoundary]).
-	offsets, parts := s.lastBoundary(assigned)
+	// generation, with every start still owed. A refusal here is the lost
+	// case: the coordinator has already given the partitions away, so the
+	// records completed since the last commit are redelivered. The boundary is
+	// read in the same locked section that ends the wait's acceptance of
+	// settlements ([source.lastBoundary]).
+	offsets := s.lastBoundary(assigned)
 	if len(offsets) > 0 {
-		if err := s.commit(gen, offsets, parts); err != nil {
+		if err := s.commit(gen, offsets); err != nil {
 			s.b.lost.Add(uint64(len(offsets[s.topic])))
 			s.b.failed(&s.commitPath, err)
 		}
@@ -219,14 +233,14 @@ func (s *source) endGeneration(gen *kgo.Generation, assigned map[int]bool, reade
 // owner as well. From here such a settlement reports ErrLeaseLost, which is
 // what it is. [source.complete] asks again under the lock it completes under,
 // because a settlement resolved before this ran may complete after it.
-func (s *source) lastBoundary(assigned map[int]bool) (map[string]map[int]int64, []*partState) {
+func (s *source) lastBoundary(assigned map[int]bool) map[string]map[int]int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	offsets, parts := s.pendingCommitsLocked(assigned)
+	offsets := s.pendingCommitsLocked(assigned)
 	for _, p := range s.order {
 		p.draining = false
 	}
-	return offsets, parts
+	return offsets
 }
 
 // stopDispatch is step (1) of the sequence. Nothing more is handed out, and
@@ -295,6 +309,7 @@ func (s *source) readPartition(ctx context.Context, a kgo.PartitionAssignment) {
 	s.mu.Lock()
 	gen := s.gens
 	rewinds := s.rewinds[a.ID]
+	start, has := s.startAt[a.ID]
 	s.mu.Unlock()
 	// The assignment's offset is a committed position, or kafka-go's
 	// FirstOffset/LastOffset sentinel when the group has none. The sentinel is
@@ -308,12 +323,16 @@ func (s *source) readPartition(ctx context.Context, a kgo.PartitionAssignment) {
 	// topic is enough -- and LastOffset resolved now, at assignment, skips
 	// whatever the caller published since Consumer returned.
 	want := a.Offset
-	if at, has := s.startAt[a.ID]; has && want < 0 {
-		want = at
+	if has && want < 0 {
+		want = start
 	}
 	off, ok := s.resolveOffset(ctx, path, a.ID, want)
 	if !ok {
 		return
+	}
+	if want < 0 {
+		s.startResolved(a.ID, off)
+		s.commitStarts(ctx)
 	}
 	for ctx.Err() == nil {
 		if !s.waitBacklogRoom(ctx, a.ID) {
@@ -433,6 +452,10 @@ func (s *source) rewind(partition int, off int64) uint64 {
 		s.rewinds = map[int]uint64{}
 	}
 	s.rewinds[partition]++
+	if _, owed := s.owed[partition]; owed {
+		// The start was an offset of the old log.
+		s.startAt[partition], s.owed[partition] = off, off
+	}
 	if p := s.parts[partition]; p != nil {
 		p.tr.Reset(off)
 		p.backlog, p.held = nil, nil

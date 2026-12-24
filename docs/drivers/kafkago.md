@@ -93,6 +93,9 @@ driver reads a group through its committed offsets alone, so a group of the
 consumer protocol (KIP-848) has its depth, and is purged and deleted, as a
 classic one is. A partition whose committed offset the broker could not read is
 that error from `Stats`; it used to count as a partition with no position.
+A group is live while a consumer of its name is connected on any topic, and
+Kafka takes a position for a live group from its members alone, which is what
+`EnsureSubscription` and the start positions below have to work with.
 
 `Admin.ListTopics` on a context that has already ended yields the context's
 error. kafka-go's transport answers from its cached metadata without asking
@@ -139,6 +142,16 @@ subscription is a position on its topic, and there is none to commit. So an
 before it fails. It used to return nil having committed nothing, so
 everything published until the subscription's first consumer opened was
 skipped.
+
+`Admin.EnsureSubscription` commits from outside the group, so it cannot make a
+subscription while a consumer of the same name is connected on another topic.
+That is `CodeConflict` and not retryable, and nothing is committed: use another
+subscription name for the topic, or make the call while no consumer of the name
+is connected. A subscription that has a position on every partition is ensured
+whoever is connected, and one whose topic has gained partitions since is
+refused until its own consumer has them assigned or has gone. It used to return
+nil having committed nothing, so what was published before the subscription's
+first consumer opened was skipped.
 
 ## Publish path & confirmation boundary
 
@@ -327,8 +340,8 @@ and a delivery handed out from the old log reports `ErrLeaseLost` when it is
 settled, because its offset now names a record of the new log.
 
 **Start positions** are read and committed when the consumer opens, as on the
-franz-go driver, and the commit is also the only way a start by time or by
-sequence reaches this client: kafka-go's group start offset is `FirstOffset`
+franz-go driver. The position read then is also the only way a start by time or
+by sequence reaches this client: kafka-go's group start offset is `FirstOffset`
 or `LastOffset` and nothing else. The reads are asked again while the broker
 answers that it cannot say yet (a partition with no leader, right after the
 topic is created or during a leader election, or a request lost on its way) or
@@ -341,23 +354,45 @@ reported through health and the consumer still opens, so an open takes the
 whole bound when the group has no position for a partition that stays without
 a leader. The start position is read once before the group's committed
 positions as well, so a failed read of those, a coordinator still loading when
-the bound ends among them, does not leave it unread: it is kept for the
-partitions that turn out to have no position, and not committed. An answer that
-carries an error for one partition's committed position is asked for once more,
-and one that still carries it is treated the same way for that partition alone,
-and reported through health. It used to be read as no
-position, so the consumer opened `Ready` and the start position was committed
-over the group's own. A partition whose start position could not be read, or whose topic the client's metadata
-did not hold when the consumer opened, starts at the group's start offset when
-its reader starts, which is `LastOffset` for every start but `StartEarliest`:
-a record published between the open and that moment is not delivered to it,
-and a start by time or by sequence is lost for it. Both are reported through
-health; a topic the metadata did not hold used to be passed over without a
-word. These reads used to give up at the first failure, and the open had no
-bound of its own under a context with no deadline. A sequence of 2^63 or
-more, beyond the range of a Kafka offset, is beyond the end of the log; it
-used to turn negative and resolve to the start, so the whole log was
-delivered.
+the bound ends among them, does not leave it unread: the consumer keeps it, and
+commits it once it has been assigned the partitions, for those that turn out to
+have no position. An answer that carries an error for one partition's committed
+position is asked for once more, and one that still carries it is treated the
+same way for that partition alone, and reported through health. It used to be
+read as no position, so the consumer opened `Ready` and the start position was
+committed over the group's own. A partition whose start position could not be
+read, or whose topic the client's metadata did not hold when the consumer
+opened, starts at the group's start offset when its reader starts, which is
+`LastOffset` for every start but `StartEarliest`: a record published between
+the open and that moment is not delivered to it, and a start by time or by
+sequence is lost for it. Both are reported through health; a topic the metadata
+did not hold used to be passed over without a word. These reads used to give up
+at the first failure, and the open had no bound of its own under a context with
+no deadline. A sequence of 2^63 or more, beyond the range of a Kafka offset, is
+beyond the end of the log; it used to turn negative and resolve to the start,
+so the whole log was delivered.
+
+The coordinator refuses the open's commit while another consumer of the same
+subscription name is connected, on this topic or another. The consumer still
+opens, reports the refusal through health and commits its start position itself
+once the group has assigned it the partition, before it hands out a record of
+it. A commit that fails there is made again with every later one, the last of a
+revoke and of a `Close` among them. A start position never moves a partition the
+group has a position on. A consumer that closes before the group has assigned it
+any partition leaves no position, and neither does one that dies between its
+assignment and its commit. The next consumer of the name then starts at its own
+start position, and with `StartLatest` skips what was published in between. The
+assignment waits until the group's other consumers have sent their next
+heartbeat (`Config.HeartbeatInterval`, 3 s by default) and have given their
+partitions up. When several consumers of the name open before the group has
+assigned the topic's partitions, a partition starts where the first consumer to
+be assigned it was asked to start, as of that consumer's own open: with
+`StartLatest`, a record published after one open and before the other can be
+skipped. A subscription name of its own for each topic, or
+`Admin.EnsureSubscription` before any consumer of the name connects, avoids
+both. Nobody used to commit the start, so a record still unsettled when its
+partition moved to another consumer, and everything published while the
+subscription had no consumer, was skipped by the next one.
 
 A generation is the assignment. The driver starts **one** function per
 generation through `Generation.Start` — not one per partition — because
@@ -651,12 +686,15 @@ dial loop. So the events this driver reports are the ones it drives itself:
     - a failed commit, a revoke that ran out of `RevokeWait`, or a start
       position the consumer could not read, or whose commit the group
       refused, when it opened, its topic not held by the client's metadata
-      among them, until its next commit round commits or finds nothing to
-      commit;
+      among them, until the group has assigned it its partitions and a commit
+      round has committed, or found nothing to commit, with no start position
+      left to commit;
     - a start position `EnsureSubscription` could not commit, until that
       subscription works (its next clean `EnsureSubscription`, a consumer of
       it opening with a clean start position, or a commit by any consumer of
-      it) or is deleted;
+      it) or is deleted. A commit the same subscription name makes on another
+      topic clears nothing here. The refusal of a live group is its caller's
+      error and is not reported;
     - a refused record, until that publisher's next successful publication
       (a `PublishBatch` with one message accepted is one) or its `Close`; a
       refusal that arrives after the `Close`, which does not flush, clears

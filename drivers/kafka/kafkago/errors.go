@@ -121,6 +121,8 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		// A topic EnsureTopic created, or found, that the client's metadata
 		// does not hold yet: asking again once it does succeeds.
 		{Match: driverkit.MatchIs(errTopicNotVisible), Code: mq.CodeUnavailable, Retryable: true},
+		// Matched before the broker's own answer, which it wraps.
+		{Match: driverkit.MatchIs(errLiveGroup), Code: mq.CodeConflict},
 	}
 	return &driverkit.ErrorMapper{
 		Driver: DriverName,
@@ -342,6 +344,9 @@ var (
 		"iqmq/kafkago: the DSN names a variant kind that no family has")
 	errTopicNotVisible = errcode.New(errcode.Unavailable,
 		"iqmq/kafkago: the topic exists but the client's metadata does not hold it yet, so it cannot be used yet")
+	errLiveGroup = errcode.New(errcode.Conflict,
+		"iqmq/kafkago: the subscription's start position was not saved: a consumer of this subscription name is connected, on this topic or another, and Kafka then takes no position from outside the group; "+
+			"use another subscription name for this topic, or call EnsureSubscription while no consumer of the name is connected")
 	errNoPosition = errcode.New(errcode.NotFound,
 		"iqmq/kafkago: the subscription has no position on the topic: no consumer of it has opened and EnsureSubscription has not made it")
 )

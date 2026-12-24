@@ -461,9 +461,10 @@ func groupBalancers(cfg Config) []kgo.GroupBalancer {
 //
 // kafka-go offers exactly two — FirstOffset and LastOffset — so a start
 // position by TIME or by SEQUENCE cannot be expressed here at all. That is
-// what [Backend.ensureGroupPosition] is for: the resolved offset is COMMITTED
-// for the group before the group is joined, so this value is only ever the
-// fallback for a topic that did not exist yet.
+// what [Backend.ensureGroupPosition] is for: the offset it resolves before the
+// group is joined is committed for the group, or kept by the source, so this
+// value is only ever the fallback for a partition it could not resolve one
+// for.
 func startOffset(start mq.StartPosition) int64 {
 	switch start.Kind() {
 	case mq.StartKindEarliest:

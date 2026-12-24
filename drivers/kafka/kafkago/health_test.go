@@ -395,6 +395,72 @@ func TestHealthIsReadyOnceTheSubscriptionWorksAfterASoftEnsureFailure(t *testing
 	waitFor(t, 5*time.Second, "Ready once the subscription's consumer has worked", func() bool { return b.Health().State == mq.HealthReady })
 }
 
+// TestHealthStaysDegradedWhileAStartALiveGroupRefusedIsNotCommitted: a
+// consumer that joins a live group commits its own start, and until that lands
+// the subscription has no position. The first commit round with nothing to
+// send cleared the failure, so the health read Ready while everything the
+// subscription was owed after its consumer closed was still to lose. A commit
+// the same name makes on another topic says nothing of this one.
+func TestHealthStaysDegradedWhileAStartALiveGroupRefusedIsNotCommitted(t *testing.T) {
+	t.Parallel()
+	const sub = "g-health-start"
+	orders, payments := newTopic("orders"), newTopic("payments")
+	cl := cluster(t, 1, []string{orders, payments})
+	c, b := openPair(t, cl)
+	refusal := refuseMemberCommits(cl, payments)
+	other := liveOn(t, c, orders, sub)
+	consumerOn(t, c, payments, sub)
+	waitFor(t, 5*time.Second, "the member's commits of its start", func() bool { return refusal.Hits() >= 2 })
+
+	publish(t, c, orders, &mq.Message{Body: []byte("two")})
+	if err := receiveOne(t, other, 10*time.Second).Ack(); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	waitFor(t, 5*time.Second, "the other topic's commit", func() bool { return positionOf(cl, sub, orders, 0) == 2 })
+	tried := refusal.Hits()
+	waitFor(t, 5*time.Second, "another refused commit of the start", func() bool { return refusal.Hits() > tried+1 })
+	if h := b.Health(); h.State != mq.HealthDegraded {
+		t.Errorf("Health while the subscription's start is not committed = %v (%v), want Degraded", h.State, h.Err)
+	}
+
+	refusal.Remove()
+	waitFor(t, 5*time.Second, "Ready once the start is committed", func() bool { return b.Health().State == mq.HealthReady })
+	if at := positionOf(cl, sub, payments, 0); at != 0 {
+		t.Errorf("the group's position once the health is Ready = %d, want its start, 0", at)
+	}
+}
+
+// TestHealthKeepsASoftEnsureFailureThroughAnotherTopicsCommit: a consumer
+// group spans topics and a subscription does not, so a commit the same name
+// makes on another topic is no sign that this subscription has a position. It
+// cleared the failure, and the health read Ready while the subscription's
+// records were still being skipped.
+func TestHealthKeepsASoftEnsureFailureThroughAnotherTopicsCommit(t *testing.T) {
+	t.Parallel()
+	const sub = "g-health-ensure-shared"
+	orders, payments := newTopic("orders"), newTopic("payments")
+	cl := cluster(t, 1, []string{orders, payments})
+	c, b := openPair(t, cl)
+	admin, err := c.Admin()
+	if err != nil {
+		t.Fatalf("Admin: %v", err)
+	}
+	refusal := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Topic: payments, Err: kerr.UnknownServerError})
+	if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: payments, Name: sub}); err != nil {
+		t.Fatalf("EnsureSubscription: %v", err)
+	}
+	if refusal.Hits() == 0 || b.Health().State != mq.HealthDegraded {
+		t.Fatalf("Health after a refused start position = %v (%d commits refused), want Degraded", b.Health().State, refusal.Hits())
+	}
+	liveOn(t, c, orders, sub)
+	waitFor(t, 5*time.Second, "the other topic's commit", func() bool { return positionOf(cl, sub, orders, 0) == 1 })
+	if h := b.Health(); h.State != mq.HealthDegraded {
+		t.Errorf("Health after the same name committed on another topic = %v, want Degraded still", h.State)
+	}
+	consumerOn(t, c, payments, sub)
+	waitFor(t, 5*time.Second, "Ready once the subscription's own consumer has committed its start", func() bool { return b.Health().State == mq.HealthReady })
+}
+
 // TestHealthIsReadyAfterAClosedPublishersLateRefusal: Close does not flush,
 // so a ConfirmNone record buffered before its publisher closed can be
 // refused after, once Close has cleared the publisher's path. The refusal set

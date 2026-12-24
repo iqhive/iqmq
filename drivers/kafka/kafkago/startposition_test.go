@@ -397,6 +397,9 @@ func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
 				unread.Add(1)
 				return offsetUnread(req, topic), nil, true
 			})
+			// The member is held until the health has been read: it commits the
+			// other partition's start itself, which clears the failure.
+			release := holdAssignment(t, cl)
 			tc.open(t, c, topic)
 			opened.Store(true)
 			if unread.Load() == 0 {
@@ -405,6 +408,7 @@ func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
 			if h := b.Health(); h.State != tc.health {
 				t.Errorf("health after the open = %v (%v), want %v", h.State, h.Err, tc.health)
 			}
+			release()
 			if err := c.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}

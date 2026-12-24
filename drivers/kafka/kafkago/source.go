@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -168,11 +169,23 @@ type source struct {
 	rewinds map[int]uint64
 	// stopped is the reason Fetch refuses, set by a stop-the-consumer nack.
 	stopped error
-	// startAt is the start position resolved when the subscription was
-	// opened, per partition the group had no committed offset for. It is
-	// written before the group exists and only read afterwards, by
-	// readPartition.
+	// startAt is where this source starts each partition the group has no
+	// position on: what the open resolved, or, for a partition the open could
+	// not read, what its first reader did ([source.startResolved]).
 	startAt map[int]int64
+	// owed are the starts this source has yet to commit: one for every
+	// partition assigned to it that the group has no position on, until a
+	// commit of the partition lands. A start its reader has still to resolve
+	// is negative.
+	//
+	// The open commits the start of a subscription no consumer is connected
+	// to. A live group refuses that, and the start stays owed: this source
+	// commits it as a member of the group, before a record of the partition is
+	// handed out, and again with every later commit, the last one of the
+	// generation among them. Owed by nobody, a record still unsettled when its
+	// partition moved, and everything published while the subscription had no
+	// consumer, was skipped by the next one, which resolved its own start.
+	owed map[int]int64
 
 	// commitMu serialises the commits, which the ticker, a caller's
 	// Backend.Commit and the end of a generation all make.
@@ -204,26 +217,29 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	// before the first record is consumed: the resolved start position is
 	// committed for every partition that has none, so a subscription that was
 	// opened and closed without consuming anything still remembers where it
-	// was. It is also the ONLY way a start position by time or by sequence can
-	// be honoured at all on this client, because kafka-go's group start offset
-	// is FirstOffset or LastOffset and nothing else.
+	// was. A live group refuses that commit, and the source then makes it
+	// itself as a member ([source.owed]). The resolved position is also the
+	// ONLY way a start by time or by sequence can be honoured at all on this
+	// client, because kafka-go's group start offset is FirstOffset or
+	// LastOffset and nothing else.
 	//
 	// It is bounded as an Admin call is: its wait for a coordinator that is
 	// not ready yet, and its reads of a start position the broker cannot list
 	// yet, run until their context ends, so under the caller's own context
 	// with no deadline they could hold the open for ever.
 	rctx, release := b.bound(ctx)
-	resolved, err := b.ensureGroupPosition(rctx, &s.commitPath, topic, cfg.Subscription, cfg.Start.Resolve())
+	start, err := b.ensureGroupPosition(rctx, &s.commitPath, topic, cfg.Subscription, cfg.Start.Resolve())
 	release()
 	if err != nil {
 		s.cancel()
 		return nil, err
 	}
-	for _, c := range resolved {
-		if s.startAt == nil {
-			s.startAt = make(map[int]int64, len(resolved))
-		}
+	s.startAt = make(map[int]int64, len(start.offsets))
+	for _, c := range start.offsets {
 		s.startAt[c.Partition] = c.Offset
+	}
+	if start.refused != nil {
+		b.failed(&s.commitPath, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, start.refused))
 	}
 	gcfg := kgo.ConsumerGroupConfig{
 		ID:                     cfg.Subscription,
@@ -853,66 +869,91 @@ func (s *source) commitLoop() {
 	}
 }
 
-// commitNow commits every partition whose watermark has advanced, and waits
-// for the answer.
+// commitNow commits every partition whose watermark has advanced and every
+// start this source owes, and waits for the answer.
 //
 // A source with no live generation commits nothing, and that is not a
 // shortcoming to work around: kafka-go's OffsetCommit carries the generation
 // and the member id, so an offset committed between generations would be
 // refused by the coordinator — or, worse, accepted for a generation this
 // member no longer holds.
+//
+// With nothing to commit the source's commits are working, unless a start is
+// still owed or no generation has begun: a failure on the path is then the
+// open's, and it stands until a member of the group has the partitions.
 func (s *source) commitNow(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	gen := s.cur
+	offsets := s.pendingCommitsLocked(nil)
+	settled := s.gens > 0 && len(s.owed) == 0
 	s.mu.Unlock()
-	if gen == nil {
-		s.b.recovered(&s.commitPath)
+	if gen == nil || len(offsets) == 0 {
+		if settled {
+			s.b.recovered(&s.commitPath)
+		}
 		return nil
 	}
-	offsets, parts := s.pendingCommits(nil)
-	if len(offsets) == 0 {
-		s.b.recovered(&s.commitPath)
-		return nil
+	return s.commit(gen, offsets)
+}
+
+// commitStarts commits the starts this source owes, before a record of their
+// partitions is handed out. A commit that fails is reported, and the starts
+// stay owed.
+func (s *source) commitStarts(ctx context.Context) {
+	s.mu.Lock()
+	owing := len(s.owed) > 0
+	s.mu.Unlock()
+	if !owing {
+		return
 	}
-	return s.commit(gen, offsets, parts)
+	if err := s.commitNow(ctx); err != nil && ctx.Err() == nil {
+		s.b.failed(&s.commitPath, err)
+	}
+}
+
+// startResolved keeps the start a partition's reader has resolved, so that it
+// is committed, and so that a later generation starts the partition there
+// again if no commit of it has landed.
+func (s *source) startResolved(partition int, off int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.startAt[partition] = off
+	s.owed[partition] = off
 }
 
 // pendingCommits collects the offsets a commit would carry. With only non-nil
 // it collects just those partitions, which is what the end of a generation
 // needs.
-func (s *source) pendingCommits(only map[int]bool) (map[string]map[int]int64, []*partState) {
+func (s *source) pendingCommits(only map[int]bool) map[string]map[int]int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pendingCommitsLocked(only)
 }
 
-// pendingCommitsLocked is pendingCommits with s.mu held.
-func (s *source) pendingCommitsLocked(only map[int]bool) (map[string]map[int]int64, []*partState) {
-	var (
-		offsets map[string]map[int]int64
-		parts   []*partState
-	)
+// pendingCommitsLocked is pendingCommits with s.mu held. A partition's
+// watermark stands in for the start it owes once it has passed it.
+func (s *source) pendingCommitsLocked(only map[int]bool) map[string]map[int]int64 {
+	pending := map[int]int64{}
+	for p, at := range s.owed {
+		if at >= 0 && (only == nil || only[p]) {
+			pending[p] = at
+		}
+	}
 	for _, p := range s.order {
 		if !p.dirty || (only != nil && !only[p.partition]) {
 			continue
 		}
-		wm := p.tr.Watermark()
-		if wm <= p.committed {
-			continue
+		if wm := p.tr.Watermark(); wm > p.committed {
+			pending[p.partition] = wm
 		}
-		if offsets == nil {
-			offsets = map[string]map[int]int64{}
-		}
-		if offsets[s.topic] == nil {
-			offsets[s.topic] = map[int]int64{}
-		}
-		offsets[s.topic][p.partition] = wm
-		parts = append(parts, p)
 	}
-	return offsets, parts
+	if len(pending) == 0 {
+		return nil
+	}
+	return map[string]map[int]int64{s.topic: pending}
 }
 
 // commit performs one synchronous offset commit and records what it carried.
@@ -921,10 +962,14 @@ func (s *source) pendingCommitsLocked(only map[int]bool) (map[string]map[int]int
 // the coordinator connection's own timeout, which is
 // [Config.RequestTimeout]. So a caller's deadline does not shorten a commit
 // here, which is recorded in the maintenance notes.
-func (s *source) commit(gen *kgo.Generation, offsets map[string]map[int]int64, parts []*partState) error {
+func (s *source) commit(gen *kgo.Generation, offsets map[string]map[int]int64) error {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
-	if offsets, parts = s.stillAhead(offsets, parts); len(parts) == 0 {
+	s.mu.Lock()
+	s.keepAheadLocked(offsets[s.topic])
+	rewinds := maps.Clone(s.rewinds)
+	s.mu.Unlock()
+	if len(offsets[s.topic]) == 0 {
 		return nil
 	}
 	err := gen.CommitOffsets(offsets)
@@ -935,23 +980,33 @@ func (s *source) commit(gen *kgo.Generation, offsets map[string]map[int]int64, p
 		return s.b.errs.Map(mq.OpAck, TopicOf(s.prefix, s.topic), s.groupID, err)
 	}
 	s.b.commits.Add(1)
-	s.b.recovered(&s.commitPath)
-	s.b.subscriptionWorks(s.groupID)
 	s.mu.Lock()
-	for _, p := range parts {
-		if o, ok := offsets[s.topic][p.partition]; ok {
+	for id, o := range offsets[s.topic] {
+		if s.rewinds[id] != rewinds[id] {
+			// The reader left the log this offset is of while the commit was
+			// on its way ([source.rewind]), so the partition still has the
+			// new log's to commit.
+			continue
+		}
+		delete(s.owed, id)
+		if p := s.parts[id]; p != nil && o > p.committed {
 			p.committed = o
 			p.dirty = p.tr.Watermark() > o
 		}
 	}
+	owing := len(s.owed) > 0
 	s.mu.Unlock()
+	if !owing {
+		s.b.recovered(&s.commitPath)
+	}
+	s.b.subscriptionWorks(subscription{topic: s.topic, group: s.groupID})
 	return nil
 }
 
-// stillAhead leaves in a commit only the partitions whose boundary, read
-// before the commit was sent, would still move the group forward, and runs
-// with commitMu held so that no other commit lands between the check and the
-// send.
+// keepAheadLocked leaves in a commit only the partitions whose boundary, read
+// before the commit was sent, would still move the group forward, and the
+// starts still owed. It runs with commitMu held as well as s.mu, so that no
+// other commit lands between the check and the send.
 //
 // The boundary is read and then sent, and the commit loop, Backend.Commit and
 // the end of a generation each do both. A boundary at or below the one last
@@ -960,21 +1015,14 @@ func (s *source) commit(gen *kgo.Generation, offsets map[string]map[int]int64, p
 // watermark was read before the reader re-based the tracker below it, at the
 // start of a log that no longer held its position ([source.rewind]): it is an
 // offset of the old log, and committed it would have the next reader skip the
-// new log's records below it.
-func (s *source) stillAhead(offsets map[string]map[int]int64, parts []*partState) (map[string]map[int]int64, []*partState) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kept := make([]*partState, 0, len(parts))
-	for _, p := range parts {
-		o, ok := offsets[s.topic][p.partition]
-		if !ok {
-			continue
+// new log's records below it. A start is held to the same rule by being owed:
+// a commit that landed since has taken it, and a rewind has replaced it.
+func (s *source) keepAheadLocked(pending map[int]int64) {
+	maps.DeleteFunc(pending, func(id int, o int64) bool {
+		if at, has := s.owed[id]; has && at == o {
+			return false
 		}
-		if o <= p.committed || o > p.tr.Watermark() {
-			delete(offsets[s.topic], p.partition)
-			continue
-		}
-		kept = append(kept, p)
-	}
-	return offsets, kept
+		p := s.parts[id]
+		return p == nil || o <= p.committed || o > p.tr.Watermark()
+	})
 }

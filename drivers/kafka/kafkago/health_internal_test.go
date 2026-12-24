@@ -223,3 +223,34 @@ func TestEnsureSubscriptionKeepsAPathOnlyWhileTheSubscriptionFails(t *testing.T)
 		t.Errorf("%d subscription paths are kept once the failing subscription works, want 0", k)
 	}
 }
+
+// TestAQuietCommitRoundLeavesAnUnsavedStartInHealth: a commit round with
+// nothing to send clears a failure, because the source's commits work, unless a
+// start is still to be saved. A start its reader has yet to resolve is nothing
+// to send either, and before the first generation the failure is the open's.
+func TestAQuietCommitRoundLeavesAnUnsavedStartInHealth(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gens uint64
+		owed map[int]int64
+		want mq.HealthState
+	}{
+		{"before the first generation", 0, nil, mq.HealthDegraded},
+		{"with a start its reader has yet to resolve", 1, map[int]int64{0: kgo.LastOffset}, mq.HealthDegraded},
+		{"with every start saved", 1, nil, mq.HealthReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &Backend{errs: newErrorMapper()}
+			b.health = driverkit.NewHealth(b.onHealth)
+			b.opened()
+			s := &source{b: b, topic: "t", gens: tc.gens, owed: tc.owed, cur: &kgo.Generation{}}
+			b.failed(&s.commitPath, errors.New("the start was refused"))
+			if err := s.commitNow(t.Context()); err != nil {
+				t.Fatalf("a commit round with nothing to send = %v, want nil", err)
+			}
+			if h := b.health.Snapshot(); h.State != tc.want {
+				t.Errorf("Health after the round = %v (%v), want %v", h.State, h.Err, tc.want)
+			}
+		})
+	}
+}

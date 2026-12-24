@@ -392,8 +392,8 @@ type Config struct {
 
 	// CommitInterval is how often the driver commits the watermark its
 	// trackers have advanced to. Zero means DefaultCommitInterval; a
-	// negative value means the driver commits only when a generation ends,
-	// at Close and when [Backend.Commit] is called.
+	// negative value means the driver commits what was acknowledged only
+	// when a generation ends, at Close and when [Backend.Commit] is called.
 	CommitInterval time.Duration
 	// RevokeWait bounds the wait for in-flight deliveries when a generation
 	// ends. Zero means DefaultRevokeWait.

@@ -76,7 +76,7 @@ func TestEndingGenerationSettlesInflight(t *testing.T) {
 	if !<-settled {
 		t.Errorf("the wait ran out after %v: it did not see the settlement", time.Since(start))
 	}
-	offsets, _ := s.pendingCommits(assigned)
+	offsets := s.pendingCommits(assigned)
 	if got := offsets["t"][0]; got != 11 {
 		t.Errorf("the safe boundary to commit = %d, want 11", got)
 	}
@@ -106,7 +106,7 @@ func TestACompletionAfterTheLastBoundaryIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve during the generation's wait = %v, want nil", err)
 	}
-	if offsets, _ := s.lastBoundary(assigned); len(offsets) != 0 {
+	if offsets := s.lastBoundary(assigned); len(offsets) != 0 {
 		t.Fatalf("the boundary read before the completion is %v, want nothing to commit", offsets)
 	}
 	if err := s.complete(resolved, d); !errors.Is(err, mq.ErrLeaseLost) {
