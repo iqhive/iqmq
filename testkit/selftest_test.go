@@ -857,7 +857,7 @@ func TestADivergenceRendersAsUnrefutedRatherThanRefuted(t *testing.T) {
 // break every other failure in the suite: the memory driver stays Ready while
 // an injected fault fails the scenario, and the note must say nothing about
 // health. Appending "driver health is ready" to a wrong-body failure would be
-// noise on every one of the suite's 157 scenarios.
+// noise on every one of the suite's 158 scenarios.
 //
 // The Degraded branch is covered at the unit level by TestHealthNote, because
 // degrading a driver's health from here would need a new `Faults` field and the

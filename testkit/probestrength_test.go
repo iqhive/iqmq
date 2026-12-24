@@ -174,6 +174,19 @@ func replayedStart(kinds ...mq.StartKind) func(mq.SourceConfig) (mq.SourceConfig
 	}
 }
 
+// movedStart opens a consumer that starts at one of the times moves names on a
+// subscription of its own, which begins there. That is what a consumer reads
+// from a driver that seeks its subscription at every open: nothing unread from
+// before the time, and everything acknowledged since.
+func movedStart(moves func(at time.Time) bool) func(mq.SourceConfig) (mq.SourceConfig, error) {
+	return func(cfg mq.SourceConfig) (mq.SourceConfig, error) {
+		if start := cfg.Start.Resolve(); start.Kind() == mq.StartKindTime && moves(start.Time()) {
+			cfg.Subscription += "-" + strconv.FormatInt(start.Time().UnixNano(), 10)
+		}
+		return cfg, nil
+	}
+}
+
 // orderedPerKeyOnly regroups a fetched batch by key, keeping each key's own
 // order: a driver that orders per key and not across keys.
 func orderedPerKeyOnly(batch []mq.DriverDelivery) {
@@ -628,6 +641,26 @@ func TestAProbeFailsTheDefectItIsNamedFor(t *testing.T) {
 				return &rewired{Backend: b, source: reordered}, err
 			},
 			wants: "which is a replay and not a seek",
+		},
+		{
+			name:     "a start time that discards the backlog of a subscription already there",
+			scenario: "start/reopen-keeps-position",
+			open: func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				return &rewired{Backend: b, open: movedStart(func(time.Time) bool { return true })}, err
+			},
+			wants: "unread-1 and unread-2 never arrived",
+		},
+		{
+			// Only the open at a time before everything moves the
+			// subscription, so its backlog is not what gives it away.
+			name:     "a start time that replays a subscription already there",
+			scenario: "start/reopen-keeps-position",
+			open: func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				return &rewired{Backend: b, open: movedStart(func(at time.Time) bool { return at.Before(time.Now()) })}, err
+			},
+			wants: "acknowledged: read-1 was delivered again",
 		},
 		{
 			name:     "a TTL that expires every message at once",

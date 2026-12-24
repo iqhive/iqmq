@@ -1695,6 +1695,13 @@ func metadataAndLeaseScenarios() []Scenario {
 			},
 		},
 		{
+			Name:    "start/reopen-keeps-position",
+			Feature: mq.FeatureSeekByTime, Has: true, Positive: true,
+			Gate:  claims(mq.FeatureSeekByTime),
+			Shape: func(n *Need) { n.Retain = true },
+			Run:   reopenedAtATime,
+		},
+		{
 			Name:    "dlq/failed-publish-never-acks",
 			Feature: mq.FeatureDeadLetter, Has: true, Positive: true,
 			// The scenario's own topology names no dead-letter

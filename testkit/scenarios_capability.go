@@ -1670,6 +1670,96 @@ func seekByTimeProbe(ctx context.Context, e *Env) error {
 	return seekLanded(ctx, e, c, "a time between the first publication and the other two", bodies, 1, 2)
 }
 
+// reopenedAtATime opens a subscription again at a time after part of its
+// backlog, and then, with nothing left unread, at a time before all it has
+// acknowledged. A start position is where a subscription with no position
+// begins, so neither may move one that has a position: the first has to
+// deliver the whole backlog, and the second nothing it had delivered before. A
+// driver that seeks at every open discards messages, or delivers old ones
+// again, whenever a service configured with a start time restarts.
+func reopenedAtATime(ctx context.Context, e *Env) error {
+	gap := seekWallGap
+	if e.Harness.Advance != nil {
+		gap = seekClockGap
+	}
+	began := time.Now()
+	c, err := e.Consumer(ctx, mq.ConsumerConfig{})
+	if err != nil {
+		return failf("opening a consumer: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	if err := publishBodies(ctx, e, []string{"read-1", "read-2"}); err != nil {
+		return failf("Publish: %v", err)
+	}
+	if err := takeAll(ctx, e, c, "read-1", "read-2"); err != nil {
+		return err
+	}
+	if err := c.Close(); err != nil {
+		return failf("Close: %v", err)
+	}
+
+	if err := publishBodies(ctx, e, []string{"unread-1", "unread-2"}); err != nil {
+		return failf("Publish: %v", err)
+	}
+	at := time.Now().Add(gap / 2)
+	if err := e.Advance(ctx, gap); err != nil {
+		return failf("waiting before the rest of the backlog: %v", err)
+	}
+	if err := publishBodies(ctx, e, []string{"unread-3"}); err != nil {
+		return failf("Publish: %v", err)
+	}
+	const later = "a subscription opened again at a time after part of its backlog"
+	again, err := e.Consumer(ctx, mq.ConsumerConfig{Start: mq.StartAt(at)})
+	if err != nil {
+		return failf("%s: %v", later, err)
+	}
+	defer func() { _ = again.Close() }()
+	if err := takeAll(ctx, e, again, "unread-1", "unread-2", "unread-3"); err != nil {
+		return failf("%s: %v", later, err)
+	}
+	if err := again.Close(); err != nil {
+		return failf("Close: %v", err)
+	}
+
+	const earlier = "a subscription opened again at a time before all it had acknowledged"
+	last, err := e.Consumer(ctx, mq.ConsumerConfig{Start: mq.StartAt(began.Add(-gap))})
+	if err != nil {
+		return failf("%s: %v", earlier, err)
+	}
+	defer func() { _ = last.Close() }()
+	// A message that is due shows that the consumer is being served.
+	if err := publishBodies(ctx, e, []string{"new"}); err != nil {
+		return failf("Publish: %v", err)
+	}
+	if err := takeAll(ctx, e, last, "new"); err != nil {
+		return failf("%s: %v", earlier, err)
+	}
+	return expectNothing(ctx, last, seekDrainWindow, earlier+" was given one of them again")
+}
+
+// takeAll acknowledges what c delivers until every one of want has come. A
+// message that is not one of them is an error.
+func takeAll(ctx context.Context, e *Env, c *mq.ConsumerHandle, want ...string) error {
+	missing := slices.Clone(want)
+	for len(missing) > 0 {
+		_, err := collectAck(ctx, c, 1, e.Timeout(), func(d *mq.Delivery) error {
+			body := string(d.Body)
+			if !slices.Contains(want, body) {
+				return failf("%s was delivered again after its acknowledgement", body)
+			}
+			missing = slices.DeleteFunc(missing, func(m string) bool { return m == body })
+			return nil
+		})
+		if errors.Is(err, context.DeadlineExceeded) {
+			return failf("%s never arrived: %v", strings.Join(missing, " and "), err)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // seekBySequenceProbe reads where three publications sit, then opens a second
 // subscription at the sequence after the first delivery's and checks that it
 // begins with the next message.

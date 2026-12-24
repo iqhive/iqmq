@@ -55,7 +55,7 @@ once per broker, usually differently each time:
   backoff, dead-lettering that never acks a failed DLQ publish, and a drain
   that stops receiving before it waits on workers.
 * **A conformance kit.** `testkit.RunConformance` puts your own driver, or the
-  one you chose, through 155 scenarios.
+  one you chose, through 158 scenarios.
 * **The memory driver and `synctest`**, so the tests of your message handlers
   need no container and no sleep.
 * **One error model** across brokers, with `errors.As` reaching the native
