@@ -11,7 +11,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/internal/errcode"
@@ -225,6 +228,162 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 		`{"ledgerId":-1,"entryId":-1}`, spec.Topic)
 }
 
+// hasSubscription reports whether the topic, which is fully qualified, or any
+// partition of it has the subscription, as far as the broker has loaded them.
+// A topic the broker does not know has none. It is asked by an open, which has
+// to be answered on a backend that has begun to close as well
+// ([source.subscribeAt]).
+func (a *admin) hasSubscription(ctx context.Context, topic, sub string) (bool, error) {
+	t, err := ParseTopic(topic)
+	if err != nil {
+		return false, err
+	}
+	var names []string
+	err = a.read(ctx, a.path(t)+"/subscriptions", &names, topic)
+	if mq.CodeOf(err) == mq.CodeNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(names, sub), nil
+}
+
+// findSubscription is hasSubscription for an open that acts on a no. A broker
+// with lazyCursorRecovery=true loads a subscription's cursor when a consumer
+// first asks for it, and leaves the subscription out of its list until then.
+// So a name that is not in the list is looked for among the cursors that the
+// metadata store has.
+func (a *admin) findSubscription(ctx context.Context, topic, sub string) (bool, error) {
+	found, err := a.hasSubscription(ctx, topic, sub)
+	if found || err != nil {
+		return found, err
+	}
+	t, err := ParseTopic(topic)
+	if err != nil {
+		return false, err
+	}
+	stored, err := a.storedCursors(ctx, t, sub)
+	for _, found := range stored {
+		if found {
+			return true, nil
+		}
+	}
+	return false, err
+}
+
+// storedCursors reports whether the metadata store has a cursor of the
+// subscription for each partition of the topic, by the rest of the
+// partition's name (`-partition-0`). A topic that has no partitions, or is not
+// there, has one entry, under "".
+//
+// One request has the answer for every partition, which spares an open of a
+// topic with many of them a round trip each. The broker fails it when one is
+// not there, and it deletes a partition that nobody has used for a while, so
+// each is then asked about by itself.
+func (a *admin) storedCursors(ctx context.Context, t TopicName, sub string) (map[string]bool, error) {
+	var info struct {
+		cursorInfo
+		Partitions map[string]cursorInfo `json:"partitions"`
+	}
+	err := a.get(ctx, a.path(t)+"/internal-info", &info, t.Local)
+	switch code := mq.CodeOf(err); {
+	case err == nil:
+	case code == mq.CodeUnknown, code == mq.CodeNotFound:
+		// Pulsar 4.2.4 answers 500.
+		return a.cursorsOfEach(ctx, t, sub)
+	default:
+		return nil, err
+	}
+	if len(info.Partitions) == 0 {
+		return map[string]bool{"": hasCursor(info.cursorInfo, sub)}, nil
+	}
+	stored := make(map[string]bool, len(info.Partitions))
+	for name, partition := range info.Partitions {
+		stored[strings.TrimPrefix(name, t.String())] = hasCursor(partition, sub)
+	}
+	return stored, nil
+}
+
+// cursorsOfEach is storedCursors with a request for each partition.
+func (a *admin) cursorsOfEach(ctx context.Context, t TopicName, sub string) (map[string]bool, error) {
+	var topic struct {
+		Partitions int `json:"partitions"`
+	}
+	err := a.get(ctx, a.path(t)+"/partitions", &topic, t.Local)
+	if mq.CodeOf(err) == mq.CodeNotFound {
+		return map[string]bool{"": false}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	partitions := []string{""}
+	if topic.Partitions > 0 {
+		partitions = make([]string, topic.Partitions)
+		for i := range partitions {
+			partitions[i] = PartitionSuffix + strconv.Itoa(i)
+		}
+	}
+	var mu sync.Mutex
+	stored := make(map[string]bool, len(partitions))
+	err = eachPartition(ctx, partitions, func(ctx context.Context, partition string) error {
+		found, err := a.cursorOf(ctx, t, partition, sub)
+		mu.Lock()
+		defer mu.Unlock()
+		stored[partition] = found
+		return err
+	})
+	return stored, err
+}
+
+// cursorOf is storedCursors for one partition.
+func (a *admin) cursorOf(ctx context.Context, t TopicName, partition, sub string) (bool, error) {
+	path := a.path(t) + partition
+	var info cursorInfo
+	err := a.get(ctx, path+"/internal-info", &info, t.Local)
+	if err == nil {
+		return hasCursor(info, sub), nil
+	}
+	// A partition that is not there is an error 500 here and a 404 in the
+	// list.
+	var names []string
+	if missing := a.get(ctx, path+"/subscriptions", &names, t.Local); mq.CodeOf(missing) == mq.CodeNotFound {
+		return false, nil
+	}
+	return false, err
+}
+
+// partitionsAtOnce is how many partitions of a topic the administrative API is
+// sent requests about side by side.
+const partitionsAtOnce = 16
+
+// eachPartition calls do for every one of the partitions, and returns the
+// first error.
+func eachPartition(ctx context.Context, partitions []string, do func(ctx context.Context, partition string) error) error {
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(partitionsAtOnce)
+	for _, partition := range partitions {
+		g.Go(func() error { return do(ctx, partition) })
+	}
+	return g.Wait()
+}
+
+// cursorInfo is what internal-info says of the cursors of a topic without
+// partitions, or of one partition. Java's URLEncoder has written their names.
+type cursorInfo struct {
+	Cursors map[string]struct{} `json:"cursors"`
+}
+
+// hasCursor reports whether info has a cursor of the subscription.
+func hasCursor(info cursorInfo, sub string) bool {
+	for name := range info.Cursors {
+		if name, err := url.QueryUnescape(name); err == nil && name == sub {
+			return true
+		}
+	}
+	return false
+}
+
 // DeleteSubscription removes the subscription.
 func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error {
 	t, err := TopicOf(a.b.cfg, topic)
@@ -373,6 +532,12 @@ func (a *admin) get(ctx context.Context, path string, dst any, topic string) err
 	if a.b.isClosed() {
 		return mq.ErrClosed
 	}
+	return a.read(ctx, path, dst, topic)
+}
+
+// read is get for a caller the backend's close waits for, which it answers
+// after the close has begun too.
+func (a *admin) read(ctx context.Context, path string, dst any, topic string) error {
 	// Deferred first, so it runs after the body is closed and the
 	// connection is back in the pool (see do).
 	defer a.b.releaseIfClosed()

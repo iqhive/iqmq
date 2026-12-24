@@ -107,10 +107,9 @@ func (s *stalledConsumer) Close() {
 // so an open on a broker that accepted the connection and answers nothing
 // outlived its deadline by several OperationTimeouts. The open returns the
 // context's error at the deadline, definite because nothing was published or
-// acknowledged, and the backend closes the handle the late creation makes
-// once it arrives, before its own Close returns. A late subscription whose
-// caller has given up does not seek: a seek moves the durable subscription's
-// cursor for every consumer on it.
+// acknowledged, and the backend closes every handle the late creation makes
+// once it arrives, before its own Close returns. An open from a time that is
+// given up before it has made its subscription makes none and seeks nothing.
 func TestAnOpenOnABrokerThatAnswersNothingEndsAtItsDeadline(t *testing.T) {
 	fromATime := func(ctx context.Context, b *pd.Backend) (func() error, error) {
 		s, err := b.OpenSource(ctx, mq.SourceConfig{
@@ -177,7 +176,7 @@ func TestAnOpenOnABrokerThatAnswersNothingEndsAtItsDeadline(t *testing.T) {
 			if err := b.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
-			if created, closed := cl.created.Load(), cl.closed.Load(); created != 1 || closed != created {
+			if created, closed := cl.created.Load(), cl.closed.Load(); created == 0 || closed != created {
 				t.Fatalf("after Close, %d handle(s) created and %d closed: the late creation was not closed", created, closed)
 			}
 			if seeks := cl.seeks.Load(); seeks != tc.seeks {

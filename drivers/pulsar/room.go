@@ -472,8 +472,9 @@ const (
 )
 
 // pause waits d before a publication that gave its place back is handed to
-// the client again ([sink.waitOut]), until ctx ends or stop is closed, which it
-// reports as ctx's error or ErrClosed.
+// the client again ([sink.waitOut]), or an open asks the broker again
+// ([Backend.insist]), until ctx ends or stop is closed, which it reports as
+// ctx's error or ErrClosed.
 func pause(ctx context.Context, stop <-chan struct{}, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()

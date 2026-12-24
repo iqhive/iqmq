@@ -26,6 +26,12 @@
 //     subscription.
 //   - the retry topic and the dead-letter topic, including the router's rule
 //     that the original is acknowledged only after the republication succeeded.
+//   - a non-durable subscription, which goes away with its last consumer, and
+//     the refusal of a durable and a non-durable subscription under one name,
+//     in either order. A broker takes a moment to remove a non-durable one
+//     and can hand it to a durable subscribe that arrives meanwhile. Here it
+//     is gone when Close returns, so a test of that moment brings its own
+//     client.
 //
 // # The clock
 //

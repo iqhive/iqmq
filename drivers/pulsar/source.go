@@ -160,7 +160,7 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 		}
 	}
 	s := &source{
-		b: b, ch: opts.MessageChannel, topic: topic, iqTopic: cfg.Topic, sub: sub,
+		b: b, topic: topic, iqTopic: cfg.Topic, sub: sub,
 		lease: lease, guard: guard, meta: mode, env: env, pattern: pattern,
 		volatile: strings.HasPrefix(topic, DomainNonPersistent+Separator),
 		rules:    b.ackRules(),
@@ -181,35 +181,11 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 	b.mu.Unlock()
 	// Subscribe and SeekByTime take no context, so the open waits for them
 	// no longer than ctx ([Backend.create]).
-	var cons pulsar.Consumer
-	err = b.create(ctx, func() error {
-		c, err := b.cl.Subscribe(opts)
-		if err != nil {
-			return err
-		}
-		if start.Kind() == mq.StartKindTime {
-			// A seek moves the durable subscription's cursor for every
-			// consumer on it, and a forward one acknowledges what it
-			// passes, so an open whose caller has given up seeks no
-			// more: it has been told that nothing was acknowledged. A
-			// seek already under way when the caller gives up finishes.
-			if err := ctx.Err(); err != nil {
-				c.Close()
-				return err
-			}
-			if err := c.SeekByTime(start.Time()); err != nil {
-				c.Close()
-				return err
-			}
-		}
-		cons = c
-		return nil
-	}, func() { cons.Close() })
+	err = b.create(ctx, func() error { return s.open(ctx, opts, start) }, func() { s.cons.Close() })
 	if err != nil {
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, sub, err)
 	}
-	s.cons = cons
-	if t, ok := cons.(pulsarapi.BatchTracker); ok {
+	if t, ok := s.cons.(pulsarapi.BatchTracker); ok {
 		// A consumer that can say whether its identifiers carry the
 		// batch bookkeeping is asked; one that cannot is read as
 		// "tracked", which is what pulsar-client-go v0.21's own consumer
@@ -302,8 +278,8 @@ func (b *Backend) consumerOptions(cfg mq.SourceConfig, sub string, start mq.Star
 	}
 	switch start.Kind() {
 	case mq.StartKindEarliest, mq.StartKindTime:
-		// A time is reached by creating the subscription at the
-		// beginning and then seeking, so its initial position is the
+		// A new subscription reaches a time from the beginning of the
+		// topic ([source.subscribeAt]), so its initial position is the
 		// earliest too.
 		o.SubscriptionInitialPosition = pulsar.SubscriptionPositionEarliest
 	default:

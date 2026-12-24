@@ -9,7 +9,10 @@ import (
 // fsub is one Pulsar subscription: a cursor per partition, the consumers
 // sharing it, and the settlement bookkeeping.
 type fsub struct {
-	typ             pulsar.SubscriptionType
+	typ pulsar.SubscriptionType
+	// durable is false for a subscription that goes away with its last
+	// consumer.
+	durable         bool
 	allowOutOfOrder bool
 	nackDelay       time.Duration
 
@@ -54,6 +57,7 @@ type fsub struct {
 func newSub(o pulsar.ConsumerOptions) *fsub {
 	fs := &fsub{
 		typ:          o.Type,
+		durable:      o.SubscriptionMode == pulsar.Durable,
 		nackDelay:    o.NackRedeliveryDelay,
 		start:        map[int]int{},
 		acked:        map[slot]bool{},

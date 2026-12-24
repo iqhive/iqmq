@@ -50,6 +50,11 @@ func (c *fclient) CreateProducer(o pulsar.ProducerOptions) (pulsar.Producer, err
 // pretending otherwise would let a test believe a pattern subscription had been
 // exercised when nothing had. The pattern path is the conformance suite's, and
 // the driver refuses a seek on it for the same reason a real client does.
+//
+// A name belongs to a durable subscription or to a non-durable one, and the
+// broker refuses a consumer of the other sort while that subscription is there
+// (PersistentTopic.java): a durable one until it is deleted, and a non-durable
+// one until its last consumer closes.
 func (c *fclient) Subscribe(o pulsar.ConsumerOptions) (pulsar.Consumer, error) {
 	c.mu.Lock()
 	if c.closed {
@@ -64,12 +69,22 @@ func (c *fclient) Subscribe(o pulsar.ConsumerOptions) (pulsar.Consumer, error) {
 		return nil, resultErr(pulsar.InvalidTopicName, "no topic")
 	case o.SubscriptionName == "":
 		return nil, resultErr(pulsar.InvalidConfiguration, "no subscription name")
-	case o.MessageChannel == nil:
-		return nil, resultErr(pulsar.InvalidConfiguration, "no message channel")
+	}
+	if o.MessageChannel == nil {
+		// The library's own channel, for a consumer read with Receive.
+		o.MessageChannel = make(chan pulsar.ConsumerMessage, 10)
 	}
 	c.s.mu.Lock()
 	t := c.s.topic(o.Topic)
+	durable := o.SubscriptionMode == pulsar.Durable
 	fs := t.subs[o.SubscriptionName]
+	if fs != nil && fs.durable != durable {
+		c.s.mu.Unlock()
+		if durable {
+			return nil, brokerRefusal("NotAllowedError", "NonDurable subscription with the same name already exists.")
+		}
+		return nil, brokerRefusal("NotAllowedError", "Durable subscription with the same name already exists.")
+	}
 	if fs == nil {
 		fs = newSub(o)
 		fs.initStart(t, o.SubscriptionInitialPosition == pulsar.SubscriptionPositionEarliest)

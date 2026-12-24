@@ -12,6 +12,13 @@
 // deployment configured. A portable subscription is a Pulsar subscription: a
 // named, durable cursor every consumer of that name shares.
 //
+// mq.StartAt says where a NEW subscription begins, and one that exists keeps
+// its position. Pulsar reaches a time with a seek, which moves the
+// subscription for every consumer on it, so the driver finds out first whether
+// it exists: from the administrative API when [Config.AdminURL] is set, and
+// otherwise from the broker, which refuses a non-durable subscription under the
+// name of a durable one.
+//
 // A topic carrying a regular-expression metacharacter is a PATTERN and opens a
 // regex subscription. `.` is not such a metacharacter here, because it is also
 // an ordinary character in a Pulsar topic name.
@@ -39,7 +46,7 @@
 //
 // # The at-least-once window
 //
-// Four windows, and each of them is a duplicate rather than a loss:
+// Five windows, and each of them is a duplicate rather than a loss:
 //
 //   - between a delivery and its acknowledgement. A consumer that disconnects
 //     makes every unacknowledged message of its subscription available again at
@@ -57,6 +64,10 @@
 //     driver tracks each delivery's deadline, hands the message back one
 //     LeaseGuard before it, and refuses a settlement that arrives after that.
 //     [Config.DisableAckTimeout] turns it off and gives Pulsar's own behaviour.
+//   - making a subscription that starts at a time. It is made at the beginning
+//     of the topic and moved from there, so consumers that open it together can
+//     be given messages from before the time, or the same one twice, and an
+//     open that dies in between leaves it at the beginning.
 //
 // # Ordering
 //

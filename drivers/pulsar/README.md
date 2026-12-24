@@ -23,7 +23,7 @@ at-least-once window, the gotchas and the driver-specific critical tests.
 | Delayed nack | `ReconsumeLater` through the retry topic when `RetryEnable` is on, and an in-process hold when it is not |
 | Dead letter | the client's `DLQPolicy`, reached by an explicit `Reject` as well as by attempt exhaustion |
 | Attempt | `RedeliveryCount` **plus** Pulsar's `RECONSUMETIMES`, so a retry-topic hop still counts; a dead-letter copy counts from 1 on the dead-letter topic |
-| Seek | `SeekByTime` across every partition |
+| Seek | `SeekByTime` across every partition, by the open that makes the subscription; one that exists keeps its position |
 | Wildcards | a regex subscription, when the topic carries a pattern metacharacter |
 | Admin | Pulsar's HTTP administrative API (`Config.AdminURL`) |
 | Transactions | [`x/pulsartx`](../../x/pulsartx) |

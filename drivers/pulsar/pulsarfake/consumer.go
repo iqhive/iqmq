@@ -380,7 +380,8 @@ func (c *fconsumer) UnsubscribeForce() error { return c.Unsubscribe() }
 
 // Close closes the consumer and makes everything it held available again, which
 // is what Pulsar does on a disconnection — and is how this driver's Close gives
-// work back.
+// work back. A subscription that is not durable goes away with its last
+// consumer.
 func (c *fconsumer) Close() {
 	c.mu.Lock()
 	if c.closed {
@@ -400,6 +401,9 @@ func (c *fconsumer) Close() {
 	fs.consumers = kept
 	fs.releaseHeldBy(c)
 	fs.reassign()
+	if !fs.durable && len(kept) == 0 {
+		delete(c.t.subs, c.Subscription())
+	}
 	c.s.mu.Unlock()
 	c.s.pumpAll()
 }

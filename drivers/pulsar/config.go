@@ -276,11 +276,13 @@ type Config struct {
 	// AdminURL is the HTTP administrative endpoint, such as
 	// "http://broker:8080". It is what Client.Admin needs; a configuration
 	// without it has no administrative surface, and Admin says so rather
-	// than guessing a port. It is reached over an HTTP transport of the
-	// backend's own, cloned from http.DefaultTransport at Open: an https
-	// AdminURL verifies with DefaultTransport's TLS configuration, NOT with
-	// Config.TLS, and Close -- or an Open that is refused
-	// -- releases its connections.
+	// than guessing a port. An open with mq.StartAt asks it whether the
+	// subscription exists, and without it has to hold the subscription's
+	// name for a moment to find out. It is reached over an HTTP transport
+	// of the backend's own, cloned from http.DefaultTransport at Open: an
+	// https AdminURL verifies with DefaultTransport's TLS configuration,
+	// NOT with Config.TLS, and Close -- or an Open that is refused --
+	// releases its connections.
 	AdminURL string
 
 	// Domain is DomainPersistent (the default) or DomainNonPersistent for

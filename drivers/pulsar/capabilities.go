@@ -186,7 +186,7 @@ func capabilities(cfg Config) (mq.Capabilities, error) {
 	} else {
 		b.Support(mq.FeatureSeekByTime, mq.Support{
 			Level: mq.Native, Scope: mq.ScopeGroup,
-			Note: "Consumer.SeekByTime, applied to every partition. It moves the SUBSCRIPTION's cursor, so a StartAt on a subscription that already has a position rewinds it rather than being ignored; Config.RetryEnable makes the consumer multi-topic and pulsar-client-go then refuses a seek altogether",
+			Note: "Consumer.SeekByTime, applied to every partition by the open that makes the subscription. One that exists keeps its position; Config.RetryEnable makes the consumer multi-topic and pulsar-client-go then refuses a seek altogether",
 		})
 	}
 	// A Pulsar position is a (ledger, entry, batch index) triple and a
