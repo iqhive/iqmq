@@ -201,6 +201,26 @@ func (s *source) wait(d time.Duration) bool {
 	}
 }
 
+// receiveSize is how many messages one ReceiveMessage asks for: maxMessages,
+// and on a FIFO queue no more than the consumer's Prefetch.
+//
+// The service counts a receive against every message it returns, and a FIFO
+// requeue gives back the later messages of its group that Fetch has not reached
+// ([source.withdraw]). A consumer that takes one message at a time was sent ten,
+// so each failure of the first cost the other nine a receive too, and a redrive
+// policy moved all ten to the dead-letter queue, nine of them unread. A consumer
+// with room for an answer this size has taken all of it when the first of it
+// fails. One whose Prefetch the messages of other groups fill has not, and the
+// rest is given back still: a size that followed the room left would be one
+// message a request under a backlog, and Config.MaxMessages = 1 is there for a
+// consumer that needs it.
+func (s *source) receiveSize(maxMessages int) int32 {
+	if s.b.cfg.FIFO {
+		return int32(min(maxMessages, s.cfg.Prefetch))
+	}
+	return int32(maxMessages)
+}
+
 // round is one ReceiveMessage and the pushes it produces.
 func (s *source) round() error {
 	cfg := s.b.cfg.resolve()
@@ -230,7 +250,7 @@ func (s *source) round() error {
 	check := &digests{}
 	out, err := s.b.api.ReceiveMessage(pollCtx, &sqs.ReceiveMessageInput{
 		QueueUrl:              aws.String(s.url),
-		MaxNumberOfMessages:   int32(cfg.MaxMessages),
+		MaxNumberOfMessages:   s.receiveSize(cfg.MaxMessages),
 		WaitTimeSeconds:       waitSeconds(cfg.WaitTime),
 		VisibilityTimeout:     visibilitySeconds(s.deadline),
 		MessageAttributeNames: []string{"All"},

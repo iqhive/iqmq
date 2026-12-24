@@ -193,7 +193,9 @@ every entry on the queue twice.
 
 `Config.Pollers` goroutines, each one `ReceiveMessage(MaxNumberOfMessages=10,
 WaitTimeSeconds=20, VisibilityTimeout=AckDeadline)`, feeding one bounded ring
-(`driverkit.PushAdapter`) that `Fetch` drains.
+(`driverkit.PushAdapter`) that `Fetch` drains. The ten is `Config.MaxMessages`,
+and on a FIFO queue a receive asks for no more than the consumer's `Prefetch`
+([Ordering](#ordering) has the reason).
 
 `WaitTimeSeconds` is `Config.WaitTime` in whole seconds, rounded **up**. A
 `WaitTime` under a second used to truncate to zero, which the service reads as
@@ -381,15 +383,44 @@ count shows in three places:
 
 It applies whatever the ordering mode, `OrderingRelaxed` included, because the
 driver cannot see the mode a run asked for: every FIFO requeue gives back the
-rest of its group from the same answer that the source holds. And a message at
-the head of its group that fails every time can take the later messages of its
-group from the same answer with it on every round (whether it does depends on
-timing: on whether they are still in the source, not yet handed out, when it
-is requeued), and one left on the queue for a wrong digest or as undecodable
-always does. With a redrive policy, up to nine messages that never failed can
-go to the dead-letter queue beside it, and without one the group stalls behind
-it until something moves it. Earlier versions handed those messages out and so
-drained the group around the head, out of order.
+rest of its group from the same answer that the source holds.
+
+A receive on a FIFO queue asks for the consumer's `Prefetch` or
+`Config.MaxMessages`, whichever is lower. A consumer with room for the whole
+answer therefore has all of it in hand when one message fails, and gives
+nothing back. Versions up to v1.1.6 asked for `Config.MaxMessages` whatever the
+`Prefetch`: with a `Prefetch` of one and a `Config.MaxReceiveCount` of three, a
+message that failed three times took the nine behind it to the dead-letter
+queue, and no handler had seen them. The default `Prefetch` of 128 is more than
+a receive can ask for, so its receives are the size they were. A `Prefetch`
+below ten makes more `ReceiveMessage` requests than it did, and the service
+bills each one.
+
+A consumer that leaves part of an answer in the source still gives that part
+back:
+
+- `Receive` into a slice shorter than the `Prefetch`;
+- `Run` with a `WithMaxInFlight` below the `Prefetch`;
+- a run under `OrderingStopOnFailure` that is started again after each stop;
+- any `Run` whose window the handlers of other groups hold. A receive asks for
+  the `Prefetch` and not for the room left in it, so when other groups hold all
+  but one place, one message of the answer is handed out and the rest wait.
+
+There a message at the head of its group that fails every time can take the
+later messages of its group from the same answer with it on every round, and
+one left on the queue for a wrong digest or as undecodable always does. Whether
+a failing one does depends on timing: on whether the others are still in the
+source, not yet handed out, when it is requeued. With a redrive policy, up to
+nine messages that never failed can go to the dead-letter queue beside it, and
+without one the group stalls behind it until something moves it. A window that
+is full costs them that much only when it stays full through every attempt of
+the failing message, which takes handlers that are slow or stuck. Earlier
+versions handed those messages out and so drained the group around the head,
+out of order.
+
+Give a consumer of the first three kinds the `Prefetch` it takes at a time (one,
+under `OrderingStopOnFailure`). Only `Config.MaxMessages = 1`, or a `Prefetch`
+of one, gives nothing back whatever else the consumer holds.
 
 `Config.MaxMessages = 1` makes every receive one message, so a group never has
 two messages in flight, nothing is ever given back, and the counts stay exact;
@@ -889,6 +920,8 @@ the last attempt met),
 `TestAnUndecodableMessageWaitsOutItsWindow` and
 `TestAnUndecodableMessageIsDeadLettered` (a message the driver cannot decode
 costs one receive per window, or moves to the dead-letter queue raw),
+`TestAFailingFIFOMessageIsDeadLetteredAlone` (a message that fails until a
+redrive policy takes it leaves the rest of its group to the handler),
 `TestAmbiguousSettlementIsSticky` (the sticky unknown),
 `TestExtendMovesTheWindow` (the local view moves with the service's), and three
 fuzz targets — `FuzzSQSAttributes`, `FuzzSQSPartialResults` and

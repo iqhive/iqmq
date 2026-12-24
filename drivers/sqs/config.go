@@ -198,7 +198,11 @@ type Config struct {
 	// N concurrent requests and up to N*MaxMessages messages in flight.
 	Pollers int
 	// MaxMessages is how many messages one ReceiveMessage asks for. Zero
-	// means MaxBatchEntries, which is the service's maximum.
+	// means MaxBatchEntries, which is the service's maximum. On a FIFO queue a
+	// requeue gives back the later messages of the group that the source still
+	// holds, which costs each of them a receive, so a consumer there asks for
+	// no more than its ConsumerConfig.Prefetch. With MaxMessages at one a
+	// requeue gives no other message back (docs/drivers/sqs.md, Ordering).
 	MaxMessages int
 	// WaitTime is the long poll one ReceiveMessage asks for. Zero means
 	// DefaultWaitTime; it may not exceed MaxWaitTime. The service takes whole
