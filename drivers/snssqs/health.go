@@ -13,10 +13,12 @@ import (
 //	Configured  the clients exist and have made no request yet. It is where
 //	            a backend starts and where it stays only briefly, because
 //	            there is no connection to establish.
-//	Ready       nothing has failed.
-//	Degraded    a poller's ReceiveMessage failed, or this driver's own
-//	            construction did, with the failure. It is not terminal: the
-//	            next round retries, and a success clears it.
+//	Ready       no open subscription's polls are failing.
+//	Degraded    a subscription's ReceiveMessage is failing, or this driver's
+//	            own construction did, with the failure. A failing poll is not
+//	            terminal: the next round retries, and a good poll of that
+//	            subscription clears its failure, as closing it does.
+//	            Another subscription's good poll does not.
 //	Closed      terminal.
 //
 // There is no Connecting state and no reconnection, because both services are

@@ -520,6 +520,39 @@ func TestHealthReportsTheWorseOfTheTwoHalves(t *testing.T) {
 	}
 }
 
+// TestABusySubscriptionDoesNotHideAFailingOne is the same Health across two
+// subscriptions of one client. The queue of one is deleted, so its polls fail
+// for good, and Health is the only place that says so. A good poll of any other
+// subscription used to clear it, so at 50 messages a second it read Ready 98%
+// of the time. The inner driver keeps each consumer's failure apart now, and
+// this Health is the inner one.
+func TestABusySubscriptionDoesNotHideAFailingOne(t *testing.T) {
+	if have, before := sqsDriverBefore(t, "v1.1.7"); before {
+		t.Skipf("drivers/sqs %s has one health for every consumer of a client; a health that keeps each consumer's "+
+			"failure is in the tree and ships with v1.1.7", have)
+	}
+	h := open(t)
+	gone, busy := topic(t, "gone"), topic(t, "busy")
+	h.provision(gone, "s")
+	h.provision(busy, "s")
+	h.consumer(gone, "s", 1)
+	cons := h.consumer(busy, "s", 1)
+	deleteQueue(t, h, h.queue(gone, "s"))
+	waitFor(t, 10*time.Second, "Health to report the deleted queue", func() bool {
+		return h.client.Health().State == mq.HealthDegraded
+	})
+	for i := range 20 {
+		h.publish(busy, &mq.Message{Body: []byte("m" + strconv.Itoa(i))})
+		if err := h.receiveOne(cons, 5*time.Second).Ack(); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+		if got := h.client.Health(); got.State != mq.HealthDegraded {
+			t.Fatalf("Health is %v after %d good polls of another subscription, want Degraded: the queue of %s is gone",
+				got.State, i+1, gone)
+		}
+	}
+}
+
 // TestTheCompositionKeepsEveryOptionalSettlementSurface holds the one thing
 // the composition could silently lose.
 //

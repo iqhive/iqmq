@@ -17,11 +17,13 @@ import (
 //	Configured  the client exists and has made no request yet. It is where
 //	            a backend starts and where it stays only briefly, because
 //	            there is no connection to establish.
-//	Ready       the last background poll succeeded, or none has failed.
-//	Degraded    a poller's ReceiveMessage failed, with the failure. It is
-//	            not terminal: the next round retries, and a success clears
-//	            it. A queue that has been deleted, or a credential that has
-//	            expired, shows up here and nowhere else.
+//	Ready       no open consumer's polls are failing.
+//	Degraded    a consumer's ReceiveMessage is failing, with the latest
+//	            failure of a consumer that is. It is not terminal: the next
+//	            round retries, and a good poll of that consumer clears its
+//	            failure, as closing it does. A good poll of another consumer
+//	            does not. A queue that has been deleted, or a credential
+//	            that has expired, shows up here and nowhere else.
 //	Closed      terminal.
 //
 // There is no Connecting state and no reconnection, because SQS is
@@ -31,26 +33,53 @@ import (
 // caller who wants to know a poller is failing has to read Health. The specification asks
 // for "hooks and health"; the SPI's hook set has no observation point for a
 // health transition, which is recorded in the maintenance notes.
-func (b *Backend) Health() mq.HealthSnapshot { return b.BaseBackend.Health() }
-
-// degraded records that a background poll failed (the specification's "driver background
-// failures surface via hooks and health, not only logs").
-func (b *Backend) degraded(err error) {
-	if b.health != nil {
-		b.health.Degraded(err)
+func (b *Backend) Health() mq.HealthSnapshot {
+	snap := b.BaseBackend.Health()
+	if snap.State != mq.HealthReady {
+		return snap
 	}
+	if f := b.latestFailure(); f != nil {
+		return mq.HealthSnapshot{State: mq.HealthDegraded, Err: f.err}
+	}
+	return snap
 }
 
-// ready records that a background poll succeeded, clearing a previous
-// failure.
+// pollFailure is the latest failed poll of one source, numbered by the backend
+// so that Health can name the most recent of several.
+type pollFailure struct {
+	err error
+	seq uint64
+}
+
+// latestFailure is the most recent failure of an open source whose polls are
+// failing, and nil when there is none.
 //
-// The state is checked first so that a healthy poller does not fire the
-// health reporter's onChange on every round: a source with four pollers and a
-// twenty-second long poll would otherwise call it twelve times a minute for
-// nothing.
-func (b *Backend) ready() {
-	if b.health != nil && b.health.State() != mq.HealthReady {
-		b.health.Ready()
+// The failures were one state for the whole backend, which any source's good
+// poll cleared, so a consumer whose queue had been deleted was hidden by any
+// other that was receiving.
+func (b *Backend) latestFailure() *pollFailure {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var latest *pollFailure
+	for s := range b.srcs {
+		if f := s.failure.Load(); f != nil && (latest == nil || f.seq > latest.seq) {
+			latest = f
+		}
+	}
+	return latest
+}
+
+// failed records that a poll failed, which a poller has no caller to return to
+// (the specification's "driver background failures surface via hooks and
+// health, not only logs").
+func (s *source) failed(err error) {
+	s.failure.Store(&pollFailure{err: err, seq: s.b.failures.Add(1)})
+}
+
+// polled records a good poll, which clears this source's failure and no other's.
+func (s *source) polled() {
+	if s.failure.Load() != nil {
+		s.failure.Store(nil)
 	}
 }
 

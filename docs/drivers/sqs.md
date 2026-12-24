@@ -216,12 +216,12 @@ into unbounded memory, which the specification forbids.
 
 A received message whose MD5 digest is not the digest of its body may not
 carry the body that was stored. It is left on the queue and comes back when
-its window passes, as an undecodable message does with no dead-letter queue,
-and Health reports it; the other messages of the answer are handed out. It is
-not dead-lettered even with `Config.DeadLetterQueue` set, because the copy
-would carry the altered body and the delete would take the stored one, so the
-queue's redrive policy, which moves the stored message, is what ends its life
-if every receive meets the same digest. The check follows the client's
+its window passes, as an undecodable message does with no dead-letter queue;
+the other messages of the answer are handed out. It is not dead-lettered even
+with `Config.DeadLetterQueue` set, because the copy would carry the altered
+body and the delete would take the stored one, so the queue's redrive policy,
+which moves the stored message, is what ends its life if every receive meets
+the same digest. The check follows the client's
 `DisableMessageChecksumValidation`, as a send's does. Earlier versions failed
 the whole receive, so every message of the answer stayed invisible until its
 window passed, and the one message held up every receive that returned it. On
@@ -671,6 +671,15 @@ A per-request failure is the SDK's to retry, and it does: the default
 classification — which of those failures is ambiguous.
 A send is classified by every attempt the retryer made, not by the last one
 alone (see the publish path).
+
+A consumer's failed poll has no call to return from, so `Client.Health()` is
+the only place it shows: a deleted queue and an expired credential both leave
+`Receive` waiting. `Health` reads `Degraded`, with the latest failure, while any
+open consumer's polls are failing. Each consumer's failure counts on its own.
+Its next good poll clears it, and so does closing that consumer, but another
+consumer's good poll does not. Up to v1.1.6 the client had one state that any
+good poll cleared, so with one queue deleted and another consumer receiving ten
+messages a second, `Health` read `Ready` most of the time.
 
 ## At-least-once window
 

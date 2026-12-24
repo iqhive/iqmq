@@ -107,6 +107,10 @@ type source struct {
 	// callback have dropped.
 	stale atomic.Uint64
 
+	// failure is the latest background failure, nil once a message has
+	// arrived since. [Backend.Health] reads it.
+	failure atomic.Pointer[sourceFailure]
+
 	// arrivals is the callback's account of how long a message can have
 	// waited in the client library before it was handed over, which is what
 	// a delivery's lease is started from.
@@ -216,7 +220,7 @@ func (s *source) receive(ctx context.Context) {
 		// surface but Health. It is not fatal: the next attempt
 		// retries, which is what a service whose stream is torn down every
 		// few minutes by design needs.
-		s.b.degraded(s.b.errs.Map(mq.OpFetch, s.cfg.Topic, s.cfg.Subscription, err))
+		s.failed(s.b.errs.Map(mq.OpFetch, s.cfg.Topic, s.cfg.Subscription, err), failureHold)
 		if !s.wait(receiveBackoff) {
 			return
 		}
@@ -243,10 +247,6 @@ func (s *source) wait(d time.Duration) bool {
 // slot when this function returns, so a callback that waits is a stream that
 // stops asking for more.
 func (s *source) admit(ctx context.Context, in *psapi.Incoming) {
-	// A delivery is proof that the streaming pull is working, which is the
-	// only proof Ready transition can have on a consumer. It costs
-	// one atomic load unless a failure was reported.
-	s.b.recovered()
 	now := s.b.now()
 	s.sweep(now)
 	// The lease runs from the earliest moment the message can have reached
@@ -272,11 +272,13 @@ func (s *source) admit(ctx context.Context, in *psapi.Incoming) {
 		// A message this driver cannot decode is not something to
 		// acknowledge, which would destroy it; see [source.undecodable] for
 		// what it gets instead. The failure is reported through Health,
-		// because there is no delivery to attach it to.
-		s.b.degraded(err)
+		// because there is no delivery to attach it to, and it stands for
+		// longer than the deadline after which the message comes back.
+		s.failed(err, s.deadline+failureHold)
 		s.undecodable(ref, hasAttempt)
 		return
 	}
+	s.recovered()
 	d := mq.DriverDelivery{
 		Message: msg,
 		Info: mq.DeliveryInfo{

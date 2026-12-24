@@ -474,9 +474,13 @@ two halves**. The publish half has no background work and nothing to fail in;
 the consume half runs the pollers, so everything a health report can say about
 this driver comes from the inner one. A poller's failed `ReceiveMessage` is
 `HealthDegraded` with the failure, and it is not terminal: the next round
-retries after 500 ms and a success clears it. A topic that has been deleted, a
-queue that has been deleted, or a credential that has expired shows up there and
-nowhere else.
+retries after 500 ms, and a good poll of the same subscription clears it, as
+closing its consumer does. A good poll of another subscription does not. A
+queue that has been deleted, or a credential that has expired, shows up there
+and nowhere else. A deleted topic does not: the publish that names it returns
+the error. Up to v1.1.6 any subscription's good poll cleared the failure, so
+with one queue deleted and another subscription receiving ten messages a second,
+`Health` read `Ready` most of the time.
 
 `Client.Ping` reaches **both** services — SNS's `ListTopics` and the inner
 driver's own `ListQueues` — because a client that can publish and not consume is

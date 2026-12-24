@@ -308,7 +308,8 @@ uses, and it comes back once per deadline for as long as it exists. A held
 message is unacknowledged at the service, so it takes one slot of the prefetch
 while it waits: under `Prefetch: 1` nothing behind it is delivered in that
 time. Give the subscription a dead-letter policy if your producers can write
-messages this consumer cannot read.
+messages this consumer cannot read. The next message the consumer can decode
+clears the report, so on a busy subscription `Health` shows it only briefly.
 
 `Config.Filter` becomes the subscription's server-side filter. The service
 evaluates it and acknowledges what it does not match, so a filtered message is
@@ -756,17 +757,29 @@ What the driver adds is the part the library does not do:
   `receiveBackoff` (500 ms), so a subscription that has been deleted or a
   credential that has expired costs one attempt per interval rather than a spin,
   and a stream the service tears down by design is simply reopened;
-- every such failure moves `Health` to `Degraded` and the next success moves it
-  back to `Ready`. The specification makes that the only place a background failure can
-  surface, because there is no call to return it from;
+- every such failure moves `Health` to `Degraded`. The specification makes that
+  the only place a background failure can surface, because there is no call to
+  return it from. Each consumer's failure counts on its own: the next message
+  that consumer can decode clears it, as closing the consumer does, and another
+  consumer's messages do not. A pull that is running says nothing until a message
+  arrives, so on a quiet subscription a failure also ends once nothing has
+  renewed it for a minute. A pull the service refuses renews it about every
+  500 ms. A pull that fails with a code the library repeats itself
+  (`Unavailable`, `DeadlineExceeded`, `Internal`, `Aborted`) does not reach the
+  driver, so when nothing else follows a refusal, `Health` reads `Ready` after
+  that minute although no pull has succeeded. Up to v1.1.6 the client had one
+  state that any message cleared, so
+  with one subscription deleted and another receiving ten messages a second,
+  `Health` read `Ready` most of the time;
 - the ordering-key resume, without which a reconnection that failed one ordered
   publication would silently stop that key for ever.
 
-`Health` is deliberately weaker than a driver that owns its connection, and it
-says so: a client that has never been asked to do anything reports `Ready`
-because nothing has failed, not because anything has been proved. `Ping` is the
-call that proves it — one `ListTopics` bounded to a single result, which
-consumes no message and creates no topology.
+A failed publication or administrative call returns its error and leaves
+`Health` alone. `Health` is deliberately weaker than a driver that owns its
+connection, and it says so: a client that has never been asked to do anything
+reports `Ready` because nothing has failed, not because anything has been
+proved. `Ping` is the call that proves it: one `ListTopics` bounded to a single
+result, which consumes no message and creates no topology.
 
 ## At-least-once window
 

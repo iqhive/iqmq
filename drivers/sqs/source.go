@@ -69,6 +69,10 @@ type source struct {
 	// stale counts the superseded deliveries Fetch has dropped.
 	stale atomic.Uint64
 
+	// failure is the latest failed poll, nil once a poll has succeeded since.
+	// [Backend.Health] reads it.
+	failure atomic.Pointer[pollFailure]
+
 	wg     sync.WaitGroup
 	stop   chan struct{}
 	once   sync.Once
@@ -166,13 +170,13 @@ func (s *source) poll() {
 			// but Health. It is not fatal: the next round retries,
 			// which is what a request/response broker's transient failure
 			// needs.
-			s.b.degraded(err)
+			s.failed(err)
 			if !s.wait(pollBackoff) {
 				return
 			}
 			continue
 		}
-		s.b.ready()
+		s.polled()
 	}
 }
 
@@ -243,6 +247,9 @@ func (s *source) round() error {
 		}
 		return s.b.errs.Map(mq.OpFetch, s.cfg.Topic, s.cfg.Subscription, err)
 	}
+	// Cleared before any message is handed out: that waits for as long as the
+	// ring is full, and a caller that has its message may read Health at once.
+	s.polled()
 	// answered is read ONCE, as the answer arrives, and every message of the
 	// answer is leased from it. The service starts each returned message's
 	// visibility window when it answers, so this reading is late by the
@@ -284,7 +291,7 @@ func (s *source) round() error {
 			// undecodable message is with no dead-letter queue, and not
 			// dead-lettered: a copy would carry the altered body, and the
 			// delete would take the stored one with it.
-			s.b.degraded(errBodyDigest)
+			s.failed(errBodyDigest)
 			undecodable = append(undecodable, aws.ToString(m.ReceiptHandle))
 			held = append(held, groupOf(m.Attributes))
 			continue
@@ -465,7 +472,7 @@ func (s *source) admit(ctx context.Context, m *types.Message, answered time.Time
 // success clears the report, as it clears any other.
 func (s *source) deadLetterUndecodable(ctx context.Context, ref *delivery, cause error) bool {
 	if !s.canDeadLetter(ref) {
-		s.b.degraded(cause)
+		s.failed(cause)
 		return false
 	}
 	o := mq.NackOptions{Action: mq.NackActionDeadLetter, Reason: "undecodable: " + cause.Error()}
@@ -477,7 +484,7 @@ func (s *source) deadLetterUndecodable(ctx context.Context, ref *delivery, cause
 		// no dead-letter queue. The move's failure is the one reported:
 		// it is what stops the route working, for this message and for
 		// every Reject.
-		s.b.degraded(err)
+		s.failed(err)
 		return false
 	}
 	return true

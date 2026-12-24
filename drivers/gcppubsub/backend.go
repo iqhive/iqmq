@@ -71,11 +71,9 @@ type Backend struct {
 	opening  map[*opening]struct{}
 	unsought map[string]*doubt
 
-	// sick is true once a background failure has been reported and until the
-	// next success. It exists so that the recovery half of the state
-	// machine costs one atomic load per delivery rather than a mutex: see
-	// [Backend.recovered].
-	sick atomic.Bool
+	// failures numbers the background failures of every source
+	// ([sourceFailure]).
+	failures atomic.Uint64
 }
 
 // init finishes construction once a client exists.
@@ -155,28 +153,6 @@ func (b *Backend) call(ctx context.Context) (context.Context, context.CancelFunc
 		return ctx, func() {}
 	}
 	return context.WithTimeout(ctx, b.cfg.APITimeout)
-}
-
-// degraded records a background failure, which the specification makes Health's job
-// because there is no call to return it from.
-func (b *Backend) degraded(err error) {
-	if err != nil {
-		b.sick.Store(true)
-		b.health.Degraded(err)
-	}
-}
-
-// recovered records that the background path is working again, and is the one
-// half of the health state machine that has to be cheap.
-//
-// A failure is rare and a delivery is not, so "the driver is working" cannot
-// be reported per delivery through [driverkit.Health] — its state is behind a
-// mutex. The atomic flag is what makes the common case one relaxed load: only
-// a source that has actually seen a failure calls Ready, and it calls it once.
-func (b *Backend) recovered() {
-	if b.sick.CompareAndSwap(true, false) {
-		b.health.Ready()
-	}
 }
 
 // OpenSink opens a publication channel to one topic.
