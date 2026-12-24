@@ -404,7 +404,10 @@ type Config struct {
 	MaxFrameSize uint32
 	// MaxSessions bounds the sessions on one connection. This driver opens
 	// one session per link, so it also bounds the sinks and sources one
-	// client may have open. Zero means go-amqp's default of 65536.
+	// client may have open; a source may add two links to its own, one for
+	// dead letters and one for moves to the back. The peer has a bound too,
+	// 64 on RabbitMQ by default, and the lower one counts. Zero means
+	// go-amqp's default of 65536.
 	MaxSessions uint16
 
 	// SenderSettle is how a sending link settles its transfers. The zero
@@ -441,11 +444,15 @@ type Config struct {
 	// OperationTimeout bounds one attach, detach or disposition round trip
 	// whose caller's context has no deadline. Zero means
 	// DefaultOperationTimeout. It is never a second deadline on a caller
-	// that has one.
+	// that has one. An attach goes on when the call that started it gives
+	// up, so that the next call finds the link: for this long from its
+	// start, or to that call's deadline when it is later.
 	OperationTimeout time.Duration
 	// WriteTimeout bounds one frame write. Zero means DefaultWriteTimeout;
 	// a negative value defers to the underlying connection, which is
-	// go-amqp's own escape and means no deadline at all.
+	// go-amqp's own escape and means no deadline at all. A call whose
+	// context has a deadline bounds its frames by that instead, and a frame
+	// may reach the socket up to 2 seconds after it.
 	WriteTimeout time.Duration
 
 	// Backoff is the dial loop's policy. The zero value is

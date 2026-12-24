@@ -484,32 +484,32 @@ func (s *Source) deadLetter(ctx context.Context, d *mq.DriverDelivery, h *held, 
 		_ = s.table.Complete(d.Token, err)
 		return s.b.errs.Map(mq.OpNack, s.topic, s.subscription, err)
 	}
-	link, err := s.deadLetterLink(ctx, addr)
-	if err != nil {
-		return s.deadLetterFailed(d, s.b.errs.Map(mq.OpNack, s.topic, s.subscription, err))
+	copyMsg := deadLetterCopy(h.msg, o.Reason, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
+	dropReserved(copyMsg, s.b.profile.brokerHeader)
+	if s.b.profile.ChecksUserID {
+		restateUserID(copyMsg, s.b.ownUser())
 	}
 	// The copy is a publication and is bounded like one: the caller's
 	// context may carry no deadline, and a peer that never answers must not
 	// hold the delivery in settling for ever.
 	sctx, cancel := s.b.bound(ctx)
 	defer cancel()
-	copyMsg := deadLetterCopy(h.msg, o.Reason, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
-	dropReserved(copyMsg, s.b.profile.brokerHeader)
-	if s.b.profile.ChecksUserID {
-		restateUserID(copyMsg, s.b.ownUser())
+	link, err := s.dead.take(sctx, addr)
+	if err != nil {
+		return s.deadLetterFailed(d, s.b.errs.Map(mq.OpNack, s.topic, s.subscription, err))
 	}
 	rec, err := link.snd.SendWithReceipt(sctx, copyMsg, nil)
+	s.dead.sent(ctx, link, err)
 	if err != nil {
-		s.dropDeadLetterLink(ctx, link, err)
 		return s.deadLetterFailed(d, s.b.errs.MapNet(mq.OpNack, s.topic, s.subscription, err, sentDuringSend(err)))
 	}
 	state, werr := rec.Wait(sctx)
+	s.dead.answered(ctx, link, werr)
 	if werr != nil {
 		// The copy may exist and may not. Nothing is destroyed and the
 		// delivery stays settleable, so the message is still in the broker
 		// either way — which is the outcome the specification wants when the copy's fate is
 		// unknown.
-		s.dropDeadLetterLink(ctx, link, werr)
 		return s.deadLetterFailed(d, s.b.errs.MapNet(mq.OpNack, s.topic, s.subscription, werr, true))
 	}
 	if oerr := outcomeError(state); oerr != nil {
@@ -579,86 +579,22 @@ func (s *Source) deadLetterFailed(d *mq.DriverDelivery, mapped error) error {
 	return mapped
 }
 
-// dropDeadLetterLink forgets a dead-letter link whose transfer failed because
-// the link, its session or its connection went away, so that the next
-// rejection attaches a fresh one instead of failing on the dead one.
-func (s *Source) dropDeadLetterLink(ctx context.Context, link *senderLink, err error) {
-	s.dropSendingLink(ctx, link, err, &s.dlLink)
-}
-
-// dropSendingLink is [Source.dropDeadLetterLink] for the link slot names.
-func (s *Source) dropSendingLink(ctx context.Context, link *senderLink, err error, slot **senderLink) {
-	if !isTransportGone(err) {
-		return
-	}
-	s.dlmu.Lock()
-	if *slot != link {
-		s.dlmu.Unlock()
-		return
-	}
-	*slot = nil
-	s.dlmu.Unlock()
-	dctx, cancel := s.b.bound(ctx)
-	defer cancel()
-	_ = detachSender(dctx, link)
-}
-
-// deadLetterLink attaches this source's dead-letter sending link, or returns the
-// one it has.
+// copyOptions are the attach's own for the two links a source sends copies on.
 //
-// The link lives on the source's own session and is attached lazily, on the
-// first rejection: a source that attached one at open would hold a link on every
-// subscription whether or not anything is ever rejected, and on a broker with a
-// per-connection link ceiling that is a cost every consumer pays for a path most
-// of them never take.
-func (s *Source) deadLetterLink(ctx context.Context, addr string) (*senderLink, error) {
-	return s.sendingLink(ctx, addr, &s.dlLink)
-}
-
-// sendingLink is [Source.deadLetterLink] for the link slot names: the
-// dead-letter route's, or the move to the back's ([UndecodableToBack]), which
-// has a slot of its own so that neither detaches a link the other is sending
-// on.
-func (s *Source) sendingLink(ctx context.Context, addr string, slot **senderLink) (*senderLink, error) {
-	s.dlmu.Lock()
-	defer s.dlmu.Unlock()
-	// Close marks the source closing before it takes dlmu to detach these
-	// links, so a link attached after this look is one Close detaches.
-	if s.isClosing() {
-		return nil, s.errClosed
-	}
-	_, gen, err := s.b.connection()
-	if err != nil {
-		return nil, err
-	}
-	if *slot != nil && (*slot).gen == gen {
-		return *slot, nil
-	}
-	old := *slot
-	*slot = nil
-	actx, cancel := s.b.bound(ctx)
-	defer cancel()
-	if old != nil {
-		_ = detachSender(actx, old)
-	}
-	// The copy is a publication like any other, so it asks for the same kind
-	// of target node a sink does. Without it a profile that routes by node
-	// kind -- Artemis's `queue` capability for a JMS queue -- has its
-	// dead-letter copy routed by the address's own default, which on an
-	// auto-created or mixed address is multicast with no queue behind it: the
-	// copy is accepted and dropped, and the original is rejected as if it had
-	// landed. Only the node kind is taken from the publisher's options; its
-	// link name would collide with the sink's on the same connection.
-	link, err := s.b.attachSender(actx, addr, &amqp.SenderOptions{
+// The copy is a publication like any other, so it asks for the same kind of
+// target node a sink does. Without it a profile that routes by node kind --
+// Artemis's `queue` capability for a JMS queue -- has its dead-letter copy
+// routed by the address's own default, which on an auto-created or mixed
+// address is multicast with no queue behind it: the copy is accepted and
+// dropped, and the original is rejected as if it had landed. Only the node kind
+// is taken from the publisher's options; its link name would collide with the
+// sink's on the same connection.
+func (s *Source) copyOptions() *amqp.SenderOptions {
+	return &amqp.SenderOptions{
 		SettlementMode:              deadLetterSettle(s.b.cfg.SenderSettle).amqpMode(),
 		RequestedReceiverSettleMode: s.b.cfg.ReceiverSettle.amqpMode(),
 		TargetCapabilities:          s.b.cfg.Publisher.TargetCapabilities,
-	})
-	if err != nil {
-		return nil, err
 	}
-	*slot = link
-	return link, nil
 }
 
 // deadLetterSettle is the settlement mode a source's dead-letter link attaches

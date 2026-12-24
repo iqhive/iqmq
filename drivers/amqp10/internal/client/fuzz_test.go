@@ -102,15 +102,20 @@ const (
 // `gocritic`'s deferInLoop names and which a fuzzer's million executions would
 // make real.
 func sendBounded(ctx context.Context, snd *FakeSender, m *amqp.Message, holding bool) error {
-	if !holding {
-		return snd.Send(ctx, m, nil)
+	if holding {
+		// A held transfer's disposition never arrives on its own and this
+		// script is one goroutine, so nothing could resolve it and a plain
+		// context would park here for ever.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Millisecond)
+		defer cancel()
 	}
-	// A held transfer's disposition never arrives on its own and this script is
-	// one goroutine, so nothing could resolve it and a plain context would park
-	// here for ever.
-	sctx, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
-	defer cancel()
-	return snd.Send(sctx, m, nil)
+	rec, err := snd.SendWithReceipt(ctx, m, nil)
+	if err != nil {
+		return err
+	}
+	_, err = rec.Wait(ctx)
+	return err
 }
 
 // runFakeScript is the target's body, in a function of its own so that a

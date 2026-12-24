@@ -63,8 +63,9 @@ the subject.
   and outgoing windows belong to the session and every link on it shares them,
   so a sink and a source on one session would make a stalled consumer throttle
   an unrelated publisher. A session costs one BEGIN frame and one channel
-  number, of which there are 65,536.
-  _Verified against: AMQP 1.0 §2.5.6; `drivers/amqp10/links.go`; the specification._
+  number. The peer says how many of those a connection may have: 65,536 on
+  Artemis 2.44.0, 32,768 on Classic 6.2.0 and 64 on RabbitMQ 4.3.5.
+  _Verified against: AMQP 1.0 §2.5.6; `drivers/amqp10/links.go`; the `channel-max` of each pinned broker; the specification._
 - **`released` does not count a delivery attempt and `modified{delivery-failed}`
   does.** This is the difference between a driver whose `MaxAttempts` policy
   works and one whose attempt count never rises. Nack means "I tried and
@@ -131,6 +132,37 @@ until the callback runs. A synchronous publication's body is not
 copied; an asynchronous one's is, because the library holds the message until
 its disposition.
 
+**A publish whose context ends part-way costs its link, not the connection.**
+go-amqp sends a message larger than the peer's max-frame-size (128 KiB on
+RabbitMQ 4, Artemis and Classic) in several frames, and stops between two of
+them when the context ends. Anything sent on the link after that is a protocol
+error, so the sink detaches the link, and the next publish attaches another.
+Before the detach it waits for the answers to the publications already on the
+link, for `Config.OperationTimeout` at most. Without that wait they would be
+ambiguous, and the broker could store a later message first. A publish that
+comes meanwhile waits as well, up to its own deadline, or for
+`Config.OperationTimeout` when it has none. The dead-letter copy and
+`UndecodableToBack` replace their links the same way.
+
+A message of one frame goes out whole or not at all, and a publish that timed out
+waiting for the peer's credit has sent nothing. Neither costs the link.
+
+Up to v1.1.6 the link was kept. The next publish on it then closed the
+connection on Artemis and Classic, for every consumer and publisher that shared
+it, and failed with `InvalidArgument`, which says not to retry, on RabbitMQ. A
+publish whose deadline passed while a frame was in the socket closed the
+connection by itself on all three, because go-amqp makes the deadline the
+socket's, and a settlement could do the same. The driver now allows a frame of
+either 2 seconds more.
+
+**An attach goes on when the call that started it gives up.** The next call
+finds the link. The attach ends after `Config.OperationTimeout`, or at the
+deadline of the call that started it when that is later. That holds for a
+source's link too. Up to v1.1.6 the attach ended with the call, and Artemis
+closed the connection over the session left half begun ("unexpected remote
+channel number 65535"): 24 publishers with deadlines under 2 ms cost one client
+51 connections in eight seconds.
+
 ## Consume path
 
 One receiving link per source, on a session of its own, attached by the **first
@@ -143,7 +175,7 @@ for a delivery. The generation bump and the token invalidation after a
 reconnection are *eager*, because those are the correctness half — a settlement
 must be refused from the instant the connection died — and the attach is lazy
 because it cannot be done well eagerly: a supervisor re-attaching thirty links
-has no caller's context and no good answer to "the fourth attach was refused".
+has no good answer to "the fourth attach was refused".
 
 The observable consequence is one failed fetch per reconnection, which is what a
 caller of an at-least-once driver already handles. The observable consequence
@@ -182,9 +214,10 @@ as a rejection, so a profile can choose instead:
   and accepts the original once the broker has accepted the copy. The move runs
   on a goroutine the source owns, under the backend's lifetime and
   `Config.OperationTimeout` rather than the fetch's context, and the source's
-  `Close` waits for it. A move the broker refuses as unauthorised, on the link
-  or the transfer, is final for that source: the delivery, and every later one
-  it cannot decode, is settled as the default settles it, and
+  `Close` waits for it, for twice that time at most: once for the copy and once
+  for the original. A move the broker refuses as unauthorised, on the link or
+  the transfer, is final for that source: the delivery, and every later one it
+  cannot decode, is settled as the default settles it, and
   `Stats.MovesAbandoned` counts them. A copy the broker rejects for another
   reason, such as a full queue, is not final. It and every other failure give
   the original back `modified{delivery-failed}`, so

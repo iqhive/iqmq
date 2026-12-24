@@ -86,9 +86,13 @@ type Session interface {
 }
 
 // Sender is one sending link.
+//
+// A transfer that fails with a [*CutError] has spoiled its link. After any
+// other failure a link that is still attached can carry the next one.
 type Sender interface {
-	// Send transfers a message and waits for the peer's disposition, or
-	// returns as soon as the frame has been written when opts.Settled is set.
+	// Send transfers a message settled, and returns once it has been written.
+	// It refuses a transfer without opts.Settled, which has an answer to wait
+	// for: that is SendWithReceipt's.
 	Send(ctx context.Context, m *amqp.Message, opts *amqp.SendOptions) error
 	// SendWithReceipt transfers a message and returns a receipt that resolves
 	// to the peer's disposition. It is what makes an asynchronous publication
@@ -105,6 +109,20 @@ type Sender interface {
 	Close(ctx context.Context) error
 }
 
+// CutError is a transfer that stopped after it had begun: the peer has a part
+// of the delivery, or has yet to see a delivery whose ID was used. Anything more
+// on the link is a protocol error.
+type CutError struct {
+	// Err is why the transfer stopped.
+	Err error
+}
+
+// Error is the cause's own text.
+func (e *CutError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the cause.
+func (e *CutError) Unwrap() error { return e.Err }
+
 // Receipt is a transfer whose disposition has not arrived yet.
 //
 // It is an interface and not go-amqp's struct because the struct's only useful
@@ -114,7 +132,8 @@ type Sender interface {
 // already left the socket, so the outcome is ambiguous.
 type Receipt interface {
 	// Wait blocks until the peer's disposition arrives, ctx is done or the
-	// link dies.
+	// link dies. One call may wait at a time, and a later one gets the
+	// disposition as well.
 	Wait(ctx context.Context) (amqp.DeliveryState, error)
 	// DeliveryTag correlates the receipt with its transfer.
 	DeliveryTag() []byte

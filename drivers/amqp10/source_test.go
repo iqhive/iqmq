@@ -417,6 +417,76 @@ func TestAMoveToTheBackOutlivesTheFetchThatStartedIt(t *testing.T) {
 	}
 }
 
+// movedToTheBack is the copies the peer has been sent at the source's own
+// address, oldest first.
+func movedToTheBack(f *fixture) []*amqp.Message {
+	var out []*amqp.Message
+	for _, conn := range f.peer.Conns() {
+		for _, snd := range conn.Senders() {
+			if snd.Address() == "topic::sub" {
+				out = append(out, snd.Sent()...)
+			}
+		}
+	}
+	return out
+}
+
+// TestAMoveToTheBackOutlivesTheCloseOfItsSource closes a source while a move
+// attaches its link, as a worker does that takes one message and ends: the
+// message behind the undecodable one arrives in that time.
+//
+// A close that ended the wait for the link gave the delivery back as a failed
+// move, and RabbitMQ dropped the message after 20 such workers. Given back
+// uncounted, it would be the next worker's first message again, and a job that
+// takes one message at a time would not get past it.
+func TestAMoveToTheBackOutlivesTheCloseOfItsSource(t *testing.T) {
+	p := testProfile()
+	p.Undecodable = aq.UndecodableToBack
+	f := openWith(t, p, aq.Config{}, newPeer())
+	src := f.source(mq.SourceConfig{Prefetch: 4})
+	rcv, first := deliverAndFetch(t, f, src, "first", "readable")
+
+	letGo := f.peer.HoldSessions()
+	defer letGo()
+	rcv.Deliver(&amqp.Message{DeliveryTag: []byte("bad"), Sequence: [][]any{{int64(1)}}}, message("second", "readable too"))
+	second := fetchOne(t, src, budget)
+	for _, d := range []*mq.DriverDelivery{&first, &second} {
+		if err := src.Settler().Ack(context.Background(), d); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+	}
+	conn := f.peer.LastConn()
+	waitFor(t, budget, "the session of the move's link", func() bool { return conn.ParkedSessions() == 1 })
+	closed := make(chan error, 1)
+	go func() { closed <- src.Close() }()
+	select {
+	case err := <-closed:
+		t.Fatalf("Close returned (%v) while a move attached its link", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	letGo()
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var got []client.Disposition
+	for _, d := range rcv.Dispositions() {
+		if d.Tag == "bad" {
+			got = append(got, d.Disposition)
+		}
+	}
+	if len(got) != 1 || got[0].Outcome != client.OutcomeAccepted {
+		t.Errorf("the original was settled %+v, want accepted once its copy was", got)
+	}
+	if n := len(movedToTheBack(f)); n != 1 {
+		t.Errorf("%d copies went to the back, want 1", n)
+	}
+	for _, snd := range conn.Senders() {
+		if !snd.Detached() || !senderSession(conn, snd).Ended() {
+			t.Errorf("Close left the link to %s attached", snd.Address())
+		}
+	}
+}
+
 // endsOnTake is a fetch ctx whose deadline passes the moment the receiver has
 // handed its last delivery over: Err is nil while rcv still holds one and the
 // deadline's error once it holds none, which is a deadline that falls between

@@ -1,9 +1,11 @@
 package client
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	amqp "github.com/iqhive/go-amqp"
 )
@@ -67,6 +69,8 @@ type Fake struct {
 	sends    int
 	// hold parks every dial until it is closed. Nil means dials proceed.
 	hold chan struct{}
+	// begin is hold for every session.
+	begin chan struct{}
 }
 
 // SendPlan is what the peer does with one transfer.
@@ -84,6 +88,22 @@ type SendPlan struct {
 	// Hold withholds the disposition: the receipt does not resolve until the
 	// test resolves it, the link dies or the context is done.
 	Hold bool
+	// Cut stops the transfer part-way, as go-amqp does with a message of
+	// several frames when its context ends between two of them. The transfer
+	// waits for the end of its context and then fails with a [CutError], around
+	// Err when that is set and around go-amqp's transfer-limit-exceeded when it
+	// is not, and the peer is left with a part of a delivery. It closes the
+	// connection on any transfer that follows on the link, which is what
+	// Artemis and Classic do.
+	Cut bool
+	// NoCredit grants the transfer no credit: it waits for the end of its
+	// context and then fails with nothing sent, and the link can carry the
+	// next one.
+	NoCredit bool
+	// Late, when it is set, keeps the call from returning until it is closed,
+	// although the peer has the whole transfer: a goroutine can lose the
+	// processor there.
+	Late <-chan struct{}
 }
 
 // NewFake returns a scripted peer with the given connection properties, which
@@ -130,6 +150,35 @@ func (f *Fake) HoldDials() func() {
 			close(hold)
 		})
 	}
+}
+
+// HoldSessions parks every session begun from now until the returned function
+// is called, and returns that function. Calling it twice is harmless.
+//
+// A session whose context ends while it is parked is one go-amqp abandons: it
+// ends the session when the next one is begun, and Artemis closes the
+// connection when it has not answered the first by then. The peer does the
+// same.
+func (f *Fake) HoldSessions() func() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	hold := make(chan struct{})
+	f.begin = hold
+	return sync.OnceFunc(func() {
+		f.mu.Lock()
+		if f.begin == hold {
+			f.begin = nil
+		}
+		f.mu.Unlock()
+		close(hold)
+	})
+}
+
+// sessionHold is what [Fake.HoldSessions] parks a session on, or nil.
+func (f *Fake) sessionHold() chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.begin
 }
 
 // RefuseAttach refuses every attach to addr with err, in either direction.
@@ -269,11 +318,18 @@ type FakeConn struct {
 	done     chan struct{}
 	err      error
 	closed   bool
+	// parked is how many sessions wait on [Fake.HoldSessions], and abandoned
+	// is set once one of them was left there.
+	parked    int
+	abandoned bool
 }
 
 // NewSession begins a session, or fails when the connection is dead.
 func (c *FakeConn) NewSession(ctx context.Context, _ *amqp.SessionOptions) (Session, error) {
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.await(ctx); err != nil {
 		return nil, err
 	}
 	c.mu.Lock()
@@ -287,6 +343,52 @@ func (c *FakeConn) NewSession(ctx context.Context, _ *amqp.SessionOptions) (Sess
 	s := &FakeSession{conn: c}
 	c.sessions = append(c.sessions, s)
 	return s, nil
+}
+
+// await parks a session on [Fake.HoldSessions], and closes the connection when
+// an earlier one was abandoned there.
+func (c *FakeConn) await(ctx context.Context) error {
+	c.mu.Lock()
+	abandoned := c.abandoned
+	c.parked++
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		c.parked--
+		c.mu.Unlock()
+	}()
+	if abandoned {
+		err := closedBy("unexpected remote channel number 65535")
+		c.Kill(err)
+		return err
+	}
+	hold := c.peer.sessionHold()
+	if hold == nil {
+		return nil
+	}
+	select {
+	case <-hold:
+		return nil
+	case <-c.done:
+		return c.Err()
+	case <-ctx.Done():
+		c.mu.Lock()
+		c.abandoned = true
+		c.mu.Unlock()
+		return ctx.Err()
+	}
+}
+
+// ParkedSessions is how many sessions wait on [Fake.HoldSessions].
+func (c *FakeConn) ParkedSessions() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.parked
+}
+
+// closedBy is the error of a connection the peer closed for the reason given.
+func closedBy(why string) *amqp.ConnError {
+	return &amqp.ConnError{RemoteErr: &amqp.Error{Condition: amqp.ErrCondInternalError, Description: why}}
 }
 
 // Properties is the peer's connection-properties map.
@@ -378,7 +480,7 @@ func (s *FakeSession) NewSender(ctx context.Context, target string, opts *amqp.S
 	if s.err != nil {
 		return nil, s.err
 	}
-	snd := &FakeSender{sess: s, addr: target}
+	snd := &FakeSender{sess: s, addr: target, gone: make(chan struct{})}
 	if opts != nil {
 		snd.targetCaps = opts.TargetCapabilities
 		snd.settled = opts.SettlementMode != nil && *opts.SettlementMode == amqp.SenderSettleModeSettled
@@ -471,6 +573,11 @@ type FakeSender struct {
 	// settled is a link attached SenderSettleModeSettled, on which go-amqp
 	// refuses SendWithReceipt.
 	settled bool
+	// writing is held by the one transfer under way, as go-amqp's Sender has
+	// it: a transfer waits for it whatever its context says.
+	writing sync.Mutex
+	// gone is closed once the link is detached.
+	gone chan struct{}
 
 	mu       sync.Mutex
 	sent     []*amqp.Message
@@ -478,6 +585,9 @@ type FakeSender struct {
 	maxSize  uint64
 	err      error
 	detached bool
+	// part says that the peer holds a part of a delivery ([SendPlan.Cut]), so
+	// the link can carry no more.
+	part bool
 }
 
 // SetMaxMessageSize sets the ceiling the peer declared on attach.
@@ -538,9 +648,19 @@ func (s *FakeSender) Detach(err error) {
 	held := s.held
 	s.held = nil
 	s.mu.Unlock()
+	close(s.gone)
 	for _, r := range held {
 		r.resolve(nil, err)
 	}
+}
+
+// Part reports whether the peer holds a part of a delivery on this link, which
+// is how a test knows that a transfer planned with [SendPlan.Cut] is waiting
+// for the end of its context.
+func (s *FakeSender) Part() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.part
 }
 
 // Detached reports whether the link has been detached.
@@ -550,28 +670,14 @@ func (s *FakeSender) Detached() bool {
 	return s.detached
 }
 
-// Send transfers a message and waits for its disposition.
+// Send transfers a message settled: there is no disposition to wait for, which
+// is what makes ConfirmNone cost no round trip.
 func (s *FakeSender) Send(ctx context.Context, m *amqp.Message, opts *amqp.SendOptions) error {
-	r, err := s.transfer(ctx, m)
-	if err != nil {
-		return err
+	if !settled(opts) {
+		return errSendUnsettled
 	}
-	if opts != nil && opts.Settled {
-		// A settled transfer has no disposition to wait for, which is what
-		// makes ConfirmNone cost no round trip.
-		return nil
-	}
-	state, err := r.Wait(ctx)
-	if err != nil {
-		return err
-	}
-	if rej, ok := state.(*amqp.StateRejected); ok {
-		if rej.Error != nil {
-			return rej.Error
-		}
-		return errRejectedNoReason
-	}
-	return nil
+	_, err := s.transfer(ctx, m)
+	return err
 }
 
 // SendWithReceipt transfers a message and defers its disposition.
@@ -588,8 +694,11 @@ func (s *FakeSender) SendWithReceipt(ctx context.Context, m *amqp.Message, _ *am
 
 // transfer is the one place a message leaves for the peer.
 func (s *FakeSender) transfer(ctx context.Context, m *amqp.Message) (*fakeReceipt, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	s.writing.Lock()
+	defer s.writing.Unlock()
+	if ctx.Err() != nil {
+		// go-amqp may still send the whole of it, or nothing.
+		return nil, errNoCredit
 	}
 	plan := s.sess.conn.peer.nextSendPlan()
 	if s.sess.conn.peer.refusesUser(m) {
@@ -602,12 +711,33 @@ func (s *FakeSender) transfer(ctx context.Context, m *amqp.Message) (*fakeReceip
 		s.mu.Unlock()
 		return nil, s.err
 	}
+	if s.part {
+		s.mu.Unlock()
+		err := closedBy("Illegal multiplex of deliveries on same link")
+		s.sess.conn.Kill(err)
+		return nil, err
+	}
 	if s.maxSize > 0 && bodyLen(m) > s.maxSize {
 		// A definite refusal the peer makes before the frame is written,
 		// which is the half of the ambiguity distinction that must stay
 		// definite.
 		s.mu.Unlock()
 		return nil, &amqp.Error{Condition: amqp.ErrCondMessageSizeExceeded, Description: "message size exceeds the link's maximum"}
+	}
+	if plan.Cut || plan.NoCredit {
+		s.part = plan.Cut
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+		case <-s.gone:
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return nil, s.err
+		}
+		if plan.NoCredit {
+			return nil, errNoCredit
+		}
+		return nil, &CutError{Err: cmp.Or(plan.Err, errNoCredit)}
 	}
 	if plan.Err != nil {
 		s.mu.Unlock()
@@ -617,15 +747,18 @@ func (s *FakeSender) transfer(ctx context.Context, m *amqp.Message) (*fakeReceip
 	r := &fakeReceipt{tag: m.DeliveryTag, done: make(chan struct{})}
 	if plan.Hold {
 		s.held = append(s.held, r)
-		s.mu.Unlock()
-		return r, nil
 	}
 	s.mu.Unlock()
-	state := plan.State
-	if state == nil {
-		state = &amqp.StateAccepted{}
+	if !plan.Hold {
+		state := plan.State
+		if state == nil {
+			state = &amqp.StateAccepted{}
+		}
+		r.resolve(state, nil)
 	}
-	r.resolve(state, nil)
+	if plan.Late != nil {
+		<-plan.Late
+	}
 	return r, nil
 }
 
@@ -662,6 +795,8 @@ func bodyLen(m *amqp.Message) uint64 {
 type fakeReceipt struct {
 	tag  []byte
 	done chan struct{}
+	// waiting is set while a Wait is under way ([errTwoWaits]).
+	waiting atomic.Bool
 
 	mu    sync.Mutex
 	state amqp.DeliveryState
@@ -683,6 +818,10 @@ func (r *fakeReceipt) resolve(state amqp.DeliveryState, err error) {
 
 // Wait blocks until the disposition arrives, or the context is done.
 func (r *fakeReceipt) Wait(ctx context.Context) (amqp.DeliveryState, error) {
+	if !r.waiting.CompareAndSwap(false, true) {
+		return nil, errTwoWaits
+	}
+	defer r.waiting.Store(false)
 	select {
 	case <-r.done:
 		r.mu.Lock()
@@ -1005,8 +1144,14 @@ func (r *FakeReceiver) Close(context.Context) error {
 // because they stand for things a CLIENT LIBRARY says and the driver's error
 // table is what turns those into the model.
 var (
-	errRejectedNoReason = errors.New("amqp: the peer rejected the message without specifying an error")
-	errUnknownOutcome   = errors.New("amqp: the disposition names no terminal outcome")
+	errUnknownOutcome = errors.New("amqp: the disposition names no terminal outcome")
+	errSendUnsettled  = errors.New("amqp: Send carries settled transfers only")
+	// errTwoWaits is for the second of two waits for one receipt at a time.
+	// go-amqp gives the answer to one of them, and the other goes without.
+	errTwoWaits = errors.New("amqp: another call waits for this receipt")
+	// errNoCredit is go-amqp's answer to a transfer whose context ended before
+	// its first frame, or between two later ones.
+	errNoCredit error = &amqp.Error{Condition: amqp.ErrCondTransferLimitExceeded, Description: "credit limit exceeded for sending link"}
 	// errReceiptOnSettledLink is go-amqp's own words for the refusal.
 	errReceiptOnSettledLink = errors.New("SendWithReceipt cannot be called from Senders configured with SenderSettleModeSettled")
 )

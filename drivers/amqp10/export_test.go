@@ -28,6 +28,16 @@ func HoldSlotRecordsForTest(s *Source) (letGo func()) {
 	return s.hmu.Unlock
 }
 
+// HoldQueueForTest takes the lock a sink keeps its asynchronous publications
+// under and returns the function that lets it go, for this package's tests only.
+//
+// A publication joins the queue once its transfer has gone out, so a test that
+// holds this lock can ask what may happen in between.
+func HoldQueueForTest(s *Sink) (letGo func()) {
+	s.amu.Lock()
+	return s.amu.Unlock
+}
+
 // CreditEpochForTest is the source's credit window epoch, which every reset
 // moves on, for this package's tests only.
 //

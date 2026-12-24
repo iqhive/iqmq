@@ -574,6 +574,13 @@ doing it silently.
     consumer of the same queue the message without it, so `MetadataNativeStrict`
     refuses it with `MessageTooLarge` (see **Headers & limits**). Up to v1.1.2 it
     was published, and lost on the other profile.
+11. **More than 64 sinks and sources on one client.** RabbitMQ allows an AMQP
+    1.0 connection 64 sessions (`session_max_per_connection`), where it allows
+    an AMQP 0-9-1 one 2,047 channels. Each sink and source takes a session, and
+    a source takes another when it first moves an undecodable message to the
+    back of its queue. One too many closes the connection for all of them, and
+    can leave the client hanging for good. Open a second client, or raise the
+    broker's limit.
 
 The specification marks this profile itself **(verify)** and marks `x-delivery-count →
 Attempt (quorum queues)` **(verify)**. Nothing in this increment ran against a

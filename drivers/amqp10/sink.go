@@ -50,8 +50,7 @@ type Sink struct {
 	receipt bool
 	mapper  *Mapper
 	bufs    sync.Pool
-
-	link *senderLink
+	out     sendSlot
 
 	// The asynchronous publication queue and the ONE goroutine that resolves
 	// it. The specification forbids a goroutine per message, and a receipt's Wait blocks,
@@ -90,6 +89,9 @@ type pendingPub struct {
 	// worker hears about late is charged to that link and not to the one
 	// that may have replaced it since.
 	link *senderLink
+	// heard is nil unless [Sink.awaitQueued] waits for the answer, and is
+	// closed when that wait has ended.
+	heard chan struct{}
 }
 
 // receiptWaiter is the part of the client's receipt a pending publication uses.
@@ -149,6 +151,8 @@ func (b *Backend) newSink(cfg mq.SinkConfig) (*Sink, error) {
 	}
 	s.bufs.New = func() any { return NewBuf() }
 	s.queued.L = &s.amu
+	s.closing = make(chan struct{})
+	s.out = sendSlot{b: b, opts: s.senderOptions, closing: s.closing, errClosed: s.errClosed, queued: s.awaitQueued}
 	return s, nil
 }
 
@@ -196,35 +200,40 @@ func (s *Sink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions)
 	if err != nil {
 		return s.refuse(err)
 	}
-	link, err := s.sender(ctx)
+	link, err := s.out.take(ctx, s.address)
 	if err != nil {
-		return s.fail(ctx, err, false, nil)
+		return s.fail(err, false)
 	}
 	if s.confirm == mq.ConfirmNone {
 		// Fire and forget: the transfer is pre-settled, so no disposition is
 		// coming and the call costs one frame and no round trip. A failure
 		// here is a failure to WRITE, which is local admission failing — what
 		// the specification makes ConfirmNone's boundary — and is therefore definite.
-		if err := link.snd.Send(ctx, msg, &amqp.SendOptions{Settled: true}); err != nil {
-			return s.fail(ctx, err, false, link)
+		err := link.snd.Send(ctx, msg, &amqp.SendOptions{Settled: true})
+		s.out.sent(ctx, link, err)
+		if err != nil {
+			return s.fail(err, false)
 		}
+		s.out.answered(ctx, link, nil)
 		s.fillReceipt(m, nil)
 		return nil
 	}
 	rec, err := link.snd.SendWithReceipt(ctx, msg, nil)
+	s.out.sent(ctx, link, err)
 	if err != nil {
-		return s.fail(ctx, err, sentDuringSend(err), link)
+		return s.fail(err, sentDuringSend(err))
 	}
 	state, werr := rec.Wait(ctx)
+	s.out.answered(ctx, link, werr)
 	if werr != nil {
 		s.b.ambiguous.Add(1)
-		return s.fail(ctx, werr, true, link)
+		return s.fail(werr, true)
 	}
 	if oerr := outcomeError(state); oerr != nil {
 		// The disposition ARRIVED and said no. That is a definite answer, and
 		// reporting it as ambiguous would make every rejection something a
 		// caller has to reconcile.
-		return s.fail(ctx, oerr, false, link)
+		return s.fail(oerr, false)
 	}
 	s.fillReceipt(m, state)
 	return nil
@@ -279,24 +288,30 @@ func (s *Sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 		buf.data[0] = append([]byte(nil), msg.Data[0]...)
 		msg.Data = buf.data[:1]
 	}
-	link, err := s.sender(ctx)
+	link, err := s.out.take(ctx, s.address)
 	if err != nil {
 		s.release(buf)
-		return s.fail(ctx, err, false, nil)
+		return s.fail(err, false)
 	}
 	rec, err := link.snd.SendWithReceipt(ctx, msg, nil)
 	if err != nil {
+		s.out.sent(ctx, link, err)
 		s.release(buf)
 		// A non-nil immediate error means done does not run.
-		return s.fail(ctx, err, sentDuringSend(err), link)
+		return s.fail(err, sentDuringSend(err))
 	}
-	if !s.enqueue(&pendingPub{msg: m, rec: rec, done: done, buf: buf, link: link}) {
+	// Queued before the turn passes on, so that awaitQueued finds every
+	// publication of a link the next transfer spoils.
+	queued := s.enqueue(&pendingPub{msg: m, rec: rec, done: done, buf: buf, link: link})
+	s.out.sent(ctx, link, nil)
+	if !queued {
+		s.out.answered(ctx, link, nil)
 		s.release(buf)
 		// The sink closed between the send and the queueing. The transfer has
 		// left, so the outcome is unknown rather than failed — and the
 		// callback is the place that has to say so, because the specification promises it
 		// runs exactly once for a publication that was admitted.
-		done(s.fail(ctx, mq.ErrSettlementUnknown, true, link))
+		done(s.fail(mq.ErrSettlementUnknown, true))
 		return nil
 	}
 	return nil
@@ -373,13 +388,9 @@ func (s *Sink) Close() error {
 	s.worker.Do(func() { close(s.workerEnd) })
 	<-s.workerEnd
 
-	s.mu.Lock()
-	link := s.link
-	s.link = nil
-	s.mu.Unlock()
 	ctx, cancel := s.b.bound(context.Background())
 	defer cancel()
-	err := detachSender(ctx, link)
+	err := s.out.close(ctx)
 	s.b.forget(nil, s)
 	if err != nil && !isTransportGone(err) {
 		// A detach that failed because the link was already gone is not a
@@ -395,84 +406,10 @@ func (s *Sink) Close() error {
 // dispositions had not arrived, so the answer is that nobody knows — and the specification makes the alternative a disqualifier. The link is dropped so that the
 // next publication attaches a new one under the new generation.
 func (s *Sink) connectionLost() {
-	s.mu.Lock()
-	s.link = nil
-	s.mu.Unlock()
 	// The worker's own Wait is already failing with the dead link's error,
 	// which the publish rules map as ambiguous; nothing has to be drained
-	// here. What dropping the link does is stop the NEXT publication using it,
-	// which would otherwise fail every publication until the caller happened
-	// to close and reopen the publisher.
-}
-
-// linkLost is [Sink.connectionLost] for a link that died on a connection that
-// did not.
-//
-// It drops the link so that the next publication attaches a new one. Without
-// it the generation check in [Sink.sender] hands back the dead link for ever,
-// because a link detach does not bump the connection generation -- so a sink
-// whose destination was deleted and recreated, or whose link a same-named
-// client stole, fails every publication until the caller happens to close and
-// reopen the publisher.
-//
-// It acts only while link is still the current one. The resolve loop hears
-// about a dead link's receipts after a publication may already have attached
-// its replacement, and dropping the replacement then would orphan a healthy
-// link and its session and make the next publication attach a third. And
-// unlike a dead connection, a detached link leaves its session begun on a
-// connection this client keeps, so the session is ended here.
-//
-// The detach is bounded afresh rather than by ctx, which is the failed
-// publication's: a caller whose deadline has passed must not leave the dead
-// link's session begun.
-func (s *Sink) linkLost(ctx context.Context, link *senderLink) {
-	s.mu.Lock()
-	if link == nil || s.link != link {
-		s.mu.Unlock()
-		return
-	}
-	s.link = nil
-	s.mu.Unlock()
-	ctx, cancel := s.b.bound(context.WithoutCancel(ctx))
-	defer cancel()
-	_ = detachSender(ctx, link)
-}
-
-// sender returns this sink's link, attaching one when there is none or when the
-// one it has belongs to an older connection.
-//
-// The generation check and the attach happen under ONE lock, which is what keeps
-// two concurrent publications on a reconnected backend from each attaching a
-// link and orphaning one of them (links.go says why that matters).
-func (s *Sink) sender(ctx context.Context) (*senderLink, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return nil, s.errClosed
-	}
-	_, gen, err := s.b.connection()
-	if err != nil {
-		return nil, err
-	}
-	if s.link != nil && s.link.gen == gen {
-		return s.link, nil
-	}
-	old := s.link
-	s.link = nil
-	actx, cancel := s.b.bound(ctx)
-	defer cancel()
-	if old != nil {
-		// Best effort: the old link is on a connection that has died, so this
-		// is about releasing the library's own goroutines rather than about
-		// telling the peer anything.
-		_ = detachSender(actx, old)
-	}
-	link, err := s.b.attachSender(actx, s.address, s.senderOptions())
-	if err != nil {
-		return nil, err
-	}
-	s.link = link
-	return link, nil
+	// here.
+	s.out.connectionLost()
 }
 
 // senderOptions are the attach's own.
@@ -511,15 +448,8 @@ func (s *Sink) refuse(err error) error {
 }
 
 // fail maps a transport or peer failure, with the sentAlready distinction the specification
-// asks a driver to make. link is the link the failure came from, or nil when
-// none was attached.
-func (s *Sink) fail(ctx context.Context, err error, sentAlready bool, link *senderLink) error {
-	// A link the peer detached is dropped here rather than at each call
-	// site, because every publish failure -- synchronous, asynchronous and
-	// the resolve loop's -- comes through this one funnel.
-	if isLinkGone(err) {
-		s.linkLost(ctx, link)
-	}
+// asks a driver to make.
+func (s *Sink) fail(err error, sentAlready bool) error {
 	mapped := s.b.errs.MapNet(mq.OpPublish, s.topic, "", err, sentAlready)
 	if sentAlready {
 		markAmbiguous(mapped)
@@ -639,6 +569,33 @@ func (s *Sink) nextPending() (*pendingPub, bool) {
 	return p, true
 }
 
+// awaitQueued waits for the answers to the publications queued on link, which
+// is being retired, in the worker's stead.
+//
+// A callback keeps the worker until it returns, and one that publishes waits
+// for the link that waits for these answers.
+func (s *Sink) awaitQueued(ctx context.Context, link *senderLink) {
+	var queued []*pendingPub
+	s.amu.Lock()
+	for i := range s.qlen {
+		if p := s.queue[(s.qhead+i)%len(s.queue)]; p.link == link {
+			p.heard = make(chan struct{})
+			queued = append(queued, p)
+		}
+	}
+	s.amu.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Close waits for the worker, which waits for what is heard here.
+	stop := context.AfterFunc(s.workerCtx, cancel) //nolint:contextcheck // the sink's own end, beside ctx's
+	defer stop()
+	for _, p := range queued {
+		_, err := p.rec.Wait(ctx)
+		s.out.answered(ctx, link, err)
+		close(p.heard)
+	}
+}
+
 // takeSlot admits one more asynchronous publication, or reports that
 // MaxPending are already outstanding.
 func (s *Sink) takeSlot() bool {
@@ -700,14 +657,21 @@ func (s *Sink) resolveLoop() {
 		if !ok {
 			return
 		}
+		if p.heard != nil {
+			<-p.heard
+		}
+		// The receipt keeps an answer that has been heard.
 		state, err := p.rec.Wait(s.workerCtx)
+		if p.heard == nil {
+			s.out.answered(s.workerCtx, p.link, err)
+		}
 		switch {
 		case err != nil:
 			s.b.ambiguous.Add(1)
-			err = s.fail(s.workerCtx, err, true, p.link)
+			err = s.fail(err, true)
 		default:
 			if oerr := outcomeError(state); oerr != nil {
-				err = s.fail(s.workerCtx, oerr, false, p.link)
+				err = s.fail(oerr, false)
 			} else {
 				s.fillReceipt(p.msg, state)
 			}

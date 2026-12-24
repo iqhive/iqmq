@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"sync/atomic"
+	"time"
 
 	amqp "github.com/iqhive/go-amqp"
 )
@@ -93,19 +95,95 @@ func (r *realSession) NewReceiver(ctx context.Context, source string, opts *amqp
 // Close ends the session.
 func (r *realSession) Close(ctx context.Context) error { return r.s.Close(ctx) }
 
+// writeGrace is how long after its caller's deadline a frame may take to reach
+// the socket. A slow network drains its send buffer well within it, and a write
+// that is still blocked after it is on a connection that has stalled.
+const writeGrace = 2 * time.Second
+
+// lateWrite is a caller's context that shows go-amqp a later deadline.
+//
+// go-amqp makes the deadline of a frame's context the socket's own, and closes
+// the connection when a write misses it. A message of many frames keeps the
+// socket full, so one that timed out part-way over a slow network took the
+// connection with it, and every other consumer and publisher on it. The call
+// still ends when the caller's context does: only a frame that is being
+// written at that moment is finished first.
+type lateWrite struct{ context.Context }
+
+// Deadline is the caller's, and [writeGrace] more.
+func (c lateWrite) Deadline() (time.Time, bool) {
+	at, ok := c.Context.Deadline()
+	return at.Add(writeGrace), ok
+}
+
+// writing is the context of a call that writes a frame.
+func writing(ctx context.Context) context.Context {
+	if _, ok := ctx.Deadline(); !ok {
+		return ctx
+	}
+	return lateWrite{ctx}
+}
+
+// transfer is the context of one transfer, which stops it between two frames
+// and never within one.
+//
+// go-amqp gives a delivery its ID, and its connection writer then asks the
+// context whether the frame may still go. One that may not leaves a gap in the
+// IDs, over which Artemis closes the connection, so a message of a single frame
+// whose caller gave up at that moment cost every link on it. The writer is told
+// to go on instead: such a message goes out whole or not at all.
+type transfer struct {
+	lateWrite
+	// begun says that the writer has taken up a frame of the transfer. Nothing
+	// else in go-amqp asks the context of a transfer for its Err.
+	begun atomic.Bool
+}
+
+// newTransfer is the context of a transfer for a caller whose context is ctx.
+func newTransfer(ctx context.Context) *transfer { return &transfer{lateWrite: lateWrite{ctx}} }
+
+// Err notes that a frame is about to be written, and lets it.
+func (t *transfer) Err() error {
+	t.begun.Store(true)
+	return nil
+}
+
+// ended is what the transfer ended with, given go-amqp's err.
+//
+// go-amqp answers the end of the context with transfer-limit-exceeded, whether
+// it was waiting for the link's credit before the first frame or stopped
+// between two later ones. Only the second is a [CutError].
+func (t *transfer) ended(err error) error {
+	if err == nil || !t.begun.Load() {
+		return err
+	}
+	return &CutError{Err: err}
+}
+
 // realSender is a go-amqp sending link under the seam.
 type realSender struct{ s *amqp.Sender }
 
-// Send transfers a message.
+// Send transfers a message settled.
+//
+// go-amqp waits for the answer to any other transfer under the same context,
+// and an Err that hides its end would make a wait that timed out a success.
 func (r *realSender) Send(ctx context.Context, m *amqp.Message, opts *amqp.SendOptions) error {
-	return r.s.Send(ctx, m, opts)
+	if !settled(opts) {
+		return errSendUnsettled
+	}
+	t := newTransfer(ctx)
+	return t.ended(r.s.Send(t, m, opts)) //nolint:contextcheck // t is the caller's context
 }
+
+// settled reports whether opts ask for a transfer without an answer.
+func settled(opts *amqp.SendOptions) bool { return opts != nil && opts.Settled }
 
 // SendWithReceipt transfers a message and defers its disposition.
 func (r *realSender) SendWithReceipt(ctx context.Context, m *amqp.Message, opts *amqp.SendWithReceiptOptions) (Receipt, error) {
-	rec, err := r.s.SendWithReceipt(ctx, m, opts)
+	t := newTransfer(ctx)
+	rec, err := r.s.SendWithReceipt(t, m, opts) //nolint:contextcheck // t is the caller's context
 	if err != nil {
-		return nil, err
+		return nil, t.ended(err)
 	}
 	// The receipt is returned by value and Wait is on the pointer, so it is
 	// moved to the heap here once rather than copied per Wait: a copy whose
@@ -162,6 +240,7 @@ func (r *realReceiver) DrainCredit(ctx context.Context, opts *amqp.DrainCreditOp
 // first, because a broker that accepted a stale disposition would apply it to
 // whatever took the delivery's place.
 func (r *realReceiver) Dispose(ctx context.Context, m *amqp.Message, d Disposition) error {
+	ctx = writing(ctx)
 	switch d.Outcome {
 	case OutcomeAccepted:
 		return r.r.AcceptMessage(ctx, m)

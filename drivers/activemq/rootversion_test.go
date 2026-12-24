@@ -20,12 +20,25 @@ import (
 // same helper.
 func rootModuleBefore(t testing.TB, want string) (string, bool) {
 	t.Helper()
+	return moduleBefore(t, "github.com/iqhive/iqmq", want)
+}
+
+// coreBefore is [rootModuleBefore] for drivers/amqp10, the core this driver is a
+// profile of.
+func coreBefore(t testing.TB, want string) (string, bool) {
+	t.Helper()
+	return moduleBefore(t, "github.com/iqhive/iqmq/drivers/amqp10", want)
+}
+
+// moduleBefore is [rootModuleBefore] for the module at path.
+func moduleBefore(t testing.TB, path, want string) (string, bool) {
+	t.Helper()
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		t.Fatal("this test binary carries no build information")
 	}
 	for _, dep := range info.Deps {
-		if dep.Path != "github.com/iqhive/iqmq" {
+		if dep.Path != path {
 			continue
 		}
 		if dep.Replace != nil {
@@ -35,7 +48,7 @@ func rootModuleBefore(t testing.TB, want string) (string, bool) {
 		limit, okLimit := releaseNumbers(want)
 		return dep.Version, okHave && okLimit && slices.Compare(have, limit) < 0
 	}
-	t.Fatal("this test binary's build information does not list the root module")
+	t.Fatalf("this test binary's build information does not list %s", path)
 	return "", false
 }
 

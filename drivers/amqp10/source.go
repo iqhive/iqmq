@@ -45,7 +45,8 @@ type Source struct {
 	window       *creditWindow
 	set          *settler
 
-	link *receiverLink
+	link      *receiverLink
+	attaching *attach
 
 	// msgs is one iqmq message per token slot.
 	//
@@ -83,19 +84,21 @@ type Source struct {
 	hmu  sync.Mutex
 	live []*held
 
-	// dlLink is the sending link a dead-letter route uses, attached lazily on
-	// the first rejection, and backLink the one a move to the back uses
-	// ([UndecodableToBack]). They have a lock of their own so that a
-	// rejection does not contend with a fetch's attach.
-	dlmu     sync.Mutex
-	dlLink   *senderLink
-	backLink *senderLink
+	// dead is the sending link of the dead-letter route, and back the one of a
+	// move to the back ([UndecodableToBack]). Each is attached on the first
+	// copy that needs it: a source that attached one at open would hold a link
+	// on every subscription for a path most of them never take. They are two
+	// so that neither waits for a copy the other is sending.
+	dead, back sendSlot
 
-	// moves counts the give-backs a fetch has started and not finished,
-	// moves to the back among them ([Source.offFetch]). One is added under
-	// mu while the source is not closing, and Close waits for them before it
-	// detaches the links they use.
+	// moves counts the attaches and the give-backs a fetch has started and
+	// that have not finished, moves to the back among them
+	// ([Source.offFetch]). One is added under mu while the source is not
+	// closing, and Close waits for them before it detaches the links they use.
 	moves sync.WaitGroup
+	// movesEnded is closed once Close has waited for moves. Until then back
+	// attaches a link, because a move outlives the close of its source.
+	movesEnded chan struct{}
 	// unmovable is set once the broker refused a move to the back: a later
 	// undecodable delivery on this source is settled as UndecodableNotHere
 	// settles it, without another attach ([Source.giveBackUndecodable]).
@@ -107,8 +110,6 @@ type Source struct {
 	// fetch, and a settlement is what frees the room a parked fetch is
 	// waiting for.
 	fetchMu sync.Mutex
-
-	closing chan struct{}
 
 	// The per-source diagnostics. Each counts something the portable API
 	// cannot see.
@@ -191,7 +192,6 @@ func (b *Backend) newSource(cfg mq.SourceConfig) (*Source, error) {
 		msgs:         make([]mq.Message, table.Cap()),
 		hdrGen:       make([]uint64, table.Cap()),
 		live:         make([]*held, table.Cap()),
-		closing:      make(chan struct{}),
 		errClosed: &mq.OpError{
 			Driver: b.profile.Driver, Operation: mq.OpFetch,
 			Topic: cfg.Topic, Subscription: cfg.Subscription,
@@ -199,6 +199,9 @@ func (b *Backend) newSource(cfg mq.SourceConfig) (*Source, error) {
 		},
 	}
 	s.set = &settler{src: s}
+	s.closing, s.movesEnded = make(chan struct{}), make(chan struct{})
+	s.dead = sendSlot{b: b, opts: s.copyOptions, closing: s.closing, errClosed: s.errClosed}
+	s.back = sendSlot{b: b, opts: s.copyOptions, closing: s.movesEnded, errClosed: s.errClosed}
 	return s, nil
 }
 
@@ -684,7 +687,12 @@ func (s *Source) toBack(rcv client.Receiver, m *amqp.Message) {
 			d.UndeliverableHere = true
 		}
 	}
-	_ = rcv.Dispose(ctx, m, d)
+	// Under a bound of its own: a move the operation timeout ended has used
+	// ctx up, and go-amqp drops a disposition whose context has ended, which
+	// left the broker with a delivery nobody held.
+	dctx, dcancel := s.b.bound(s.b.superCtx)
+	defer dcancel()
+	_ = rcv.Dispose(dctx, m, d)
 }
 
 // moveAttempts is how many times a delivery whose move failed is given back
@@ -724,20 +732,20 @@ func (s *Source) moved(ctx context.Context, m *amqp.Message) error {
 // sendToBack is one try at [Source.moved], with user as the one name the copy
 // may keep in its user-id.
 func (s *Source) sendToBack(ctx context.Context, m *amqp.Message, user string) error {
-	link, err := s.sendingLink(ctx, s.address, &s.backLink)
+	out := backCopy(m, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
+	restateUserID(out, user)
+	link, err := s.back.take(ctx, s.address)
 	if err != nil {
 		return err
 	}
-	out := backCopy(m, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
-	restateUserID(out, user)
 	rec, err := link.snd.SendWithReceipt(ctx, out, nil)
+	s.back.sent(ctx, link, err)
 	if err != nil {
-		s.dropSendingLink(ctx, link, err, &s.backLink)
 		return err
 	}
 	state, err := rec.Wait(ctx)
+	s.back.answered(ctx, link, err)
 	if err != nil {
-		s.dropSendingLink(ctx, link, err, &s.backLink)
 		return err
 	}
 	return outcomeError(state)
@@ -805,21 +813,26 @@ func (s *Source) Close() error {
 	if !s.closeHolder() {
 		return nil
 	}
-	close(s.closing)
 	s.window.close()
 
 	ctx, cancel := s.b.bound(context.Background())
 	defer cancel()
 
+	// None starts after closeHolder: every attach and every give-back off a
+	// fetch looks at closing, or closed, under mu.
+	s.mu.Lock()
+	at := s.attaching
+	s.mu.Unlock()
+	at.end(ctx)
 	s.mu.Lock()
 	link := s.link
 	s.link = nil
 	s.mu.Unlock()
 	// A give-back off a fetch settles its delivery on this link, and a move
-	// to the back sends on the back link as well, so each ends before either
-	// is detached. None starts after the lock above: offFetch looks at
-	// closing under it.
+	// to the back attaches the back link and sends on it as well, so each ends
+	// before either is detached.
 	s.moves.Wait()
+	close(s.movesEnded)
 
 	if link != nil {
 		s.releaseOutstanding(ctx, link.rcv)
@@ -832,14 +845,10 @@ func (s *Source) Close() error {
 		}
 	}
 	err := detachReceiver(ctx, link)
-	s.dlmu.Lock()
-	dl, back := s.dlLink, s.backLink
-	s.dlLink, s.backLink = nil, nil
-	s.dlmu.Unlock()
-	if derr := detachSender(ctx, dl); derr != nil && err == nil {
+	if derr := s.dead.close(ctx); derr != nil && err == nil {
 		err = derr
 	}
-	if derr := detachSender(ctx, back); derr != nil && err == nil {
+	if derr := s.back.close(ctx); derr != nil && err == nil {
 		err = derr
 	}
 	s.table.InvalidateAll()
@@ -916,17 +925,15 @@ func (s *Source) releaseOutstanding(ctx context.Context, rcv client.Receiver) {
 // invalidation is what makes that true, and it is why the generation is bumped
 // first.
 func (s *Source) connectionLost(cause error) {
-	// The invalidation takes no lock of this source's, and that ordering is
-	// the point: an attach in flight holds s.mu for as long as the peer takes
-	// to answer, and a guard that waited for it would leave a window in which
-	// a settlement for a dead link could still be written.
+	// The invalidation takes no lock of this source's: a guard that waited for
+	// one would leave a window in which a settlement for a dead link could
+	// still be written.
 	s.invalidateHeld()
 	s.mu.Lock()
 	s.link = nil
 	s.mu.Unlock()
-	s.dlmu.Lock()
-	s.dlLink = nil
-	s.dlmu.Unlock()
+	s.dead.connectionLost()
+	s.back.connectionLost()
 	// The cause is the supervisor's own record, and the generation is the
 	// backend's: a source reads the current one when it settles rather than
 	// keeping a copy that could go stale.
@@ -969,10 +976,7 @@ func (s *Source) invalidateHeld() {
 // session. And unlike a dead connection, a detached link leaves its session
 // begun on a connection this client keeps, so the session is ended here; the
 // dead-letter sender is on a session of its own that the detach did not
-// touch, so it is kept. Taking s.mu here cannot wait on an attach when the
-// caller is a fetch, which holds fetchMu, the lock every attach runs under. A
-// settlement reaches it through [Source.receiverLost], which says why its wait
-// is harmless.
+// touch, so it is kept.
 //
 // The invalidation happens under s.mu, with the drop, because a settlement does
 // not hold fetchMu. The reset wakes a fetch parked on the credit window, and so
@@ -980,9 +984,9 @@ func (s *Source) invalidateHeld() {
 // link as soon as this one is gone. Invalidating after letting s.mu go would
 // let that fetch attach and take a delivery first, and the late invalidation
 // would make the new link's live delivery stale and zero a window that holds
-// it. Under s.mu, the fetch waits in [Source.receiver] until the invalidation
-// is done. Nothing takes s.mu while holding the table's, the window's or the
-// slot records' lock, so the order cannot deadlock.
+// it. Under s.mu, the fetch waits in [Source.current] until the invalidation is
+// done. Nothing takes s.mu while holding the table's, the window's or the slot
+// records' lock, so the order cannot deadlock.
 //
 // The detach is bounded afresh rather than by ctx, which is the failed fetch's:
 // a caller whose deadline has passed must not leave the dead link's session
@@ -1016,12 +1020,6 @@ func (s *Source) linkLost(ctx context.Context, link *receiverLink) {
 // is held, the settlements are the only calls that hear of it. Without this the
 // parked fetch waited for ever on a link nothing would replace. A held delivery
 // carries its receiver rather than its link, so the link is found by it.
-//
-// Unlike a fetch, a settlement does not hold fetchMu, so taking s.mu can wait
-// on an attach in flight. That wait is bounded by the attach's own bound, and
-// an attach only starts once the current link has been dropped or its
-// connection replaced, so the dead link is no longer this source's and the
-// call has nothing left to do.
 func (s *Source) receiverLost(ctx context.Context, rcv client.Receiver) bool {
 	s.mu.Lock()
 	link := s.link
@@ -1043,14 +1041,32 @@ func (s *Source) clearLive() {
 	s.hmu.Unlock()
 }
 
-// receiver returns this source's link, attaching one when there is none or when
-// the one it has belongs to an older connection.
+// receiver returns this source's link once there is one of the current
+// connection, with the credit window's epoch it was found in.
+func (s *Source) receiver(ctx context.Context) (*receiverLink, uint64, error) {
+	link, epoch, at, err := s.current(ctx)
+	if at == nil {
+		return link, epoch, err
+	}
+	ctx, cancel := s.b.bound(ctx)
+	defer cancel()
+	for at != nil {
+		if err := at.wait(ctx, s.closing, s.errClosed); err != nil {
+			return nil, 0, err
+		}
+		link, epoch, at, err = s.current(ctx)
+	}
+	return link, epoch, err
+}
+
+// current returns this source's link, or the attach that is to bring one, which
+// it starts when there is none under way.
 //
-// The generation check and the attach happen under ONE lock, for the reason
-// links.go gives: two callers racing on a reconnected backend would each attach
-// a link and orphan one, and an orphaned RECEIVING link is worse than an
-// orphaned sending one — the peer fills it with deliveries nobody will ever
-// settle.
+// The look at the generation and the start of the attach happen under ONE lock,
+// for the reason links.go gives: two callers racing on a reconnected backend
+// would each attach a link and orphan one, and an orphaned RECEIVING link is
+// worse than an orphaned sending one — the peer fills it with deliveries nobody
+// will ever settle.
 //
 // It returns the credit window's epoch with the link, read under the same lock
 // and BEFORE the generation. A link loss drops the link and resets the window
@@ -1063,33 +1079,43 @@ func (s *Source) clearLive() {
 // loss between the two reads pair the dead link with the epoch of its own
 // reset: the top-up booked a whole window of credit the dead link never spends,
 // and the link attached after the reconnect was granted none of the prefetch.
-func (s *Source) receiver(ctx context.Context) (*receiverLink, uint64, error) {
+func (s *Source) current(ctx context.Context) (*receiverLink, uint64, *attach, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, 0, s.errClosed
+		return nil, 0, nil, s.errClosed
 	}
 	epoch := s.window.current()
 	_, gen, err := s.b.connection()
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, nil, err
 	}
 	if s.link != nil && s.link.gen == gen {
-		return s.link, epoch, nil
+		return s.link, epoch, nil, nil
 	}
+	if s.attaching == nil {
+		s.attach(ctx)
+	}
+	return nil, 0, s.attaching, nil
+}
+
+// attach starts the attach of a new receiving link in place of the one there
+// is, if any. The caller holds mu, and the source is not closed.
+func (s *Source) attach(ctx context.Context) {
 	old := s.link
 	s.link = nil
-	actx, cancel := s.b.bound(ctx)
-	defer cancel()
-	if old != nil {
-		_ = detachReceiver(actx, old)
-	}
-	link, err := s.b.attachReceiver(actx, s.address, s.receiverOptions())
-	if err != nil {
-		return nil, 0, err
-	}
-	s.link = link
-	return link, epoch, nil
+	s.moves.Add(1)
+	s.attaching = s.b.apart(ctx, func(ctx context.Context) error {
+		defer s.moves.Done()
+		if old != nil {
+			_ = detachReceiver(ctx, old)
+		}
+		link, err := s.b.attachReceiver(ctx, s.address, s.receiverOptions())
+		s.mu.Lock()
+		s.link, s.attaching = link, nil
+		s.mu.Unlock()
+		return err
+	})
 }
 
 // receiverOptions are the attach's own.

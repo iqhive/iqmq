@@ -2,7 +2,9 @@ package amqp10
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"time"
 
 	amqp "github.com/iqhive/go-amqp"
 
@@ -23,9 +25,11 @@ import (
 // well — the session's incoming window fills with unsettled deliveries and the
 // outgoing window's credit is negotiated against the same session — and the
 // symptom is a publisher that slows down because of a consumer it has nothing to
-// do with. A session costs one BEGIN frame and one channel number, of which
-// there are 65,536 by default, so the price of isolating them is negligible and
-// the price of sharing them is a coupling nothing in the API can explain.
+// do with. A session costs one BEGIN frame and one channel number, of which a
+// connection has 65,536 on Artemis, 32,768 on Classic and 64 on RabbitMQ unless
+// the broker is told otherwise, so the price of isolating them is small and the
+// price of sharing them is a coupling nothing in the API can explain. A link
+// never holds two: its replacement waits until it is detached ([sendSlot]).
 //
 // # The generation, and why there is only one
 //
@@ -61,21 +65,39 @@ import (
 // because those are the correctness half — a settlement must be refused from
 // the instant the connection died, not from the instant somebody notices.
 //
-// The reason to make the attach lazy is that it cannot be done well eagerly. An
-// attach needs a context and a deadline, and a supervisor re-attaching thirty
-// links has no caller's context to use and no good answer to "the fourth attach
+// The reason to make the attach lazy is that it cannot be done well eagerly. A
+// supervisor re-attaching thirty links has no good answer to "the fourth attach
 // was refused": it would have to either give up on the connection, which throws
 // away twenty-nine working links, or carry a per-link failure nobody asked for.
 // A parked Fetch wakes with its link's own error the moment the connection dies,
 // the core fetches again, and the second Fetch attaches — so the observable
 // behaviour is one failed fetch per reconnection, which is what a caller of an
 // at-least-once driver already handles.
+//
+// # An attach outlives its caller
+//
+// The call that needs a link starts its attach and does not carry it out. go-amqp
+// abandons a session whose BEGIN has no answer when the context ends, and ends it
+// when the next session is begun. Artemis 2.44.0 closes the connection over an
+// END that overtakes its answer to the BEGIN ("unexpected remote channel number
+// 65535"): 24 publishers with deadlines under 2 ms cost one client 51
+// connections in 8 seconds. So the attach runs under the backend's lifetime
+// ([attach]), a call that ends early leaves it to go on, and the next call finds
+// the link.
 
 // senderLink is one attached sending link and the generation it belongs to.
 type senderLink struct {
 	gen  uint32
 	sess client.Session
 	snd  client.Sender
+
+	// turn is held by the one transfer that may go out at a time.
+	turn chan struct{}
+	// uses counts the publications on the link, from their turn to their
+	// answer. idle, made once the link is retired, is closed when none is
+	// left. Both are the slot's, under its mu (sending.go).
+	uses int
+	idle chan struct{}
 }
 
 // receiverLink is one attached receiving link and the generation it belongs to.
@@ -107,7 +129,7 @@ func (b *Backend) attachSender(ctx context.Context, addr string, opts *amqp.Send
 		_ = sess.Close(ctx)
 		return nil, err
 	}
-	return &senderLink{gen: gen, sess: sess, snd: snd}, nil
+	return &senderLink{gen: gen, sess: sess, snd: snd, turn: make(chan struct{}, 1)}, nil
 }
 
 // attachReceiver opens a session and a receiving link to addr, with MANUAL
@@ -172,17 +194,89 @@ func detachReceiver(ctx context.Context, l *receiverLink) error {
 	return err
 }
 
-// linkHolder is the shared "attach on demand, under one lock" bookkeeping of a
-// sink and a source.
+// attach is one link being attached, for every call that waits for it. "An
+// attach outlives its caller" above says why it is not the first one's own.
 //
-// It is a type rather than two copies because the invariant is subtle and worth
-// stating once: the CHECK of the generation and the ATTACH have to happen under
-// one lock, or two callers racing on a reconnected backend each attach a link
-// and one of them is orphaned — a link nobody detaches, holding a channel
-// number and, on a receiving link, credit the peer will fill.
+// A sending link on its way out is one as well ([sendSlot.retire]), for the calls
+// that wait for the next.
+type attach struct {
+	// done is closed once the attach has ended, and err is then why it failed.
+	done   chan struct{}
+	err    error
+	cancel context.CancelFunc
+}
+
+// apart runs do, which attaches a link or retires one and records that, on a
+// goroutine of its own. do's context is the backend's, bounded by
+// OperationTimeout or by ctx's deadline, whichever is later: a caller that
+// allows a slow peer more time than that gets it.
+//
+// The caller records the attach under the lock that do records its link under,
+// and its close waits for it ([attach.end]).
+//
+//nolint:contextcheck // an attach outlives its caller, as said above
+func (b *Backend) apart(ctx context.Context, do func(ctx context.Context) error) *attach {
+	until := time.Now().Add(b.cfg.OperationTimeout)
+	if at, ok := ctx.Deadline(); ok && at.After(until) {
+		until = at
+	}
+	actx, cancel := context.WithDeadline(b.superCtx, until)
+	a := &attach{done: make(chan struct{}), cancel: cancel}
+	go func() {
+		defer close(a.done)
+		defer cancel()
+		a.err = do(actx)
+		if a.err != nil && b.superCtx.Err() != nil {
+			a.err = mq.ErrClosed
+		}
+	}()
+	return a
+}
+
+// wait waits for the attach, for as long as ctx and closing allow. After a nil
+// error the caller looks for the link again: the attach has brought it, or it
+// ran out of time while the caller still has some.
+func (a *attach) wait(ctx context.Context, closing <-chan struct{}, errClosed error) error {
+	select {
+	case <-a.done:
+		if errors.Is(a.err, context.DeadlineExceeded) {
+			return ctx.Err()
+		}
+		return a.err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-closing:
+		return errClosed
+	}
+}
+
+// end waits for the attach, if there is one, on behalf of its owner's close,
+// and cancels it when ctx ends first.
+func (a *attach) end(ctx context.Context) {
+	if a == nil {
+		return
+	}
+	select {
+	case <-a.done:
+	case <-ctx.Done():
+		a.cancel()
+		<-a.done
+	}
+}
+
+// linkHolder is the closing half of a sink's and a source's bookkeeping, and
+// the lock a source keeps its receiving link under.
+//
+// The rule behind every "attach on demand" here is stated once, for the source
+// and for [sendSlot]: the CHECK of the generation and the START of the attach
+// happen under one lock, or two callers racing on a reconnected backend each
+// attach a link and one of them is orphaned — a link nobody detaches, holding a
+// channel number and, on a receiving link, credit the peer will fill.
 type linkHolder struct {
 	mu     sync.Mutex
 	closed bool
+	// closing is closed with closed, for what waits.
+	closing chan struct{}
 }
 
 // closeHolder marks the holder closed and reports whether this call was the one
@@ -194,6 +288,7 @@ func (h *linkHolder) closeHolder() bool {
 		return false
 	}
 	h.closed = true
+	close(h.closing)
 	return true
 }
 
