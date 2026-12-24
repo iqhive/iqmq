@@ -1,6 +1,8 @@
 package iqmq
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -37,6 +39,9 @@ func TestLeaseNextInIsAlwaysPositiveAndAtMostHalfTheGrant(t *testing.T) {
 		// instead of by subtraction.
 		{"a one-nanosecond lease does not round the interval to zero", time.Hour, time.Nanosecond, time.Nanosecond},
 		{"a one-nanosecond lease and a one-nanosecond lead", time.Nanosecond, time.Nanosecond, time.Nanosecond},
+		// An ordered run that WithLeaseExtension gave no lead.
+		{"no lead is a quarter of the lease", 0, time.Minute, 45 * time.Second},
+		{"no lead and a one-nanosecond lease", 0, time.Nanosecond, time.Nanosecond},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &leaseScheduler{lead: tc.lead}
@@ -64,12 +69,85 @@ func TestLeaseNextInIsAlwaysPositiveAndAtMostHalfTheGrant(t *testing.T) {
 	}
 }
 
+// TestARunKnowsThatItMayNotExtendItsLeases: how the driver answers its
+// extensions, one after another, tells a run whether its consumer may extend any
+// lease at all.
+func TestARunKnowsThatItMayNotExtendItsLeases(t *testing.T) {
+	because := func(codes ...ErrorCode) []error {
+		errs := make([]error, len(codes))
+		for i, c := range codes {
+			errs[i] = &OpError{Code: c}
+		}
+		return errs
+	}
+	odd := errors.New("no longer")
+	throttled := &OpError{Code: CodeThrottled, Retryable: true}
+	lost := &OpError{Code: CodeUnavailable, Retryable: true, Ambiguous: true}
+	for _, tc := range []struct {
+		name    string
+		answers []error // nil for an extension the driver granted
+		want    bool
+	}{
+		{"none was asked for", nil, false},
+		{"the consumer lacks the permission", because(CodeForbidden), true},
+		{"the broker does not know the consumer", because(CodeUnauthorized), true},
+		{"the driver cannot extend these", because(CodeUnsupported, CodeUnsupported), false},
+		{"one is refused for a reason that may be its own", []error{odd}, false},
+		{"two are", []error{odd, odd}, true},
+		{"the deliveries are settled meanwhile", because(CodeAlreadySettled, CodeSettlementInProgress, CodeAlreadySettled), false},
+		{"the consumer is closed", because(CodeClosed, CodeClosed), false},
+		{"the broker throttles them", []error{throttled, throttled}, false},
+		{"their answers are lost", []error{lost, lost}, false},
+		{"the consumer has lost the permission", []error{nil, &OpError{Code: CodeForbidden}}, true},
+		{"two are for reasons that may be their own, after one was granted", []error{nil, odd, odd}, false},
+		{"one is granted after all", []error{&OpError{Code: CodeForbidden}, nil}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var s leaseScheduler
+			for _, err := range tc.answers {
+				if err == nil {
+					s.granted.Store(true)
+					s.denied.Store(0)
+					continue
+				}
+				s.refusedWith(err, 0, time.Hour)
+			}
+			if got := s.mayNotExtend(); got != tc.want {
+				t.Errorf("mayNotExtend = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	const hours = int64(time.Hour)
+	t.Run("an extension comes too late for its lease", func(t *testing.T) {
+		// That ends a refusal which was four leases before or more, and nothing
+		// else does.
+		for after, want := range map[int64]bool{0: true, 3: true, 4: false, 50: false} {
+			var s leaseScheduler
+			s.refusedWith(&OpError{Code: CodeForbidden}, hours, time.Hour)
+			s.foundLost((1 + after) * hours)
+			if got := s.mayNotExtend(); got != want {
+				t.Errorf("one asked for %d leases after the refusal: mayNotExtend = %v, want %v", after, got, want)
+			}
+		}
+	})
+	t.Run("two are refused for a reason that may be their own, one long after the other", func(t *testing.T) {
+		for after, want := range map[int64]bool{3: true, 4: false} {
+			var s leaseScheduler
+			s.refusedWith(odd, hours, time.Hour)
+			s.refusedWith(odd, (1+after)*hours, time.Hour)
+			if got := s.mayNotExtend(); got != want {
+				t.Errorf("%d leases after it: mayNotExtend = %v, want %v", after, got, want)
+			}
+		}
+	})
+}
+
 // TestLeaseAddNamesTheTicketUnderTheLock pins where the scheduler entry is
 // pointed at its ticket: in add, under the lock the run goroutine fires
 // entries under, so that a ticket reused by the next delivery in its slot is
 // never written while that goroutine may be reading it.
 func TestLeaseAddNamesTheTicketUnderTheLock(t *testing.T) {
-	s, err := newLeaseScheduler(clock.Real{}, time.Second, time.Minute)
+	s, err := newLeaseScheduler(t.Context(), clock.Real{}, true, time.Second, time.Minute)
 	if err != nil {
 		t.Fatalf("newLeaseScheduler: %v", err)
 	}
@@ -118,13 +196,15 @@ func (c *steppedClock) Now() time.Time {
 
 func (c *steppedClock) NewTimer(d time.Duration) clock.Timer { return clock.Real{}.NewTimer(d) }
 
-// extensionLog is a settlement handle whose only live part is extend: it
+// extensionLog is a settlement handle whose only live part is keep: it
 // records when the scheduler asked for each extension of the lease it
 // reports.
 type extensionLog struct {
 	inf DeliveryInfo
 	mu  sync.Mutex
 	at  []time.Time
+	// settling is set while a settlement of the delivery is in flight.
+	settling atomic.Bool
 }
 
 // newExtensionLog reports a lease stamped with time.Now, monotonic reading
@@ -154,10 +234,11 @@ func (h *extensionLog) first() (time.Time, bool) {
 }
 
 func (h *extensionLog) settle(uint32, settleOp, NackOptions) error { return nil }
+func (h *extensionLog) extend(uint32, time.Duration) error         { return nil }
 func (h *extensionLog) settled(uint32) bool                        { return false }
 func (h *extensionLog) info() DeliveryInfo                         { return h.inf }
 func (h *extensionLog) native() any                                { return nil }
-func (h *extensionLog) active(uint32) bool                         { return true }
+func (h *extensionLog) active(uint32) bool                         { return !h.settling.Load() }
 func (h *extensionLog) abandon(uint32)                             {}
 func (h *extensionLog) acked(uint32) bool                          { return false }
 func (h *extensionLog) pin()                                       {}
@@ -165,7 +246,11 @@ func (h *extensionLog) unpin()                                     {}
 func (h *extensionLog) unkeep(uint32)                              {}
 func (h *extensionLog) kept(uint32) bool                           { return true }
 
-func (h *extensionLog) extend(uint32, time.Duration) error {
+func (h *extensionLog) lease() (received, expires time.Time) {
+	return h.inf.ReceivedAt, h.inf.LeaseExpires
+}
+
+func (h *extensionLog) keep(context.Context, uint32, time.Duration) error {
 	h.mu.Lock()
 	h.at = append(h.at, time.Now())
 	h.mu.Unlock()
@@ -192,7 +277,7 @@ func TestLeaseSchedulerIsNotMovedByAWallClockStep(t *testing.T) {
 	const lead = 200 * time.Millisecond
 	t.Run("backward", func(t *testing.T) {
 		clk := &steppedClock{}
-		s, err := newLeaseScheduler(clk, lead, time.Minute)
+		s, err := newLeaseScheduler(t.Context(), clk, true, lead, time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -209,7 +294,7 @@ func TestLeaseSchedulerIsNotMovedByAWallClockStep(t *testing.T) {
 	})
 	t.Run("forward", func(t *testing.T) {
 		clk := &steppedClock{}
-		s, err := newLeaseScheduler(clk, lead, time.Minute)
+		s, err := newLeaseScheduler(t.Context(), clk, true, lead, time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -252,7 +337,7 @@ func TestLeaseSchedulerMeasuresAWallOnlyLeaseFromItsArrival(t *testing.T) {
 	for _, step := range []time.Duration{time.Minute, -time.Minute} {
 		t.Run(step.String(), func(t *testing.T) {
 			clk := &steppedClock{}
-			s, err := newLeaseScheduler(clk, 200*time.Millisecond, time.Minute)
+			s, err := newLeaseScheduler(t.Context(), clk, true, 200*time.Millisecond, time.Minute)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -275,7 +360,7 @@ func TestLeaseSchedulerMeasuresAWallOnlyLeaseFromItsArrival(t *testing.T) {
 	}
 }
 
-// slowExtensionLog is an extensionLog whose extend takes a broker round trip,
+// slowExtensionLog is an extensionLog whose keep takes a broker round trip,
 // as ChangeMessageVisibility or ModifyAckDeadline does, and is recorded as
 // the broker sees it, halfway through.
 type slowExtensionLog struct {
@@ -283,9 +368,9 @@ type slowExtensionLog struct {
 	rtt time.Duration
 }
 
-func (h *slowExtensionLog) extend(gen uint32, by time.Duration) error {
+func (h *slowExtensionLog) keep(ctx context.Context, gen uint32, by time.Duration) error {
 	time.Sleep(h.rtt / 2)
-	err := h.extensionLog.extend(gen, by)
+	err := h.extensionLog.keep(ctx, gen, by)
 	time.Sleep(h.rtt / 2)
 	return err
 }
@@ -308,7 +393,7 @@ func TestLeaseSchedulerExtendsLeasesDueTogetherSideBySide(t *testing.T) {
 		lead  = 200 * time.Millisecond
 		lease = 600 * time.Millisecond
 	)
-	s, err := newLeaseScheduler(clock.Real{}, lead, time.Minute)
+	s, err := newLeaseScheduler(t.Context(), clock.Real{}, true, lead, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +430,7 @@ func TestLeaseSchedulerExtendsLeasesDueTogetherSideBySide(t *testing.T) {
 	}
 }
 
-// gatedExtensionLog is an extensionLog whose extend reports that it has
+// gatedExtensionLog is an extensionLog whose keep reports that it has
 // begun and then waits until the test lets it go.
 type gatedExtensionLog struct {
 	*extensionLog
@@ -353,10 +438,10 @@ type gatedExtensionLog struct {
 	gate    <-chan struct{}
 }
 
-func (h *gatedExtensionLog) extend(gen uint32, by time.Duration) error {
+func (h *gatedExtensionLog) keep(ctx context.Context, gen uint32, by time.Duration) error {
 	h.entered <- struct{}{}
 	<-h.gate
-	return h.extensionLog.extend(gen, by)
+	return h.extensionLog.keep(ctx, gen, by)
 }
 
 // TestLeaseSchedulerCloseWaitsForTheExtensionsInFlight: two leases come due
@@ -364,7 +449,7 @@ func (h *gatedExtensionLog) extend(gen uint32, by time.Duration) error {
 // the broker at once. close returns only once both have returned: the
 // goroutines a wake extends on are the scheduler's, and none outlives it.
 func TestLeaseSchedulerCloseWaitsForTheExtensionsInFlight(t *testing.T) {
-	s, err := newLeaseScheduler(clock.Real{}, 100*time.Millisecond, time.Minute)
+	s, err := newLeaseScheduler(t.Context(), clock.Real{}, true, 100*time.Millisecond, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,7 +499,7 @@ func TestLeaseSchedulerCloseWaitsForTheExtensionsInFlight(t *testing.T) {
 	}
 }
 
-// busyExtensionLog is an extensionLog whose extend takes a round trip, can
+// busyExtensionLog is an extensionLog whose keep takes a round trip, can
 // answer that the lease is lost, and counts the extensions in flight at once.
 type busyExtensionLog struct {
 	*extensionLog
@@ -424,13 +509,13 @@ type busyExtensionLog struct {
 	peak     *atomic.Int32
 }
 
-func (h *busyExtensionLog) extend(gen uint32, by time.Duration) error {
+func (h *busyExtensionLog) keep(ctx context.Context, gen uint32, by time.Duration) error {
 	n := h.inflight.Add(1)
 	for p := h.peak.Load(); n > p && !h.peak.CompareAndSwap(p, n); p = h.peak.Load() {
 	}
 	time.Sleep(h.rtt)
 	h.inflight.Add(-1)
-	err := h.extensionLog.extend(gen, by)
+	err := h.extensionLog.keep(ctx, gen, by)
 	if h.lost {
 		return ErrLeaseLost
 	}
@@ -449,7 +534,7 @@ func (h *busyExtensionLog) extend(gen uint32, by time.Duration) error {
 // maxExtenders extensions are in flight at once.
 func TestLeaseSchedulerWakeSurvivesSlotsReusedWhileItExtends(t *testing.T) {
 	const n = 64
-	s, err := newLeaseScheduler(clock.Real{}, 50*time.Millisecond, time.Minute)
+	s, err := newLeaseScheduler(t.Context(), clock.Real{}, true, 50*time.Millisecond, time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}

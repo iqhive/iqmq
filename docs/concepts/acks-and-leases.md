@@ -35,10 +35,23 @@ together, the last is asked for about n/16 round trips after it was due. A
 batch of 128 needs a lead of at least eight round trips to the broker, and
 up to 16 extension calls are with the broker at once. Up to v1.1.1 the runner
 extended them one at a time, so a batch of 128 needed 128 round trips of lead,
-and a shorter one let leases run out under handlers still holding them. An
-extension call has no deadline of its own: one the broker does not answer
-holds up only its own share of a batch, but the leases that come due after
-that batch wait until it returns.
+and a shorter one let leases run out under handlers still holding them.
+
+Each extension call has half of what is left of its lease to be answered in,
+which is half the lead for one that was asked for on time. After that it counts
+as refused. Up to v1.1.6 such a call had no deadline of its own, and one that the
+broker did not answer held up the extension of every lease that came due after
+it.
+
+`Run` under `mq.OrderingStrict` or `mq.OrderingStopOnFailure` extends its leases
+without being asked, with a lead of a quarter of the lease, and it covers the
+deliveries waiting on its lanes as well as the ones your handlers hold.
+`RunBatch` does so only under `mq.WithLeaseExtension`, for the deliveries your
+handlers hold.
+`WithLeaseExtension` changes only the lead there, and `WithLeaseDeadline` still
+applies: each handler call ends with the lease as it stands when the call
+begins. [Ordering](ordering.md#what-ordering-does-to-a-failure) says what
+happens where a lease cannot be extended.
 
 A lead longer than the lease cannot be honoured, and the runner extends more
 often instead of asking for more time. Nothing can buy 30 seconds of notice
@@ -60,7 +73,8 @@ the broker has the message and the settlement that follows says so — or the
 driver refused, and asking again on the same interval turns one broken
 delivery into a busy loop. Your handler is not cancelled either. A lost lease
 shows at its own settlement, and the `OnSettle` hook fires for the failed
-extension with kind `SettleExtend` if you want to know sooner. `d.LeaseKept()`
+extension with kind `SettleExtend` if you want to know sooner. The hook is called
+from up to 16 goroutines at once, so it has to be safe for that. `d.LeaseKept()`
 turns false at the refusal, so `middleware.Retry` and any code that asks it
 measure their waits against `LeaseExpires` again. It turns false as well once
 the runner lets the delivery go, for a delivery your handler keeps under

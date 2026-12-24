@@ -301,7 +301,10 @@ caller that opts into `mq.WithLeaseExtension(lead)` must choose a `lead`
 LONGER than `LeaseGuard`, or the driver requeues the delivery before the core
 gets round to extending it and a long handler never keeps its lease at all.
 The default lead is zero — extension is opt-in — so the default configuration
-has nothing to trip over.
+has nothing to trip over. `Run` under `mq.OrderingStrict` or
+`mq.OrderingStopOnFailure` is the exception: it extends without the option, with
+a lead of a quarter of the lease, so `LeaseGuard` has to be shorter than a
+quarter of `AckDeadline` there. The defaults, two seconds and a minute, are.
 
 The guard also bounds the deadline. A consumer's own `AckDeadline` has to be
 longer than `LeaseGuard`, as the backend's does: at or below it, every delivery
@@ -780,7 +783,9 @@ on the wire.
    much slack a settlement demands, so a `mq.WithLeaseExtension(lead)` with
    `lead` below it means the driver requeues the delivery first and the
    extension never happens. Extension is opt-in and the default lead is zero,
-   so a default configuration has nothing to trip over.
+   so a default configuration has nothing to trip over. An ordered run extends
+   without the option, with a quarter of the lease as its lead, which has to be
+   longer than the guard.
 10. **The conformance run lowers the fidelity figure from 100,000 to
    10,000.** Every publication here is a `PUB` answered by nsqd, and the
    scenario publishes them one at a time; the specification asks a driver that lowers the

@@ -245,7 +245,8 @@ func (d *Delivery) Extend(by time.Duration) error {
 
 // LeaseKept reports whether the runner that handed over the delivery extends
 // its lease while the handler holds it, which is what WithLeaseExtension asks
-// of a runner.
+// of a runner and what Run under OrderingStrict or OrderingStopOnFailure does by
+// itself where the driver can extend a lease.
 //
 // Info().LeaseExpires is the lease the driver granted at delivery, and an
 // extension does not move it. A handler or a middleware that measures a wait
@@ -334,10 +335,17 @@ type settlementHandle interface {
 	settled(gen uint32) bool
 	// info is the delivery's metadata, as the driver handed it over.
 	info() DeliveryInfo
+	// lease is info's ReceivedAt and LeaseExpires alone, for an ordered run,
+	// which reads them for every delivery (laneGuard.admit): info copies all
+	// of the metadata.
+	lease() (received, expires time.Time)
 	// native is the driver's own delivery object, or nil.
 	native() any
 	// extend moves the lease of generation gen, without settling it.
 	extend(gen uint32, by time.Duration) error
+	// keep has that lease end no sooner than by from now, for the runner's
+	// lease scheduler, which bounds the call by ctx.
+	keep(ctx context.Context, gen uint32, by time.Duration) error
 	// active reports that generation gen is still leased and that no
 	// settlement of it is in flight or has resolved: what a definite
 	// refusal leaves behind.
@@ -766,6 +774,12 @@ func (r *settlementRecord) settled(gen uint32) bool {
 // what makes a settled delivery still name its topic.
 func (r *settlementRecord) info() DeliveryInfo { return r.dd.Info }
 
+// lease is the part of the metadata that says how long the delivery is the
+// consumer's. It is read under info's rules.
+func (r *settlementRecord) lease() (received, expires time.Time) {
+	return r.dd.Info.ReceivedAt, r.dd.Info.LeaseExpires
+}
+
 // native is the driver's own delivery object. It is read under info's rules.
 func (r *settlementRecord) native() any { return r.dd.Native }
 
@@ -811,19 +825,34 @@ func (r *settlementRecord) abandon(gen uint32) {
 // the single writer of that counter, so the runner's shared scheduler
 // (lease.go) and a caller's own Delivery.Extend are counted alike.
 func (r *settlementRecord) extend(gen uint32, by time.Duration) error {
-	// An extension observes with Background as well. A caller's
-	// Delivery.Extend has no context to give, and the runner's lease
-	// scheduler extends every delivery from one goroutine and holds no
-	// handler's context for any of them.
-	return r.extendCtx(context.Background(), gen, by)
+	// An extension observes with Background as well: a caller's
+	// Delivery.Extend has no context to give.
+	return r.extendCtx(context.Background(), gen, extension{ctx: r.owner.settleCtx, by: by})
 }
 
-// extendCtx is [settlementRecord.extend] with the context the hook is given,
-// which extend passes as Background.
-func (r *settlementRecord) extendCtx(ctx context.Context, gen uint32, by time.Duration) error {
+// keep is extend for the runner's lease scheduler, which holds no handler's
+// context for any of the deliveries it extends. ctx bounds the call to the
+// driver.
+func (r *settlementRecord) keep(ctx context.Context, gen uint32, by time.Duration) error {
+	//nolint:contextcheck // the hook runs after the call, when ctx may have ended with it, and is given what every settlement gives it
+	return r.extendCtx(context.Background(), gen, extension{ctx: ctx, by: by, keep: true})
+}
+
+// extension is what a delivery's lease is extended by, and how: under which
+// context the driver is called, and whether the runner's lease scheduler is
+// asking, for a lease that ends no sooner than by from now, or a caller, for
+// one that ends by later than it did (Delivery.Extend).
+type extension struct {
+	ctx  context.Context
+	by   time.Duration
+	keep bool
+}
+
+// extendCtx is [settlementRecord.extend] with the context the hook is given.
+func (r *settlementRecord) extendCtx(ctx context.Context, gen uint32, x extension) error {
 	c := r.owner
 	if c.hooks.OnSettle == nil {
-		err := r.applyExtend(gen, by, nil)
+		err := r.applyExtend(gen, x, nil)
 		c.counters.recordExtension(err)
 		return err
 	}
@@ -834,7 +863,7 @@ func (r *settlementRecord) extendCtx(ctx context.Context, gen uint32, by time.Du
 	}
 	var f settleFields
 	start := c.clock.Now()
-	err := r.applyExtend(gen, by, &f)
+	err := r.applyExtend(gen, x, &f)
 	c.counters.recordExtension(err)
 	e.Duration = c.clock.Now().Sub(start)
 	e.Err = err
@@ -853,8 +882,8 @@ func (r *settlementRecord) extendCtx(ctx context.Context, gen uint32, by time.Du
 // extension takes no generation, so a delivery that is settling, or whose
 // outcome is unknown, can still have its lease extended, and a successful
 // extension leaves the delivery settleable.
-func (r *settlementRecord) applyExtend(gen uint32, by time.Duration, f *settleFields) error {
-	if by <= 0 {
+func (r *settlementRecord) applyExtend(gen uint32, x extension, f *settleFields) error {
+	if x.by <= 0 {
 		return errExtendRange
 	}
 	// Pinned before the slot is read, so that a settlement releasing the
@@ -880,7 +909,10 @@ func (r *settlementRecord) applyExtend(gen uint32, by time.Duration, f *settleFi
 	if f != nil {
 		f.capture(&r.dd)
 	}
-	return c.extender.Extend(c.settleCtx, &r.dd, by)
+	if x.keep && c.keeper != nil {
+		return c.keeper.Keep(x.ctx, &r.dd, x.by)
+	}
+	return c.extender.Extend(x.ctx, &r.dd, x.by)
 }
 
 // isAmbiguousSettlement reports whether a native settlement result means

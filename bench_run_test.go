@@ -40,11 +40,32 @@ func BenchmarkRun(b *testing.B) {
 					}
 					name := "workers=" + strconv.Itoa(workers) +
 						"/lease=" + onOff(lease) + "/shape=" + shapeName(batch)
-					b.Run(name, func(b *testing.B) { benchRunDispatch(b, workers, lease, batch) })
+					b.Run(name, func(b *testing.B) {
+						benchRunDispatch(b, benchRun{workers: workers, lease: lease, batch: batch})
+					})
 				}
 			}
 		}
 	})
+	// Ordered is the same path in a strictly ordered run over keyed messages,
+	// with nothing retried. With lease=on the driver grants a lease and can
+	// extend it, so the run keeps an eye on every delivery's (laneGuard), and
+	// the options are the default ones: the handler's context is Run's own.
+	b.Run("Ordered", func(b *testing.B) {
+		for _, workers := range []int{1, 4} {
+			for _, lease := range []bool{false, true} {
+				b.Run("workers="+strconv.Itoa(workers)+"/lease="+onOff(lease), func(b *testing.B) {
+					benchRunDispatch(b, benchRun{workers: workers, lease: lease, ordered: true})
+				})
+			}
+		}
+	})
+}
+
+// benchRun is one row of BenchmarkRun.
+type benchRun struct {
+	workers               int
+	lease, batch, ordered bool
 }
 
 func onOff(v bool) string {
@@ -63,8 +84,9 @@ func shapeName(batch bool) string {
 
 // benchRunDispatch runs b.N messages through one runner and reports the cost
 // per message.
-func benchRunDispatch(b *testing.B, workers int, lease, batch bool) {
-	src := newBenchSource(lease)
+func benchRunDispatch(b *testing.B, row benchRun) {
+	src := newBenchSource(row.lease)
+	src.extends = row.ordered
 	cl := mq.NewClient(&benchBackend{src: src})
 	c, err := cl.Consumer(context.Background(), mq.ConsumerConfig{
 		Topic:        "orders",
@@ -88,19 +110,24 @@ func benchRunDispatch(b *testing.B, workers int, lease, batch bool) {
 			close(done)
 		}
 	}
-	opts := []mq.RunOption{mq.WithConcurrency(workers), mq.WithOrdering(mq.OrderingUnordered)}
-	if lease {
+	opts := []mq.RunOption{mq.WithConcurrency(row.workers)}
+	switch {
+	case row.ordered:
+		opts = append(opts, mq.WithOrderingByKey())
+	case row.lease:
 		// the derived handler context, which is off by default because
 		// it breaches the allocation budget. This
 		// arm is what that costs.
-		opts = append(opts, mq.WithLeaseDeadline())
+		opts = append(opts, mq.WithOrdering(mq.OrderingUnordered), mq.WithLeaseDeadline())
+	default:
+		opts = append(opts, mq.WithOrdering(mq.OrderingUnordered))
 	}
 	ran := make(chan error, 1)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	go func() {
-		if batch {
+		if row.batch {
 			ran <- c.RunBatch(ctx, benchBatchHandler{count: count}, opts...)
 			return
 		}
@@ -144,7 +171,11 @@ func (b *benchBackend) Info() mq.DriverInfo { return mq.DriverInfo{Name: "bench"
 
 func (b *benchBackend) Capabilities() mq.Capabilities {
 	var caps mq.Capabilities
-	for _, f := range []mq.Feature{mq.FeatureAtLeastOnce, mq.FeatureExplicitAck, mq.FeatureNack} {
+	features := []mq.Feature{mq.FeatureAtLeastOnce, mq.FeatureExplicitAck, mq.FeatureNack}
+	if b.src.extends {
+		features = append(features, mq.FeatureExtendLease)
+	}
+	for _, f := range features {
 		if err := caps.Set(f, mq.Support{Level: mq.Native, Scope: mq.ScopeTopic}); err != nil {
 			panic(err)
 		}
@@ -167,32 +198,36 @@ func (b *benchBackend) Close() error               { return nil }
 // benchSource hands out a preallocated message until its budget is spent and
 // then parks, which is what a driver does when its subscription is empty.
 //
-// It takes no lock and allocates nothing: every delivery it fills in is the
-// same message and the same metadata, so what the benchmark measures is the
-// core's per-message cost and not the driver's.
+// It takes no lock and allocates nothing: every delivery it fills in is one of
+// the same few messages and the same metadata, so what the benchmark measures
+// is the core's per-message cost and not the driver's.
 type benchSource struct {
 	left  atomic.Int64
 	tok   atomic.Uint64
 	lease bool
-	msg   mq.Message
-	gone  chan struct{}
-	once  sync.Once
+	// extends reports that the settler extends a lease.
+	extends bool
+	msgs    [8]mq.Message
+	gone    chan struct{}
+	once    sync.Once
 }
 
-// newBenchSource builds a source that hands out one 64-byte message.
+// newBenchSource builds a source that hands out 64-byte messages, each of
+// another key, in turn.
 func newBenchSource(lease bool) *benchSource {
-	return &benchSource{
-		lease: lease,
-		msg:   mq.Message{ID: "1", Body: make([]byte, 64)},
-		gone:  make(chan struct{}),
+	s := &benchSource{lease: lease, gone: make(chan struct{})}
+	for i := range s.msgs {
+		s.msgs[i] = mq.Message{ID: "1", Key: []byte("cust-" + strconv.Itoa(i)), Body: make([]byte, 64)}
 	}
+	return s
 }
 
 // Fetch implements mq.Source.
 func (s *benchSource) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error) {
-	var expires time.Time
+	var received, expires time.Time
 	if s.lease {
-		expires = time.Now().Add(time.Hour)
+		received = time.Now()
+		expires = received.Add(time.Hour)
 	}
 	for {
 		n := len(dst)
@@ -202,15 +237,17 @@ func (s *benchSource) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, 
 				n = i
 				break
 			}
+			tok := s.tok.Add(1)
 			dst[i] = mq.DriverDelivery{
-				Message: &s.msg,
+				Message: &s.msgs[tok%uint64(len(s.msgs))],
 				Info: mq.DeliveryInfo{
 					Topic:        "orders",
 					Subscription: "billing",
 					Attempt:      1,
+					ReceivedAt:   received,
 					LeaseExpires: expires,
 				},
-				Token: s.tok.Add(1),
+				Token: tok,
 				Gen:   1,
 			}
 		}
@@ -227,7 +264,12 @@ func (s *benchSource) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, 
 }
 
 // Settler implements mq.Source.
-func (s *benchSource) Settler() mq.Settler { return benchSettler{} }
+func (s *benchSource) Settler() mq.Settler {
+	if s.extends {
+		return benchExtender{}
+	}
+	return benchSettler{}
+}
 
 // Close implements mq.Source.
 func (s *benchSource) Close() error {
@@ -242,3 +284,8 @@ type benchSettler struct{}
 func (benchSettler) Ack(context.Context, *mq.DriverDelivery) error { return nil }
 
 func (benchSettler) Nack(context.Context, *mq.DriverDelivery, mq.NackOptions) error { return nil }
+
+// benchExtender is a benchSettler that extends a lease as well.
+type benchExtender struct{ benchSettler }
+
+func (benchExtender) Extend(context.Context, *mq.DriverDelivery, time.Duration) error { return nil }

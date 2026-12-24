@@ -110,23 +110,23 @@ func transientCode(err error) bool {
 // handler's context.
 //
 // Two cases leave only the handler's context to bound the wait. Under a
-// runner that keeps the lease alive (WithLeaseExtension, which
-// Delivery.LeaseKept reports), the lease the driver granted says nothing
-// about how long the runner holds the delivery, so Retry sleeps every wait,
-// as the runner does for a postponed delivery. Retry asks LeaseKept again
-// before and after every wait: once the driver refuses an extension the
-// runner stops keeping the lease, the waits after that are measured against
-// the lease the driver granted, and a wait the refusal landed in is not
-// followed by another attempt once that lease is over. That wait was slept
-// in full because the lease was kept as it began, so when it ends inside the
-// lease the attempt after it starts with whatever is left, which may be less
-// than half. And the lease is read on Clock: when Clock does not read a time
-// inside the lease as the delivery reaches Retry, as a wall-clock Retry does
-// against a memory broker on its test clock, Retry cannot tell a lease that
-// is over from a clock it was not granted on, and does not guard that
-// delivery. That includes a delivery
-// whose lease ran out before it reached Retry, and one that reached it after
-// the lease the driver granted, which the runner had extended.
+// runner that keeps the lease alive (WithLeaseExtension, or OrderingStrict on
+// a driver that can extend a lease; Delivery.LeaseKept reports it), the lease
+// the driver granted says nothing about how long the runner holds the
+// delivery, so Retry sleeps every wait, as the runner does for a postponed
+// delivery. Retry asks LeaseKept again before and after every wait: once the
+// driver refuses an extension the runner stops keeping the lease, the waits
+// after that are measured against the lease the driver granted, and a wait the
+// refusal landed in is not followed by another attempt once that lease is
+// over. That wait was slept in full because the lease was kept as it began, so
+// when it ends inside the lease the attempt after it starts with whatever is
+// left, which may be less than half. And the lease is read on Clock: when
+// Clock does not read a time inside the lease as the delivery reaches Retry,
+// as a wall-clock Retry does against a memory broker on its test clock, Retry
+// cannot tell a lease that is over from a clock it was not granted on, and
+// does not guard that delivery. That includes a delivery whose lease ran out
+// before it reached Retry, and one that reached it after the lease the driver
+// granted, which the runner had extended.
 //
 // A control error (mq.RetryAfter, mq.DeadLetter, mq.Discard, mq.Halt,
 // mq.Postpone) is never retried: a handler that named its own disposition

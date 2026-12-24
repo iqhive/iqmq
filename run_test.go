@@ -1870,39 +1870,58 @@ func TestRunDoesNotHoldADeliveryAnEmulatedNackPutsBack(t *testing.T) {
 // hold, and the delivery goes back while the lease still has a lead left.
 func TestRunEndsAHoldWhenItsLeaseExtensionIsRefused(t *testing.T) {
 	const lease, lead, backoff = time.Minute, 15 * time.Second, time.Hour
-	synctest.Test(t, func(t *testing.T) {
-		b := newFakeBroker(fakeConfig{lease: lease, extend: true}, "orders")
-		cl := mq.NewClient(b)
-		defer func() { _ = cl.Close() }()
-		c := consume(t, cl, mq.ConsumerConfig{})
-		publishN(t, cl, 1)
-		log := &callLog{start: time.Now()}
-		run := startRun(t, c, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
-			log.add()
-			if d.Attempt == 1 {
-				return errors.New("first attempt fails")
-			}
-			return nil
-		}), mq.WithOrderingByKey(mq.OrderingRelaxed), mq.WithRetryBackoff(mq.ConstantBackoff(backoff)),
-			mq.WithLeaseExtension(lead))
-		synctest.Wait()
-		// The delivery is held now, on the strength of the lease the runner
-		// extends, and the driver refuses the next extension.
-		b.mu.Lock()
-		b.settlerFails = 1
-		b.mu.Unlock()
-		time.Sleep(2 * lease)
-		synctest.Wait()
-		if err := run.stop(); !errors.Is(err, context.Canceled) {
-			t.Errorf("Run = %v, want context.Canceled", err)
-		}
-		if got, want := log.calls(), []time.Duration{0, lease - lead}; !slices.Equal(got, want) {
-			t.Errorf("the handler was called at %v, want the held delivery back when its extension was refused, at %v", got, want)
-		}
-		if st := c.Stats(); st.LeaseExtensionFailures != 1 || st.Nacked != 1 || st.Acked != 1 || st.InFlight != 0 {
-			t.Errorf("Stats = %+v, want the refused extension, the requeue it ended the hold with and the ack", st)
-		}
-	})
+	for _, tc := range []struct {
+		name string
+		opts []mq.RunOption
+		// refused is when the driver refuses the runner's extension.
+		refused time.Duration
+	}{
+		{"under WithLeaseExtension", []mq.RunOption{mq.WithOrderingByKey(mq.OrderingRelaxed), mq.WithLeaseExtension(lead)}, lease - lead},
+		// An ordered run extends a lease without the option, a quarter of it
+		// before its end.
+		{"in an ordered run", requeuesExhausted(), lease * 3 / 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newFakeBroker(fakeConfig{lease: lease, extend: true}, "orders")
+				cl := mq.NewClient(b)
+				defer func() { _ = cl.Close() }()
+				c := consume(t, cl, mq.ConsumerConfig{})
+				publishN(t, cl, 1)
+				log := &callLog{start: time.Now()}
+				run := startRun(t, c, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+					log.add()
+					if d.Attempt == 1 {
+						return errors.New("first attempt fails")
+					}
+					return nil
+				}), append(tc.opts, mq.WithRetryBackoff(mq.ConstantBackoff(backoff)))...)
+				synctest.Wait()
+				// The delivery is held now, on the strength of the lease the
+				// runner extends, and the driver refuses the next extension.
+				b.mu.Lock()
+				b.settlerFails = 1
+				b.mu.Unlock()
+				time.Sleep(2 * lease)
+				synctest.Wait()
+				if err := run.stop(); !errors.Is(err, context.Canceled) {
+					t.Errorf("Run = %v, want context.Canceled", err)
+				}
+				if got, want := log.calls(), []time.Duration{0, tc.refused}; !slices.Equal(got, want) {
+					t.Errorf("the handler was called at %v, want the held delivery back when its extension was refused, at %v", got, want)
+				}
+				if st := c.Stats(); st.LeaseExtensionFailures != 1 || st.Nacked != 1 || st.Acked != 1 || st.InFlight != 0 {
+					t.Errorf("Stats = %+v, want the refused extension, the requeue it ended the hold with and the ack", st)
+				}
+			})
+		})
+	}
+}
+
+// requeuesExhausted is a strictly ordered run that holds off its worker, for
+// the backoff, a message whose one attempt has failed.
+func requeuesExhausted() []mq.RunOption {
+	return []mq.RunOption{mq.WithOrderingByKey(), mq.WithMaxAttempts(1), mq.WithFailurePolicy(mq.FailureInfiniteRequeue)}
 }
 
 // TestRunHoldsADeliveryWithinItsLease: a delivery held for a delay the driver
@@ -1910,10 +1929,11 @@ func TestRunEndsAHoldWhenItsLeaseExtensionIsRefused(t *testing.T) {
 // consumer. With a lease the runner is not keeping alive, a hold longer than
 // half of what is left of the lease is cut to that half, as a postponement
 // is; held to its end, the delivery would be redelivered underneath the hold.
-// With WithLeaseExtension the runner goes on extending the lease while it
-// holds the delivery, and the hold lasts its whole delay, but only on a
-// driver that claims FeatureExtendLease. One that does not is not extended,
-// whatever its settler offers, and its hold is cut as a lease nobody extends.
+// With WithLeaseExtension, and in an ordered run, the runner goes on extending
+// the lease while it holds the delivery, and the hold lasts its whole delay,
+// but only on a driver that claims FeatureExtendLease. One that does not is not
+// extended, whatever its settler offers, and its hold is cut as a lease nobody
+// extends.
 func TestRunHoldsADeliveryWithinItsLease(t *testing.T) {
 	const lease, backoff = time.Minute, time.Hour
 	for _, tc := range []struct {
@@ -1933,6 +1953,8 @@ func TestRunHoldsADeliveryWithinItsLease(t *testing.T) {
 			[]mq.RunOption{mq.WithLeaseExtension(lease / 4)},
 			lease / 2, false,
 		},
+		{"an ordered run, and a lease nobody extends", fakeConfig{lease: lease}, requeuesExhausted(), lease / 2, false},
+		{"an ordered run, which extends the lease", fakeConfig{lease: lease, extend: true}, requeuesExhausted(), backoff, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

@@ -302,7 +302,11 @@ type BatchSettler interface {
 //
 // The scheduler is one per consumer and never one timer per delivery.
 type DeadlineExtender interface {
-	// Extend moves d's lease deadline by at least by.
+	// Extend has d's lease end no sooner than by from now, or returns an
+	// error. Most brokers start a lease over, and their drivers count by from
+	// the call. SQS's driver adds by to what is left. A driver that does so
+	// should have a Keep method beside Extend, or the lease grows with each
+	// extension the scheduler asks for (docs/drivers/author-guide.md).
 	Extend(ctx context.Context, d *DriverDelivery, by time.Duration) error
 }
 
@@ -442,6 +446,10 @@ type DeliveryInfo struct {
 	LeaseExpires time.Time
 	// Attempt is the delivery attempt, 1 on the first delivery. Zero means
 	// the broker does not count attempts.
+	//
+	// An ordered run also goes by it to tell messages of one key apart that
+	// have the same ID and body, once a lane has given them back. It takes a
+	// higher count for the message coming again.
 	Attempt uint32
 	// Redelivered reports that the broker considers this a redelivery.
 	Redelivered bool

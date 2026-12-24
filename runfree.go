@@ -33,9 +33,19 @@ func newRunFree(n int) *runFree {
 	return f
 }
 
-// put returns one slot to the list.
-func (f *runFree) put(it *runItem) {
+// put returns one slot to the list, and reports that it did. It does not take
+// one whose delivery the lane guard has taken its turn at. The guard's look
+// holds the list's lock as it does so, so one it took as the slot was being
+// given up is seen here, and it takes none once the slot is back.
+func (f *runFree) put(it *runItem) bool {
 	f.mu.Lock()
+	if it.watch.h != nil {
+		if it.watch.taken.Load() {
+			f.mu.Unlock()
+			return false
+		}
+		it.watch.h = nil
+	}
 	tail := f.head + f.count
 	if tail >= len(f.ring) {
 		tail -= len(f.ring)
@@ -50,6 +60,7 @@ func (f *runFree) put(it *runItem) {
 		default:
 		}
 	}
+	return true
 }
 
 // take fills dst with as many free slots as there are, up to len(dst),

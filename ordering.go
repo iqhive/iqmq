@@ -62,16 +62,37 @@ const (
 	// when ordering is enabled, which is what WithOrderingByKey() with no
 	// argument selects.
 	//
-	// Holding a delivery holds its lease with it, so a strict runner over a
-	// driver that grants leases wants WithLeaseExtension: without it a
-	// backoff longer than the lease ends with the broker redelivering the
-	// message underneath the handler.
+	// The lane is never held past the lease of a delivery on it. Where the
+	// driver can extend a lease, Run extends that of every delivery it has
+	// fetched, the one in the handler and the ones waiting behind it, with or
+	// without WithLeaseExtension. (RunBatch holds no lane, and extends leases
+	// only with that option.) A handler that does not return keeps its
+	// message, and the lane, until the driver refuses to extend the lease any
+	// further, or until the run has been stopped and its drain timeout has
+	// passed. WithHandlerTimeout bounds only a handler that returns when its
+	// context ends.
+	//
+	// Where the driver cannot extend a lease, the lane waits for at most half
+	// of what is left of it, and where the driver refuses to, or gives no
+	// answer in time, until shortly before that lease ends. Then the delivery
+	// at the head of the lane goes back to the broker for an immediate
+	// redelivery, and with it, at once and in their order, the later ones of
+	// its key that the run has. From there the order is the broker's to keep.
+	// A broker that counts deliveries counts each of those, so a message can
+	// have used some of its attempts before a handler first sees it.
+	//
+	// The order needs a consumer that may extend its leases, if the driver can.
+	// Where the broker refuses every extension for want of a permission, Run
+	// handles what it has fetched after the lease has run out as well, and the
+	// broker redelivers it.
+	//
+	// None of this reaches a message that the run has not fetched from the
+	// driver yet (WithMaxInFlight).
 	//
 	// The attempts the runner makes on a held delivery count towards
-	// WithMaxAttempts only while it holds it. A delivery it gives back, when
-	// the run stops or, under WithLeaseDeadline, when a postponement would
-	// outlive half of the lease, takes the broker's count alone with it, so
-	// the bound restarts from there (see WithMaxAttempts).
+	// WithMaxAttempts only while it holds it. A delivery it gives back, for
+	// that or because the run stops, takes the broker's count alone with it,
+	// so the bound restarts from there (see WithMaxAttempts).
 	OrderingStrict OrderingMode = iota
 	// OrderingRelaxed lets the deliveries behind a failed one carry on: the
 	// message goes back to the broker with the backoff and is redelivered
@@ -84,6 +105,9 @@ const (
 	// first, so stopping loses nothing, and Run reports a *PoisonError.
 	// Under SettlementManual the runner stops the same way and leaves the
 	// message to the handler, which owns its settlement.
+	//
+	// A postponed delivery (Postpone) is not a failure and holds its lane, as
+	// under OrderingStrict and within the same leases.
 	OrderingStopOnFailure
 
 	orderingModeCount

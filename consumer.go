@@ -11,6 +11,7 @@ import (
 	"github.com/iqhive/iqmq/internal/clock"
 	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/internal/lifecycle"
+	"github.com/iqhive/iqmq/internal/settlement"
 )
 
 // The prefetch defaults and limits.
@@ -121,7 +122,10 @@ type ConsumerHandle struct {
 	// for a driver that cannot extend a lease, which is what makes
 	// Delivery.Extend answer ErrUnsupported.
 	extender DeadlineExtender
-	life     *lifecycle.Lifecycle
+	// keeper is the settler's optional Keep, asserted with it. It is nil for a
+	// driver whose Extend the runner's lease scheduler calls.
+	keeper settlement.Keeper[DriverDelivery]
+	life   *lifecycle.Lifecycle
 	// settleCtx bounds every settlement. It is the handle's own context and
 	// not the caller: the specification forbids retaining a caller's context beyond
 	// the operation it was given for, and the operation that opened this
@@ -782,6 +786,7 @@ func newConsumer(ctx context.Context, cl *Client, cfg ConsumerConfig) (*Consumer
 	// object each time.
 	if ex, ok := c.settler.(DeadlineExtender); ok {
 		c.extender = ex
+		c.keeper, _ = c.settler.(settlement.Keeper[DriverDelivery])
 	}
 	// The gate starts open: the token is the right to fetch, and it is in the
 	// channel from the moment the handle exists.

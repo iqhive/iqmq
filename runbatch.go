@@ -184,7 +184,7 @@ func (r *runner) handleGroup(lead *runItem) {
 	// The batch's deadline is the leader's, because a group is one fetch's
 	// worth of deliveries and their leases were granted together; a handler
 	// that is given a batch is given one context for it.
-	ctx, release := r.handlerCtx(&lead.d)
+	ctx, release := r.handlerCtx(lead)
 	err := r.invokeBatch(ctx, ds)
 	release()
 	r.settleGroup(items, err)

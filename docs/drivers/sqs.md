@@ -416,6 +416,31 @@ the FIFO profile alone, and a unique group per message would silently turn the
 profile a caller chose for its ordering into an unordered one. The cost is
 throughput, because one group is serial.
 
+### What an ordered run costs
+
+`Run` under `mq.OrderingStrict` or `mq.OrderingStopOnFailure` extends the window
+of every message it has fetched and still holds after three quarters of the
+visibility timeout ([ordering](../concepts/ordering.md#what-ordering-does-to-a-failure)).
+Each extension is a `ChangeMessageVisibility` call for one message, and AWS bills
+it as a request. With 128 messages held at a 30 second timeout that is 5.7 calls
+a second.
+
+A run with a backlog makes them all the time, because each message waits on its
+lane for longer than its timeout: one worker with handlers of one second made
+four to six calls for every message it handled. A longer `AckDeadline` makes
+fewer, and so does a lower `Prefetch`, which leaves more of the backlog in the
+queue.
+
+They need the `sqs:ChangeMessageVisibility` permission. A consumer without it [loses
+the order](../concepts/ordering.md#what-ordering-does-to-a-failure) of messages
+that wait for longer than their timeout.
+
+The driver receives ahead of the run as well, up to another `Prefetch` of
+messages, and nothing extends the windows of those. When the run is full they
+close in the driver, and the queue counts one more receive of each, which a
+redrive policy's `maxReceiveCount` reads. A FIFO queue keeps each group in order
+all the same.
+
 ## Delays
 
 | | Standard | FIFO |
@@ -713,6 +738,14 @@ sending `by` alone — which it did until the specification — set the window t
 An extension whose sum passes the service's twelve hours is refused with
 `CodeInvalidArgument` rather than clamped to the ceiling and reported as a
 success, because a clamp moves the deadline by less than was promised.
+
+A run that extends its leases (`mq.WithLeaseExtension`, or an ordered `Run`)
+does not add. It asks for the window to close no sooner than one visibility
+timeout from now, so the window keeps its length however long the run holds the
+message. Up to v1.1.6 such a run went through `Extend`, and what was left each
+time stayed on top. The window of a message held for an hour was then 22 minutes
+long, and when the process died nobody received the message until all of that
+had passed.
 
 An extension and a settlement of the same delivery reach the service one after
 the other. Both set the visibility window from the moment the service reads

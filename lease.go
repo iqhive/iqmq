@@ -1,6 +1,8 @@
 package iqmq
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -8,6 +10,7 @@ import (
 	"time"
 
 	"github.com/iqhive/iqmq/internal/clock"
+	"github.com/iqhive/iqmq/internal/leasectx"
 	"github.com/iqhive/iqmq/internal/timer"
 )
 
@@ -22,7 +25,11 @@ const DefaultLeaseExtension = time.Minute
 
 // leaseScheduler is the shared lease-extension scheduler: ONE goroutine
 // and ONE timer for a whole runner, extending the leases of the deliveries
-// its handlers hold.
+// its handlers hold (WithLeaseExtension), and in an ordered run those of the
+// deliveries waiting on its lanes as well (laneGuard).
+//
+// The goroutine is started by the first ticket added, so a run whose driver
+// reports no lease never starts one.
 //
 // The specification forbids a timer per delivery and rule 3 forbids a goroutine per
 // message, so the deliveries are held in an internal/timer scheduler ordered
@@ -56,15 +63,28 @@ const DefaultLeaseExtension = time.Minute
 type leaseScheduler struct {
 	clock  clock.Clock
 	origin time.Time
-	// lead is how far before a lease expires the extension is asked for.
+	// lead is how far before a lease expires the extension is asked for. Zero
+	// is an ordered run's that WithLeaseExtension gave none: a quarter of the
+	// lease (nextIn).
 	lead time.Duration
 	// fallback is the interval used when the delivery names no lease length.
 	fallback time.Duration
+	// ctx is what the extensions run under, and calls ends each at a deadline
+	// of its own (extend). calls is nil in a run that extends no lease.
+	ctx   context.Context
+	calls leasectx.Source
+	// granted reports that the driver has extended a lease of the run. denied
+	// is until when at the least it is taken to refuse to extend any, and zero
+	// while it is not, and refused is until when one more error that may be
+	// about one delivery says so (refusedWith).
+	granted         atomic.Bool
+	denied, refused atomic.Int64
 
 	mu      sync.Mutex
 	sched   timer.Scheduler[*leaseTicket]
 	armedAt int64 // the deadline the timer is set for, MaxInt64 when idle
 	tmr     clock.Timer
+	running bool // run has been started
 	closed  bool
 
 	wake chan struct{}
@@ -82,6 +102,16 @@ type leaseScheduler struct {
 type leaseTicket struct {
 	entry timer.Entry[*leaseTicket]
 
+	// state is what becomes of the lease: leaseNone, leaseKept or leaseEnds.
+	state atomic.Int32
+	// until is when the lease runs out as the scheduler knows it, on its own
+	// clock: the end the last extension moved it to, or the moment the driver
+	// said it was over. It is zero until then.
+	until atomic.Int64
+	// look, when set, is what the ticket is due for in place of an extension:
+	// the lane guard's look through the slots.
+	look func()
+
 	mu sync.Mutex
 	// h is the delivery's settlement handle, nil once the ticket is
 	// released. It is a copy of the handle and not a pointer to the
@@ -97,13 +127,15 @@ type leaseTicket struct {
 	// by release, so it allocates once per slot and never per delivery.
 	refusal chan struct{}
 	// wake, when set, is signalled on a refusal as well: the park's wake,
-	// set while the park holds the delivery (runner.park) and cleared by
+	// set while the park holds the delivery (runner.park). It is cleared by
 	// release.
 	wake chan<- struct{}
 }
 
-// newLeaseScheduler starts a scheduler. The caller must close it.
-func newLeaseScheduler(clk clock.Clock, lead, fallback time.Duration) (*leaseScheduler, error) {
+// newLeaseScheduler builds a scheduler whose extensions run under ctx, or, when
+// extends is false, one that only ever looks (leaseTicket.look). The caller
+// must close it.
+func newLeaseScheduler(ctx context.Context, clk clock.Clock, extends bool, lead, fallback time.Duration) (*leaseScheduler, error) {
 	sched, err := timer.New[*leaseTicket](timer.Auto, 0)
 	if err != nil {
 		return nil, fmt.Errorf("iqmq: lease scheduler: %w", err)
@@ -113,13 +145,17 @@ func newLeaseScheduler(clk clock.Clock, lead, fallback time.Duration) (*leaseSch
 		origin:   clk.Now(),
 		lead:     lead,
 		fallback: fallback,
+		ctx:      ctx,
 		sched:    sched,
 		armedAt:  math.MaxInt64,
 		wake:     make(chan struct{}, 1),
 		stop:     make(chan struct{}),
 	}
-	s.wg.Add(1)
-	go s.run()
+	if extends {
+		if s.calls, err = leasectx.New(leasectx.Auto, leasectx.Config{Clock: clk}); err != nil {
+			return nil, fmt.Errorf("iqmq: lease extension deadlines: %w", err)
+		}
+	}
 	return s, nil
 }
 
@@ -147,6 +183,7 @@ func (s *leaseScheduler) track(t *leaseTicket, d *Delivery, fetched time.Time) {
 	}
 	t.mu.Lock()
 	t.h, t.gen, t.by = d.handle, d.gen, by
+	t.state.Store(leaseKept)
 	if t.refusal == nil {
 		t.refusal = make(chan struct{}, 1)
 	}
@@ -167,15 +204,10 @@ func (t *leaseTicket) wakeOnRefusal(wake chan<- struct{}) {
 }
 
 // keeps reports whether the scheduler is extending the lease of the delivery
-// t names: track took it in, and no extension of it has failed since.
-//
-// Only the worker holding the delivery asks, and only that worker tracks and
-// releases t, so it reads h and gen without the mutex: the one goroutine that
-// writes them is the one reading them here. The refusal is the record's, so
-// that every copy of the delivery reports it (Delivery.LeaseKept).
-func (t *leaseTicket) keeps() bool {
-	return t.h != nil && t.h.kept(t.gen)
-}
+// t names: it has been tracked, or the lane guard has taken its turn at it,
+// and no extension of it has failed since. The copies of the delivery ask its
+// record instead (Delivery.LeaseKept).
+func (t *leaseTicket) keeps() bool { return t.state.Load() == leaseKept }
 
 // nextIn is how long after a granted extension the next one is due, given the
 // amount by which the lease was just moved.
@@ -200,8 +232,16 @@ func (t *leaseTicket) keeps() bool {
 // delivery surviving on a shorter notice than the caller asked for is the
 // better failure: what a lead too long for its lease loses is the round-trip
 // slack, and the settlement still reports a lease genuinely lost.
+//
+// An ordered run with no lead of its own takes a quarter of the lease: notice
+// enough for the round trips, and for giving a lane back when the driver
+// refuses or does not answer. A longer one would only ask more often.
 func (s *leaseScheduler) nextIn(by time.Duration) time.Duration {
-	if in := by - s.lead; in > by/2 {
+	lead := s.lead
+	if lead <= 0 {
+		lead = by / 4
+	}
+	if in := by - lead; in > by/2 {
 		return in
 	}
 	if half := by / 2; half > 0 {
@@ -215,6 +255,28 @@ func (s *leaseScheduler) nextIn(by time.Duration) time.Duration {
 	// nanosecond still parks the run goroutine, and the extension it asks
 	// for will fail and stop the ticket for good.
 	return 1
+}
+
+// notice is how long before a lease granted for by runs out an extension of it
+// is due: the lead, as far as the lease allows it (nextIn).
+func (s *leaseScheduler) notice(by time.Duration) time.Duration { return by - s.nextIn(by) }
+
+// patience is how long the driver has to answer an extension of t's delivery
+// that is asked for at now: half of what is left of the lease. The other half
+// is for an ordered run to give its lane back in (laneGuard.spare). A lease
+// that is over by this clock was stamped on another, or its extension comes
+// late, and then nothing says what is left of it: the call has half of a new
+// one.
+func (s *leaseScheduler) patience(t *leaseTicket, now time.Time) time.Duration {
+	until := t.until.Load()
+	if until == 0 {
+		_, expires := t.h.lease()
+		until = s.sinceNow(now, expires)
+	}
+	if left := time.Duration(until - s.at(now)); left > 0 {
+		return left / 2
+	}
+	return t.by / 2
 }
 
 // at is t as the scheduler holds it: how far it is from origin. Sub measures
@@ -237,9 +299,22 @@ func (s *leaseScheduler) sinceNow(now, t time.Time) int64 { return s.at(now.Add(
 // timer when it is now the earliest.
 func (s *leaseScheduler) add(t *leaseTicket, due int64) {
 	s.mu.Lock()
+	rearm := s.addLocked(t, due)
+	s.mu.Unlock()
+	if rearm {
+		s.signal()
+	}
+}
+
+// addLocked is add for a caller that holds mu, and signals once it has let mu
+// go if addLocked reports that the timer is to be re-armed.
+func (s *leaseScheduler) addLocked(t *leaseTicket, due int64) (rearm bool) {
 	if s.closed {
-		s.mu.Unlock()
-		return
+		return false
+	}
+	if !s.running {
+		s.running = true
+		s.wg.Go(s.run)
 	}
 	// Written under the lock the run goroutine fires entries under, so
 	// that the read of it there is ordered after this write.
@@ -248,11 +323,7 @@ func (s *leaseScheduler) add(t *leaseTicket, due int64) {
 	// Only a moment earlier than the one the timer is already set for makes
 	// the run goroutine re-arm, which is why a steady stream of deliveries
 	// with equal leases arms no timers at all.
-	rearm := due < s.armedAt
-	s.mu.Unlock()
-	if rearm {
-		s.signal()
-	}
+	return due < s.armedAt
 }
 
 // release stops extending the delivery the ticket names and waits for an
@@ -287,6 +358,8 @@ func (s *leaseScheduler) release(t *leaseTicket) {
 	}
 	t.h = nil
 	t.wake = nil
+	t.state.Store(leaseNone)
+	t.until.Store(0)
 	t.mu.Unlock()
 	s.mu.Lock()
 	s.sched.Cancel(&t.entry)
@@ -308,7 +381,6 @@ func (s *leaseScheduler) signal() {
 // run is the single goroutine: extend what is due, arm one timer for the
 // next one, sleep.
 func (s *leaseScheduler) run() {
-	defer s.wg.Done()
 	var fired []*timer.Entry[*leaseTicket]
 	var due []*leaseTicket
 	for {
@@ -363,17 +435,16 @@ const maxExtenders = 16
 //
 // An extension the broker is slow to answer holds up only its own goroutine
 // within the wake, but the wake ends, and the next one begins, only when it
-// returns: a hung extension still delays every lease that comes due after
-// its wake began, as it did when the scheduler extended one at a time. No
-// extension has a deadline of its own.
+// returns: it delays every lease that comes due after its wake began, by no
+// more than the time its call has (patience). It used to have as long as it
+// liked, and one that hung kept every later lease from being extended.
 //
 // The goroutines are per wake and never per delivery (rule 3), and no
 // extension outlives the wake that began it, so close, which waits for the
-// run goroutine, waits for every extension in flight. Once close has begun,
-// the leases of the wake not yet taken are left: the runner closes the
-// scheduler only once every delivery is settled. Extensions of different
-// tickets may run side by side: each holds its own ticket's mutex, and the
-// scheduler's lock only to reschedule.
+// run goroutine, waits for every extension in flight. Once the scheduler has
+// been halted, the leases of the wake not yet taken are left. Extensions of
+// different tickets may run side by side: each holds its own ticket's mutex,
+// and the scheduler's lock only to reschedule.
 func (s *leaseScheduler) extendAll(due []*leaseTicket) {
 	switch len(due) {
 	case 0:
@@ -396,7 +467,7 @@ func (s *leaseScheduler) extendAll(due []*leaseTicket) {
 	wg.Wait()
 }
 
-// stopping reports whether close has begun.
+// stopping reports whether the scheduler has been halted.
 func (s *leaseScheduler) stopping() bool {
 	select {
 	case <-s.stop:
@@ -409,6 +480,12 @@ func (s *leaseScheduler) stopping() bool {
 // extend asks the driver to move one delivery's lease and schedules the next
 // extension.
 //
+// The call has half of what is left of the lease (patience). A driver that
+// heeds its context gives up then, and that is a refusal like any other. An
+// answer used to be awaited for however long it took, and the run went on
+// meanwhile as if the lease held: the broker had handed the message on by the
+// time it came.
+//
 // Every outcome is counted where the extension happens, which is the same
 // settlement record Delivery.Extend goes through, so the specification's
 // iqmq_lease_extensions_total{outcome} has one writer.
@@ -419,9 +496,16 @@ func (s *leaseScheduler) stopping() bool {
 // would turn one broken delivery into a busy loop against the broker. The
 // refusal is recorded on the delivery's record, so that the delivery stops
 // saying its lease is kept (Delivery.LeaseKept) and the runner stops counting
-// on it (keeps), and signalled to a worker holding a postponement on its
-// strength (refusal).
+// on it (keeps), and signalled to a worker or the park holding a postponement
+// on its strength (refusal, wake). A lane of an ordered run is not told: it goes
+// by when the leases on it were last moved (laneGuard.spare).
+//
+// The lane guard's own ticket is due for a look and not for an extension.
 func (s *leaseScheduler) extend(t *leaseTicket) {
+	if t.look != nil {
+		t.look()
+		return
+	}
 	// The ticket's mutex is held across the extension AND the rescheduling,
 	// so that a release cannot land between the two and leave an entry in the
 	// scheduler for a slot the runner has recycled. The lock order is the
@@ -433,8 +517,24 @@ func (s *leaseScheduler) extend(t *leaseTicket) {
 		// there is nothing to extend or to count.
 		return
 	}
-	if err := t.h.extend(t.gen, t.by); err != nil {
+	now := s.clock.Now()
+	asked := s.at(now)
+	ctx, done := s.calls.Derive(s.ctx, now.Add(s.patience(t, now)))
+	err := t.h.keep(ctx, t.gen, t.by)
+	answered := ctx.Err() == nil
+	done()
+	if err != nil {
 		t.h.unkeep(t.gen)
+		switch {
+		case errors.Is(err, ErrLeaseLost):
+			// It is over already, whatever end the driver gave it.
+			t.until.Store(max(asked, 1))
+			s.foundLost(asked)
+		case answered:
+			s.refusedWith(err, asked, t.by)
+		}
+		// Before the signals: whoever wakes on one reads it (keeps).
+		t.state.Store(leaseEnds)
 		select {
 		case t.refusal <- struct{}{}:
 		default:
@@ -447,11 +547,64 @@ func (s *leaseScheduler) extend(t *leaseTicket) {
 		}
 		return
 	}
-	// The driver moved the lease to at least by from now, so the next
-	// extension is due a lead before that — or sooner, when the lead is too
+	s.granted.Store(true)
+	s.denied.Store(0)
+	t.until.Store(later(asked, t.by))
+	// The driver moved the lease to at least by from when it was asked, so the
+	// next extension is due a lead before that, or sooner when the lead is too
 	// long for the lease to allow it.
-	s.add(t, s.at(s.clock.Now().Add(s.nextIn(t.by))))
+	s.add(t, later(asked, s.nextIn(t.by)))
 }
+
+// refusalCounts is for how many leases a refusal counts at the least
+// (mayNotExtend). After them it counts until an extension comes too late for its
+// lease (foundLost).
+//
+// Without an end, a refusal that was over after a moment could keep a run that
+// had fallen behind from ever extending a lease: it handles what it cannot
+// settle any more, and all that it takes in after that has lost its lease on the
+// way. And time alone does not say that a refusal is over. While what the
+// handlers need is down, every lane stands still and no extension is asked for.
+// A run that may not extend its leases would give back all it holds every few
+// leases, until the broker dropped messages that no handler had seen.
+const refusalCounts = 4
+
+// refusedWith notes that the driver has answered an extension by by, asked for
+// at asked, with err, in case that is what it would answer any other
+// (mayNotExtend). A missing permission is, also in a run that had it before. An
+// error that may pass is not, nor one about where the delivery or the consumer
+// has got to. Any other is once a second delivery has met with one while the
+// first still counted. In a run whose driver has extended a lease it is not: it
+// is taken to be about that one delivery then.
+//
+// An extension the driver does not support is not either: that says nothing
+// about what the consumer may do, and it can give its messages back as one can
+// whose driver extends no lease (laneGuard.spare).
+func (s *leaseScheduler) refusedWith(err error, asked int64, by time.Duration) {
+	until := later(asked, refusalCounts*by)
+	switch CodeOf(err) {
+	case CodeForbidden, CodeUnauthorized:
+		s.denied.Store(until)
+	case CodeUnsupported, CodeAlreadySettled, CodeSettlementInProgress, CodeClosed:
+	default:
+		if !IsRetryable(err) && !IsAmbiguous(err) && s.refused.Swap(until) > asked && !s.granted.Load() {
+			s.denied.Store(until)
+		}
+	}
+}
+
+// foundLost notes that an extension asked for at asked came too late for its
+// lease. The last refusal ends with that once it has counted for long enough
+// (refusalCounts).
+func (s *leaseScheduler) foundLost(asked int64) {
+	if until := s.denied.Load(); until <= asked {
+		s.denied.CompareAndSwap(until, 0)
+	}
+}
+
+// mayNotExtend reports that the driver refuses to extend any lease of the run
+// (refusedWith). It has extended none since it said so.
+func (s *leaseScheduler) mayNotExtend() bool { return s.denied.Load() != 0 }
 
 // arm sets the one timer the scheduler owns and returns its channel.
 func (s *leaseScheduler) arm(d time.Duration) <-chan time.Time {
@@ -465,20 +618,30 @@ func (s *leaseScheduler) arm(d time.Duration) <-chan time.Time {
 	return s.tmr.C()
 }
 
-// close stops the scheduler. It is idempotent, and it does not touch the
-// tickets: a runner closes its scheduler after its lanes have drained, so
-// every delivery it was extending has been settled and released already.
-func (s *leaseScheduler) close() {
+// halt has the scheduler ask for no more extensions, and does not wait for the
+// ones in flight. It is idempotent. The leases it was extending run out from
+// then on, and nothing tells their tickets.
+func (s *leaseScheduler) halt() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return
 	}
 	s.closed = true
 	if s.tmr != nil {
 		s.tmr.Stop()
 	}
-	s.mu.Unlock()
 	close(s.stop)
+}
+
+// close stops the scheduler, and returns once no extension is in flight. It is
+// idempotent, and it does not touch the tickets: a runner closes its scheduler
+// after its lanes have drained, so every delivery it was extending has been
+// settled and released already.
+func (s *leaseScheduler) close() {
+	s.halt()
 	s.wg.Wait()
+	if s.calls != nil {
+		_ = s.calls.Close()
+	}
 }

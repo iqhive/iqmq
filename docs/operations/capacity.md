@@ -72,7 +72,9 @@ for that reason.
    you can afford to reprocess all of them after a crash.
 3. **How long can a handler take?** If it is close to the lease, you need
    `mq.WithLeaseExtension` — and a driver that has a `DeadlineExtender`. The
-   matrix's `ExtendLease` row says which do.
+   matrix's `ExtendLease` row says which do. `Run` under `mq.OrderingStrict`
+   extends its leases without the option, and [each extension is a call to the
+   broker](../concepts/ordering.md#what-ordering-does-to-a-failure).
 4. **What happens when the broker slows down?** That is the backpressure mode,
    and it is the question most people answer last and should answer first.
 

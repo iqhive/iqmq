@@ -140,8 +140,8 @@ func (r *runner) leave(it *runItem) {
 func (r *runner) endHold(e parked) {
 	it := e.it
 	r.awaitStoppedFetch()
-	if e.tries == 0 && r.leases != nil {
-		r.leases.release(&it.lease)
+	if e.tries == 0 {
+		r.endLease(it)
 	}
 	for tries := e.tries; ; tries++ {
 		err := it.d.Nack()
@@ -184,7 +184,10 @@ func (r *runner) retryLater(it *runItem, tries int) bool {
 // reused, then the record's hold, which must go before the slot that
 // holds the delivery is cleared, and then the slot.
 func (r *runner) release(it *runItem) {
-	if r.leases != nil {
+	switch {
+	case r.guard != nil:
+		r.guard.letGo(it, it.watch.h)
+	case r.leases != nil:
 		r.leases.release(&it.lease)
 	}
 	r.unhold(&it.d)
@@ -205,6 +208,9 @@ func (r *runner) release(it *runItem) {
 // park, and the hold ends then. Held on, the delivery lost its lease at the
 // driver's ceiling and was redelivered while its slot stayed taken.
 func (r *runner) park(it *runItem) {
+	if r.guard != nil {
+		r.guard.leaveLane(it)
+	}
 	kept := r.leases != nil && it.lease.keeps()
 	due := r.parkUntil(it, it.parkFor, kept)
 	it.parkFor = 0
@@ -240,15 +246,16 @@ func (r *runner) park(it *runItem) {
 // says the runner is extending the delivery's lease.
 //
 // The lease is the one the driver reports on the delivery,
-// DeliveryInfo.LeaseExpires, read against the client's clock; a driver that
-// reports none has nothing to cut the hold by.
+// DeliveryInfo.LeaseExpires, read against the client's clock, or what an
+// ordered run has had it extended to (leaseEnd); a driver that reports none
+// has nothing to cut the hold by.
 func (r *runner) parkUntil(it *runItem, delay time.Duration, kept bool) time.Time {
 	now := r.c.clock.Now()
 	due := now.Add(delay)
 	if kept {
 		return due
 	}
-	if expires := it.d.Info().LeaseExpires; !expires.IsZero() {
+	if expires := r.leaseEnd(it); !expires.IsZero() {
 		if limit := now.Add(expires.Sub(now) / 2); limit.Before(due) {
 			return limit
 		}

@@ -28,6 +28,11 @@ var (
 	_ mq.Settler          = (*settler)(nil)
 	_ mq.BatchSettler     = (*settler)(nil)
 	_ mq.DeadlineExtender = (*settler)(nil)
+	// The root module's name for this, internal/settlement.Keeper, is there
+	// from v1.1.7.
+	_ interface {
+		Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error
+	} = (*settler)(nil)
 )
 
 // settler settles one source's deliveries.
@@ -575,6 +580,22 @@ const (
 // the rest of the window plus `by`. An extension already in flight is waited
 // for, until ctx ends.
 func (s *settler) Extend(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error {
+	return s.extend(ctx, d, by, false)
+}
+
+// Keep has d's window end no sooner than by from now, and sends nothing for
+// one that ends later already. The core's lease scheduler calls it in place of
+// Extend, again and again for as long as a run holds the delivery, each time
+// some way before the window closes. By Extend, what was left stayed on top
+// each time, and the window of a message held for an hour was over 21 minutes
+// long. When the process died, nobody received the message until all of that
+// had passed. Extend's rules hold here as well.
+func (s *settler) Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error {
+	return s.extend(ctx, d, by, true)
+}
+
+// extend is Extend, or with keep Keep.
+func (s *settler) extend(ctx context.Context, d *mq.DriverDelivery, by time.Duration, keep bool) error {
 	if by <= 0 {
 		return errExtendZero
 	}
@@ -611,9 +632,13 @@ func (s *settler) Extend(ctx context.Context, d *mq.DriverDelivery, by time.Dura
 	// what is left is positive; the guard is what makes the arithmetic safe
 	// if the clock moves between the two readings.
 	now := s.src.b.now()
-	window := by
-	if remaining := ref.expiresAt().Sub(now); remaining > 0 {
-		window = remaining + by
+	remaining := max(ref.expiresAt().Sub(now), 0)
+	window := remaining + by
+	if keep {
+		if remaining >= by {
+			return nil
+		}
+		window = by
 	}
 	if window > MaxVisibility {
 		return errExtendPastCeiling

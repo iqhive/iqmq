@@ -45,18 +45,105 @@ none. The expensive one: a worker is parked for the length of the backoff, and
 at the default `mq.WithConcurrency(1)` that is *the whole runner* stopped for up
 to the configured 30-second cap. If you ask for order, raise the concurrency.
 
-The wait does not read the lease the broker gives each delivery, and the
-deliveries queued behind it on the lane wait with it. A backoff longer than
-the lease, an SQS visibility timeout or RabbitMQ's consumer timeout say,
-outlives it: the broker takes those deliveries back and redelivers them, and
-the copies the runner still holds are handled again and fail to settle
-(`mq.ErrLeaseLost`, counted in `ConsumerStats.SettleFailures`). Nothing is
-lost, but a message is handled more than once. `mq.WithLeaseExtension` keeps
-the lease of the waiting delivery alive, not the leases of the deliveries
-behind it, so keep the backoff well below the lease.
+The lane is never held past the lease of a message on it, except by a consumer
+that may not extend its leases (below). Where the driver can extend a lease (the
+matrix's `ExtendLease` row), `Run` extends the lease of every delivery it has
+fetched, the one it is retrying and the ones waiting behind it, a quarter of the
+lease before it runs out. A backoff can then be longer than an SQS visibility
+timeout and each message is still handled once. You do not need
+`mq.WithLeaseExtension` for this; if you give it, its lead replaces the quarter.
+`RunBatch` holds no lane, and extends leases only with that option.
 
-**`mq.OrderingRelaxed`** — what a runner that was never asked for order keeps.
-The
+Where the driver cannot extend a lease, RabbitMQ's consumer timeout say, the
+lane waits for at most half of what is left of it. Where the broker refuses an
+extension (the [Pub/Sub
+driver](../drivers/gcppubsub.md#why-extend-sends-nothing) refuses them all), or
+does not answer it in half the time that is left, the lane waits until an eighth
+of that lease remains. Then the runner gives the message at the head back to the
+broker for an immediate redelivery, and with it, at once and in their order, the
+later messages of its key. Messages of other keys on the lane stay and are
+handled. From there the order is the broker's to keep: RabbitMQ puts a message
+that comes back in its old place in the queue, as long as the consumer stays
+open. A later message of the key that the broker had already sent goes back too
+when it arrives, rather than being handled first.
+
+**A message that waits holds up its lane first, and in the end the run.** The
+other lanes go on. But the messages that arrive behind it stay with the runner:
+those of its key, those of the other keys on its lane, and those without a key
+that the runner has put there. Once they fill `mq.WithMaxInFlight`, which is the
+consumer's `Prefetch` by default, the runner fetches nothing more until the wait
+is over.
+
+**Give your messages an ID if two of a key can have the same body.** The runner
+knows a message that comes back by its ID and body. Two that are alike in both,
+such as the state `on` of one device sent twice, it can only tell apart by the
+broker's delivery count. Some brokers keep none (RabbitMQ's classic queues over
+AMQP 0-9-1, STOMP, Pulsar's Exclusive and Failover subscriptions, Pub/Sub
+without a dead-letter policy), and after a lost connection the count can mislead.
+The device could then end in the wrong state.
+`Message.ID` is empty unless you set it, or have the publisher do so with
+`PublisherConfig.AutoID`.
+
+**A message that goes back uses an attempt**, on a broker that counts
+deliveries, whether or not a handler saw it. At the default
+`mq.WithMaxAttempts(5)`, a message that has gone back four times behind an
+earlier one is on its last attempt when your handler first sees it, and its
+first failure exhausts it. So keep backoffs and cooldowns well below half of a
+lease that cannot be extended, or raise the bound.
+
+**The order needs a consumer that may extend its leases.** On SQS that takes the
+`sqs:ChangeMessageVisibility` permission. Without it, the broker hands a message
+out again as soon as that has waited for a lease, behind slow handlers or
+through a backoff. The runner keeps its own copy and handles it all the same, as
+it did up to v1.1.6: the order of that key is lost, some messages are handled
+more than once, and their settlements fail with `mq.ErrLeaseLost`. The same
+happens to a run that loses the permission for a while. Giving the messages
+back would keep the order, but each return uses an attempt, and a redrive policy
+would move messages to the dead-letter queue that no handler has seen. A message
+that waits holds up the other keys sooner in such a run: once
+`mq.WithMaxInFlight` ÷ `mq.WithConcurrency` messages are behind it on its lane,
+the runner fetches nothing more. You can tell by
+`ConsumerStats.LeaseExtensionFailures`, or
+`iqmq_lease_extensions_total{outcome="failure"}`, going up while no extension
+succeeds. `Hooks.OnSettle` gets each refusal, of the kind `SettleExtend`, with
+the broker's error. `client.Health()` does not show it. You do not need to
+restart the consumer once it has the permission: the runner finds out by itself,
+with the next message it fetches that has to wait.
+
+Three things this does not cover:
+
+* **A handler that does not return.** It keeps its message, and the lane, for
+  as long as the driver extends the lease, which on Redis and JetStream is
+  without limit. `mq.WithHandlerTimeout` ends the handler's context, so it
+  bounds a handler that returns when its context ends and does nothing about one
+  that ignores it. Once `Run` has been stopped and its drain timeout has passed,
+  no lease is extended any longer, and the messages go to another consumer.
+* **What the run has not fetched.** With `mq.WithMaxInFlight` below the
+  consumer's `Prefetch`, which it equals by default, the rest waits in the
+  driver. The runner can neither extend the leases of those messages nor give
+  them back, and they come again, out of their order, once their leases have run
+  out. The SQS driver always [receives ahead of the
+  run](../drivers/sqs.md#what-an-ordered-run-costs).
+* **A lost connection.** On most brokers it takes the leases with it, and the
+  messages that were on their way come again.
+
+**What the extensions cost.** On Pulsar and the memory engine a lease is kept in
+the process. Elsewhere each extension is a call to the broker, for one message.
+A run that holds its default 128 messages through a long wait asks for each of
+them every 22.5 seconds at a 30 second lease: 5.7 calls a second on SQS, Redis
+or JetStream, and half that on NSQ, whose lease is a minute. Messages that were
+fetched together fall due together, so the calls come in bursts, with at most 16
+of them at the broker at a time. A run whose messages are settled within three
+quarters of their lease asks for none. [SQS bills
+each](../drivers/sqs.md#what-an-ordered-run-costs).
+
+Up to v1.1.6 the wait did not read the leases. A backoff longer than the
+lease, or a few shorter ones in a row, outlived it. The broker handed the
+messages to another consumer, which could handle a later message of a key
+first, and the runner handled its own copies again and failed to settle them
+(`mq.ErrLeaseLost`).
+
+**`mq.OrderingRelaxed`** — what a runner that was never asked for order keeps. The
 failed message goes back to the broker with the delay, and the deliveries
 behind it carry on. Order is lost for that key from that moment.
 
@@ -67,11 +154,9 @@ requirement is stronger than your availability requirement.
 A delivery that a middleware turned away before the handler ran
 (`mq.Postpone`, which a rate limit, an open circuit breaker and a duplicate
 still in flight return) is not a failure. Under `mq.OrderingStrict` and
-`mq.OrderingStopOnFailure` the runner holds it on its lane and offers it to
-the chain again without counting an attempt; with `mq.WithLeaseDeadline`
-(and no `mq.WithLeaseExtension` or `mq.WithHandlerTimeout`), only while the
-lease allows, because a handler called after its lease had gone could only
-fail. Under `mq.OrderingRelaxed` it does the same while the lease allows, so
+`mq.OrderingStopOnFailure` the runner holds it on its lane, inside the leases
+on that lane as above, and offers it to the chain again without counting an
+attempt. Under `mq.OrderingRelaxed` it does the same while the lease allows, so
 the deliveries behind it on that lane wait for it, and gives a longer wait
 back to the broker with the delay
 ([A refusal is not an attempt](../reliability/poison-messages.md#a-refusal-is-not-an-attempt)
@@ -89,8 +174,8 @@ ordering carries nothing else — so on such a broker the runner can never
 conclude that the attempts are exhausted, the failure policy is never reached,
 and the message is retried for as long as it keeps failing.
 
-Two things make the bound real: strict ordering, which counts in-process
-because the message never leaves; or a broker with a native count. The matrix
+Two things make the bound real: strict ordering, which counts in the process
+while the message stays there; or a broker with a native count. The matrix
 says which drivers have one, and the driver pages state it under
 *Attempt counting*. It is recorded as a known limitation rather than a
 surprise — the runner cannot invent a count that no layer kept.

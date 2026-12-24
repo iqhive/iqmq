@@ -48,6 +48,27 @@ Implement the ones your broker has. Leave out the ones it does not: the core's
 answer to a missing interface is `ErrUnsupported`, which is the correct and
 honest behaviour, and the conformance kit will check that it happens.
 
+If your `Extend` adds to what is left of the lease, as the SQS driver's does,
+give the settler one more method:
+
+```go
+Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error
+```
+
+`Keep` has the lease end no sooner than `by` from now, and leaves one that ends
+later as it is. Where a settler has it, the runner's lease scheduler calls it
+instead of `Extend`; `Delivery.Extend` still calls `Extend`. The scheduler extends
+a lease again and again, and what was left would stay on top each time. The lease
+of a message held for hours would grow by hours, and nobody would get that message
+for as long if the process died. A driver that counts `by` from now needs no
+`Keep`. The SPI has no name for this method yet, so nothing tells you about a
+mistake in its signature except a test.
+
+A call to `Extend` or `Keep` that the runner makes ends at its context's
+deadline, which is half of what is left of the lease. Return when it does: the
+runner counts the lease as lost from then on, and has the message go back to the
+broker while there is time.
+
 `SinkConfig` tells a sink what it is opened for. `Batching` says the
 publisher batches in the core, so each `PublishAsync` reaches the sink in a
 batch, after the caller's call has returned. A sink that needs every

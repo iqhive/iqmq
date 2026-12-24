@@ -245,6 +245,15 @@ made on it in the process do not go with it: the next process counts from the
 broker's attempt, which on a broker that counts nothing is zero (see
 [poison messages](poison-messages.md#the-bound-that-may-never-be-reached)).
 
+The later messages of its key that are waiting on the lane go back with it, in
+their order. Up to v1.1.6 the drain handled them, ahead of it.
+
+The rest of the lane is drained: its messages are handled one after another. One
+lane may hold everything the run has, up to `mq.WithMaxInFlight`, so give a
+drain that must finish them all the time for that, or keep the bound low. When
+the drain timeout passes first, what is still on the lanes goes back to the
+broker unhandled.
+
 ## The recurring defect this is the fix for
 
 The engine's most-repeated bug in this repository has been *a record put into a

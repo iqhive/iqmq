@@ -9,6 +9,7 @@ import (
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/internal/errcode"
+	"github.com/iqhive/iqmq/internal/settlement"
 )
 
 // SettleBatching is how a [BatchSettler] decides when to send.
@@ -650,6 +651,11 @@ func asBatchError(err error, dst **mq.BatchError) bool {
 // no native batch still presents one that is not a BatchSettler, so the core
 // answers ErrUnsupported at open and offers the broker nothing it has not got.
 //
+// A Keep method, which the core's lease scheduler calls in place of Extend,
+// comes from the one the DeadlineExtender is taken from. A wrapper with an
+// Extend of its own and no Keep has every extension go through that Extend, the
+// scheduler's as well.
+//
 // The result presents the SPI's surfaces and nothing else, whatever else
 // wrapper happens to have: a [BatchSettler]'s own Flush(ctx) error would
 // otherwise satisfy [github.com/iqhive/iqmq.FlushSink] by accident, and a
@@ -672,27 +678,37 @@ func WrapSettler(wrapper, inner mq.Settler) mq.Settler {
 }
 
 // facade presents wrapper with exactly the optional surfaces it is given; ex
-// and bs are nil for a surface the settler does not have.
+// and bs are nil for a surface the settler does not have. ex may have a Keep as
+// well.
 func facade(wrapper mq.Settler, ex mq.DeadlineExtender, bs mq.BatchSettler) mq.Settler {
 	base := settlerFacade{Settler: wrapper}
+	keeper, _ := ex.(settlement.Keeper[mq.DriverDelivery])
 	switch {
 	case ex == nil && bs == nil:
 		return base
-	case bs == nil:
-		return extendingSettler{settlerFacade: base, extender: ex}
 	case ex == nil:
 		return batchingSettler{settlerFacade: base, batch: bs}
+	case bs == nil:
+		extending := extendingSettler{settlerFacade: base, extender: ex}
+		if keeper == nil {
+			return extending
+		}
+		return keepingSettler{extendingSettler: extending, Keeper: keeper}
 	default:
-		return extendingBatchingSettler{
+		extending := extendingBatchingSettler{
 			batchingSettler: batchingSettler{settlerFacade: base, batch: bs},
 			extender:        ex,
 		}
+		if keeper == nil {
+			return extending
+		}
+		return keepingBatchingSettler{extendingBatchingSettler: extending, Keeper: keeper}
 	}
 }
 
 // settlerFacade presents exactly [github.com/iqhive/iqmq.Settler] over the
-// settler it wraps. The three types below add one optional surface each on top
-// of it, which is how the method set says what the driver underneath can do:
+// settler it wraps. The types below add one optional surface each on top of
+// it, which is how the method set says what the driver underneath can do:
 // Go decides an interface assertion from the dynamic type, so the surfaces have
 // to be spelled as types rather than chosen at run time.
 type settlerFacade struct {
@@ -712,6 +728,12 @@ type extendingSettler struct {
 // Extend delegates to the extender the wrapper was built with.
 func (e extendingSettler) Extend(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error {
 	return e.extender.Extend(ctx, d, by)
+}
+
+// keepingSettler is an extendingSettler that delegates Keep as well.
+type keepingSettler struct {
+	extendingSettler
+	settlement.Keeper[mq.DriverDelivery]
 }
 
 // batchingSettler is a settler wrapper that delegates the batched surface.
@@ -817,6 +839,13 @@ type extendingBatchingSettler struct {
 // Extend delegates to the extender the wrapper was built with.
 func (e extendingBatchingSettler) Extend(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error {
 	return e.extender.Extend(ctx, d, by)
+}
+
+// keepingBatchingSettler is an extendingBatchingSettler that delegates Keep as
+// well. SQS's is one.
+type keepingBatchingSettler struct {
+	extendingBatchingSettler
+	settlement.Keeper[mq.DriverDelivery]
 }
 
 // wallClock is the default time source: package time, which follows the bubble

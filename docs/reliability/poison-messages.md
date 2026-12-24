@@ -114,10 +114,11 @@ NATS core settles nothing, so there is nothing to hold.
   behind it, past its own delay and past the half of its lease it was cut to.
 - A hold is bounded by the broker's lease or consumer timeout, not by the
   driver's `Limits.MaxDelay`. The lease is the one the driver reports on the
-  delivery (`DeliveryInfo.LeaseExpires`). Without `mq.WithLeaseExtension` the
+  delivery (`DeliveryInfo.LeaseExpires`). When nothing extends that lease the
   hold is cut to half of what is left of it, so the delivery goes back while
-  the broker still holds it for this consumer. Under `mq.WithLeaseExtension`
-  the runner keeps the lease alive and the hold lasts its whole delay, until
+  the broker still holds it for this consumer. Under `mq.WithLeaseExtension`,
+  or in an ordered run on a driver that can extend a lease, the runner keeps
+  the lease alive and the hold lasts its whole delay, until
   the driver refuses an extension, as NSQ does past its touch cap, SQS twelve
   hours after the receive and Pub/Sub past `MaxExtension`: the hold ends then
   and the delivery is requeued. A delay longer than the lease therefore comes
@@ -177,38 +178,42 @@ The runner holds a postponed delivery on its worker and calls the chain again
 after the wait, because most brokers count every redelivery: a message given
 back to the broker five times behind a rate limit would meet
 `WithMaxAttempts(5)` on its first real failure. While it is held the broker
-never hears of it, and the count stays exact. Under `mq.OrderingStrict` and
-`mq.OrderingStopOnFailure` it is always held, so nothing overtakes it. Under
-the default `mq.OrderingRelaxed` it is held while the lease allows: when you
-run with `mq.WithLeaseExtension` and the runner is still extending the lease,
-when the driver reports no lease, or when the wait takes at most half of what
-is left of it. An extension the driver refuses ends the runner's extensions of
-that lease, and the wait is then measured against the lease the driver
-granted at delivery, from the moment the refusal arrives: before the wait
-begins or during it. A held delivery keeps its
-in-flight slot and its worker, so the deliveries queued behind it on its lane
-wait too, as they would behind a slow handler.
+never hears of it, and the count stays exact.
 
-An ordered run with `mq.WithLeaseDeadline` (and neither
-`mq.WithLeaseExtension` nor `mq.WithHandlerTimeout`) ends the handler's
-context with the lease, so it holds a postponed delivery only while the lease
-allows, as a relaxed run does. Held past the lease, the handler called next
-was given a context that had already ended, and every attempt after the wait
-failed and was counted.
+Under the default `mq.OrderingRelaxed` it is held while the lease allows: when
+you run with `mq.WithLeaseExtension` and the runner is still extending the
+lease, when the driver reports no lease, or when the wait takes at most half
+of what is left of it. An extension the driver refuses ends the runner's
+extensions of that lease, and the wait is then measured against the lease the
+driver granted at delivery, from the moment the refusal arrives: before the
+wait begins or during it. A held delivery keeps its in-flight slot and its
+worker, so the deliveries queued behind it on its lane wait too, as they would
+behind a slow handler.
 
-A longer wait, and every postponement from `RunBatch`, goes back to the broker
-with the delay, and the deliveries behind it on its lane may overtake it. On a
-driver that cannot make the delay, the runner holds the delivery for it when
-the driver's negative settlement is native, and requeues it at once when it is
-emulated, as described under "A delay the driver cannot make" above. A broker
-that counts deliveries counts that one, so `Delivery.Attempt`, and the bound a
-later failure meets, includes it. `mq.WithLeaseExtension` keeps the long waits
-of a circuit breaker's cooldown out of the bound as well.
+Under `mq.OrderingStrict` and `mq.OrderingStopOnFailure` it is held so that
+nothing overtakes it, and the runner extends the leases of the deliveries on
+its lane while it waits. Where the driver cannot extend a lease, the wait is cut
+to half of what is left of it, and the delivery goes back to the broker with the
+later ones of its key
+([Ordering](../concepts/ordering.md#what-ordering-does-to-a-failure)). Up to
+v1.1.6 such a run held the lane for the whole wait, and a breaker's cooldown
+longer than the lease handed everything on the lane to another consumer.
+
+In a relaxed run a longer wait, and every postponement from `RunBatch`, goes
+back to the broker with the delay, and the deliveries behind it on its lane
+may overtake it. On a driver that cannot make the delay, the runner holds the
+delivery for it when the driver's negative settlement is native, and requeues
+it at once when it is emulated, as described under "A delay the driver cannot
+make" above. A broker that counts deliveries counts that one, so
+`Delivery.Attempt`, and the bound a later failure meets, includes it.
+`mq.WithLeaseExtension` keeps the long waits of a circuit breaker's cooldown
+out of the bound as well.
 
 `middleware.Retry` holds a delivery across its own waits by the rule a relaxed
 run holds a postponed delivery to, whatever the run options. Under
-`mq.WithLeaseExtension` it sleeps every wait, because the runner keeps the
-lease alive (`Delivery.LeaseKept` tells a handler so, until the driver
+`mq.WithLeaseExtension`, or in an ordered run on a driver that can extend a
+lease, it sleeps every wait, because the runner keeps the lease alive
+(`Delivery.LeaseKept` tells a handler so, until the driver
 refuses an extension and the runner stops extending it). `Retry` asks again
 before and after every wait, so a refusal during an attempt or a wait puts
 the waits after it back on the lease the driver granted, and a wait that ends
@@ -262,9 +267,13 @@ count, when:
 
 - the run stops while it holds the message: a shutdown, a drain, a halt on
   another lane, or a close that cut the handlers short;
-- under `mq.WithLeaseDeadline` without `mq.WithLeaseExtension` or
-  `mq.WithHandlerTimeout`, a middleware postpones the message for longer than
-  half of what is left of its lease.
+- a backoff or a postponement would take more than half of what is left of its
+  lease and the driver cannot extend one, RabbitMQ's consumer timeout say;
+- the broker refuses to extend the lease of a message on the lane, the held one
+  or one behind it, or does not answer in time.
+
+The later messages of its key go back with it, and each uses one of the attempts
+the broker counts although no handler saw it.
 
 The redelivery starts the count again from the broker's. On a broker that
 counts attempts, each redelivery can take the handler up to
@@ -272,10 +281,10 @@ counts attempts, each redelivery can take the handler up to
 more times than the bound in all. On a broker that counts nothing, each
 give-back resets the count to zero, and a message given back often enough is
 never exhausted at all. A middleware that postpones the message each time it
-fails, such as a circuit breaker its failures opened, does exactly that under
-`mq.WithLeaseDeadline`. Where you need the bound to hold, run strict ordering
-with `mq.WithLeaseExtension` instead: the runner then holds a postponed
-message rather than giving it back, and only a stop gives it back.
+fails, such as a circuit breaker its failures opened, does exactly that when
+its waits are long against such a lease. Where you need the bound to hold,
+keep the backoff and the cooldown well below the lease, or use a driver that
+can extend one: only a stop or a refused extension gives the message back there.
 
 The matrix says which drivers count; the driver pages state it under
 *Attempt counting*.

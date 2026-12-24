@@ -27,6 +27,9 @@ import (
 // A hook runs on the goroutine that reached the point it observes, inside the
 // operation. It must not block: a hook on the settlement path holds up the
 // settlement, and the specification says callbacks must never block driver progress.
+// It has to be safe for concurrent use, because operations run side by side:
+// OnSettle is called on every worker of a run, and on up to 16 more goroutines
+// while the run extends leases.
 // Hooks are set once, when the client is built (WithHooks), and never
 // afterwards.
 type Hooks struct {
@@ -42,8 +45,8 @@ type Hooks struct {
 	// Its context is context.Background(). A settlement and a lease
 	// extension have no context of their own: Delivery.Ack takes none, the
 	// runner settles through the same methods, and its lease scheduler
-	// extends every delivery from one goroutine. A span started from it is
-	// therefore a root.
+	// extends the leases of many deliveries, up to 16 at a time. A span
+	// started from it is therefore a root.
 	OnSettle func(context.Context, SettleEvent)
 	// OnReconnect runs when a driver reports a reconnection. It is the
 	// driver's event: the specification requires background failures to surface through

@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
+	"github.com/iqhive/iqmq/internal/settlement"
 )
 
 // Three of the four defects, and the specification recorded in the maintenance notes are
@@ -41,6 +43,7 @@ var optionalSurfaces = []optionalSurface{
 	{"FlushSink", func(v any) bool { _, ok := v.(mq.FlushSink); return ok }},
 	{"BatchSettler", func(v any) bool { _, ok := v.(mq.BatchSettler); return ok }},
 	{"DeadlineExtender", func(v any) bool { _, ok := v.(mq.DeadlineExtender); return ok }},
+	{"Keeper", func(v any) bool { _, ok := v.(settlement.Keeper[mq.DriverDelivery]); return ok }},
 	{"AdminBackend", func(v any) bool { _, ok := v.(mq.AdminBackend); return ok }},
 	{"HealthReporter", func(v any) bool { _, ok := v.(mq.HealthReporter); return ok }},
 }
@@ -65,12 +68,21 @@ type wrapperCase struct {
 	bare func(*testing.T) any
 }
 
-// fullSettler is a driver's settler with both of the settlement surfaces the specification
-// makes optional: Redis, whose settlement is a round trip and whose deliveries
-// hold a lease.
-type fullSettler struct{ batchingDriverSettler }
+// fullSettler is a driver's settler with all of the settlement surfaces the
+// specification makes optional: SQS, whose settlement is a round trip, whose
+// deliveries hold a lease and whose Extend does more than the core's lease
+// scheduler wants.
+type fullSettler struct {
+	batchingDriverSettler
+	kept int
+}
 
-// bareSettler is a driver's settler with neither: NATS Core, whose settlement
+func (s *fullSettler) Keep(context.Context, *mq.DriverDelivery, time.Duration) error {
+	s.kept++
+	return nil
+}
+
+// bareSettler is a driver's settler with none: NATS Core, whose settlement
 // is fire and forget and which has no lease to extend.
 type bareSettler struct{}
 
@@ -119,8 +131,8 @@ func reportingSource(t *testing.T, inner mq.Settler) mq.Source {
 	return env.WrapSourceReporting(&stubSource{settler: inner}, func(mq.DeliveryInfo, error, bool) {})
 }
 
-// settlementSurfaces is the pair the specification makes optional on a Settler.
-var settlementSurfaces = []string{"BatchSettler", "DeadlineExtender"}
+// settlementSurfaces are the ones the specification makes optional on a Settler.
+var settlementSurfaces = []string{"BatchSettler", "DeadlineExtender", "Keeper"}
 
 // wrapperCases is the table: this package's wrappers, and what each of the specification's
 // optional interfaces means for them.
@@ -173,7 +185,7 @@ var wrapperCases = []wrapperCase{
 		forwards: settlementSurfaces,
 		why: "the envelope is a body encoding and not a handle, so this adapter " +
 			"passes the driver's own settler through untouched rather than " +
-			"wrapping it; the pass-through is what keeps both settlement " +
+			"wrapping it; the pass-through is what keeps the settlement " +
 			"surfaces, and it is checked here because a future adapter that " +
 			"wrapped would silently drop them.",
 		rich: func(t *testing.T) any { return wrappedSource(t, &fullSettler{}).Settler() },
@@ -221,6 +233,62 @@ func TestNoWrapperDropsAnOptionalSurface(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// extendingWrapper is a driver's wrapper with an Extend of its own, and no Keep.
+type extendingWrapper struct {
+	bareSettler
+	extended *int
+}
+
+func (w extendingWrapper) Extend(context.Context, *mq.DriverDelivery, time.Duration) error {
+	*w.extended++
+	return nil
+}
+
+// TestKeepComesFromWhereExtendDoes: the core's lease scheduler calls Keep in
+// place of Extend on a settler that has both. A wrapper that adds an Extend and
+// has no Keep means to see every extension, so the Keep of the settler under it
+// must not lead around it.
+func TestKeepComesFromWhereExtendDoes(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		inner mq.Settler
+	}{
+		{"a settler that settles one by one", struct {
+			bareSettler
+			mq.DeadlineExtender
+			settlement.Keeper[mq.DriverDelivery]
+		}{DeadlineExtender: &fullSettler{}, Keeper: &fullSettler{}}},
+		{"a settler that settles in batches", &fullSettler{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			extended := 0
+			wrapped := driverkit.WrapSettler(extendingWrapper{extended: &extended}, tc.inner)
+			if _, ok := wrapped.(settlement.Keeper[mq.DriverDelivery]); ok {
+				t.Error("the wrapped settler offers the Keep of the settler under the wrapper's Extend")
+			}
+			ex, ok := wrapped.(mq.DeadlineExtender)
+			if !ok {
+				t.Fatal("the wrapped settler does not extend")
+			}
+			if err := ex.Extend(t.Context(), &mq.DriverDelivery{}, time.Second); err != nil || extended != 1 {
+				t.Errorf("Extend = %v and reached the wrapper %d times, want once", err, extended)
+			}
+			wrapped = driverkit.WrapSettler(bareSettler{}, tc.inner)
+			keeper, ok := wrapped.(settlement.Keeper[mq.DriverDelivery])
+			if !ok {
+				t.Fatal("a wrapper with no Extend dropped Keep")
+			}
+			if err := keeper.Keep(t.Context(), &mq.DriverDelivery{}, time.Second); err != nil {
+				t.Errorf("Keep = %v", err)
+			}
+		})
+	}
+	inner := &fullSettler{}
+	if err := driverkit.WrapSettler(bareSettler{}, inner).(settlement.Keeper[mq.DriverDelivery]).Keep(t.Context(), &mq.DriverDelivery{}, time.Second); err != nil || inner.kept != 1 || inner.extends() != 0 {
+		t.Errorf("Keep = %v, and the driver counts %d calls of Keep and %d of Extend, want one of Keep", err, inner.kept, inner.extends())
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/internal/settlement"
 )
 
 // Faults is the fault injection the specification asks a conformance run to use "where
@@ -273,9 +274,9 @@ func (s *faultSource) Close() error { return s.src.Close() }
 // Settler returns the wrapped settler, keeping lease extension unless the fault
 // takes it away on purpose.
 //
-// The two shapes here are the whole of the rule: a wrapper either
-// preserves DeadlineExtender or deliberately does not, and there is no third
-// case where it loses one by accident.
+// The shapes here are the whole of the rule: a wrapper either preserves
+// DeadlineExtender, and a Keep method beside it, or deliberately does not, and
+// there is no case where it loses one by accident.
 func (s *faultSource) Settler() mq.Settler {
 	inner := s.src.Settler()
 	if inner == nil {
@@ -286,7 +287,11 @@ func (s *faultSource) Settler() mq.Settler {
 	if !ok || s.faults.HideExtender {
 		return w
 	}
-	return &faultExtendingSettler{faultSettler: w, extender: ex}
+	extending := &faultExtendingSettler{faultSettler: w, extender: ex}
+	if keeper, ok := inner.(settlement.Keeper[mq.DriverDelivery]); ok {
+		return &faultKeepingSettler{faultExtendingSettler: extending, keeper: keeper}
+	}
+	return extending
 }
 
 // faultSettler applies the settlement faults.
@@ -329,6 +334,20 @@ func (s *faultExtendingSettler) Extend(ctx context.Context, d *mq.DriverDelivery
 		return s.faults.FailExtend()
 	}
 	return s.extender.Extend(ctx, d, by)
+}
+
+// faultKeepingSettler keeps the driver's Keep too.
+type faultKeepingSettler struct {
+	*faultExtendingSettler
+	keeper settlement.Keeper[mq.DriverDelivery]
+}
+
+// Keep delegates, or fails as Extend does.
+func (s *faultKeepingSettler) Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error {
+	if s.faults.FailExtend != nil {
+		return s.faults.FailExtend()
+	}
+	return s.keeper.Keep(ctx, d, by)
 }
 
 // ClaimFeature returns a Capabilities rewriter that advertises a feature at a

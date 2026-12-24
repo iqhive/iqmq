@@ -553,6 +553,13 @@ func TestTheCompositionKeepsEveryOptionalSettlementSurface(t *testing.T) {
 	if _, ok := settler.(mq.DeadlineExtender); !ok {
 		t.Errorf("the fan-out source's settler (%T) does not implement mq.DeadlineExtender; Delivery.Extend would report ErrUnsupported", settler)
 	}
+	if v, old := sqsDriverBefore(t, "v1.1.7"); old {
+		t.Logf("built with drivers/sqs %s, whose settler has no Keep before v1.1.7", v)
+	} else if _, ok := settler.(interface {
+		Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error
+	}); !ok {
+		t.Errorf("the fan-out source's settler (%T) has no Keep; the window of a message a run holds would grow with every extension", settler)
+	}
 
 	// And the batched surface really settles: a surface that type-asserts and
 	// then refuses would pass the two checks above.

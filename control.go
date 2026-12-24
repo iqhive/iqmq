@@ -155,26 +155,29 @@ func Halt(err error) error {
 // A postponement never exhausts a message and never reaches the failure policy.
 // Where it can, the runner holds the delivery on its worker for d and calls the
 // chain again, so the broker never hears of it and the attempt count stays
-// exact. Run under OrderingStrict and OrderingStopOnFailure always does, so
-// nothing overtakes the delivery. Under OrderingRelaxed it does while the lease
-// allows: when the run extends the lease (WithLeaseExtension), when the driver
-// reports none, or when d is at most half of what is left of it. The wait holds
-// the worker as a slow handler would, so the deliveries queued behind it on its
-// lane wait as well.
+// exact. The wait holds the worker as a slow handler would, so the deliveries
+// queued behind it on its lane wait as well.
 //
-// An ordered run whose handler context ends with the lease (WithLeaseDeadline,
-// with neither WithLeaseExtension nor WithHandlerTimeout) holds the delivery
-// only while the lease allows, as OrderingRelaxed does. Held longer, the
-// handler called afterwards was given a context that had already ended, and
-// its failure was counted.
+// Run under OrderingStrict and OrderingStopOnFailure holds it so that nothing
+// overtakes it, and extends the leases of the deliveries on the lane while it
+// does. Where the driver cannot extend a lease, the wait ends at half of what is
+// left of it, and where the driver refuses to, shortly before that lease does.
+// The delivery then goes back to the broker for an immediate redelivery,
+// whatever is left of d, and with it the later ones of its key (OrderingStrict).
+// Such a run used to hold the lane for the whole of d, and past the leases the
+// broker handed the deliveries on it to another consumer.
 //
-// A longer wait, and every postponement from RunBatch, sends the message back
-// to the broker with d as the redelivery delay, and the deliveries behind it
-// may then overtake it. On a driver that cannot make the delay, the runner
-// holds the delivery for it when the driver's negative settlement is native,
-// and requeues it at once when it is emulated, as WithRetryBackoff describes.
-// A broker that counts deliveries counts that one, so Delivery.Attempt, and
-// the bound a later failure meets, includes it.
+// Under OrderingRelaxed the runner holds the delivery while its lease allows:
+// when the run extends the lease (WithLeaseExtension), when the driver reports
+// none, or when d is at most half of what is left of it. A longer wait, and
+// every postponement from RunBatch, sends the message back to the broker with d
+// as the redelivery delay, and the deliveries behind it may then overtake it.
+// On a driver that cannot make the delay, the runner holds the delivery for it
+// when the driver's negative settlement is native, and requeues it at once when
+// it is emulated, as WithRetryBackoff describes.
+//
+// A broker that counts deliveries counts each one that went back, so
+// Delivery.Attempt, and the bound a later failure meets, includes it.
 //
 // SettlementManual honours a postponement too: the handler never saw the
 // delivery, so the runner holds it or gives it back as above.

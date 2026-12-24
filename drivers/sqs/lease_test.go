@@ -3,6 +3,7 @@ package sqs_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -181,6 +182,72 @@ func TestExtendInsideTheLeaseGuardKeepsTheDelivery(t *testing.T) {
 	}
 	if got := h.depth(name); got != 0 {
 		t.Fatalf("the queue holds %d message(s) after the Ack", got)
+	}
+}
+
+// TestKeepLeavesALongerWindowAlone holds the settler's Keep to its contract
+// (internal/settlement.Keeper): after it the window ends no sooner than
+// asked, one that ends later already costs no call, and what is left is not
+// added to what is asked for, which is Extend's promise and not this one.
+// Extend's refusals hold.
+func TestKeepLeavesALongerWindowAlone(t *testing.T) {
+	if v, old := orderedRunsLoseTheirLeases(t); old {
+		t.Skipf("built with root module %s: driverkit passes a settler's Keep on from v1.1.7", v)
+	}
+	server := sqsfake.New(sqsfake.Options{StaleHandleDeletes: true})
+	api := &visibilityLog{API: server}
+	h := openOver(t, api, server, func(c *sq.Config) {
+		c.AckDeadline = leaseWindow
+		c.Settle = flush.Immediate
+	})
+	name := topic(t, "keep")
+	h.publish(name, &mq.Message{Body: []byte("kept")})
+	src, err := h.back.OpenSource(t.Context(), mq.SourceConfig{Topic: name, Subscription: "s", Prefetch: 1})
+	if err != nil {
+		t.Fatalf("OpenSource: %v", err)
+	}
+	defer func() { _ = src.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	d := make([]mq.DriverDelivery, 1)
+	if n, err := src.Fetch(ctx, d); n != 1 {
+		t.Fatalf("Fetch = %d, %v", n, err)
+	}
+	st, ok := src.Settler().(interface {
+		mq.Settler
+		mq.DeadlineExtender
+		// The root module names this method from v1.1.7.
+		Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error
+	})
+	if !ok {
+		t.Fatalf("the source's settler (%T) has no Keep", src.Settler())
+	}
+	asked := []int32{}
+	keep := func(by time.Duration, sends ...int32) {
+		t.Helper()
+		asked = append(asked, sends...)
+		if err := st.Keep(ctx, &d[0], by); err != nil {
+			t.Fatalf("Keep(%v): %v", by, err)
+		}
+		if got := api.seconds(); !slices.Equal(got, asked) {
+			t.Fatalf("after Keep(%v) the service has been asked for windows of %v seconds, want %v", by, got, asked)
+		}
+	}
+	keep(leaseWindow - time.Second)
+	h.server.Advance(leaseWindow - 2*time.Second)
+	keep(leaseWindow, 10)
+	keep(leaseWindow)
+	h.server.Advance(time.Second)
+	keep(leaseWindow, 10)
+	if err := st.Keep(ctx, &d[0], 0); mq.CodeOf(err) != mq.CodeInvalidArgument {
+		t.Errorf("Keep(0) = %v, want %v", err, mq.CodeInvalidArgument)
+	}
+	h.server.Advance(leaseWindow + time.Second)
+	if err := st.Keep(ctx, &d[0], leaseWindow); !errors.Is(err, mq.ErrLeaseLost) {
+		t.Errorf("Keep once the window has closed = %v, want mq.ErrLeaseLost", err)
+	}
+	if got := api.seconds(); !slices.Equal(got, asked) {
+		t.Errorf("the service has been asked for windows of %v seconds, want %v", got, asked)
 	}
 }
 

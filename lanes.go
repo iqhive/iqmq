@@ -26,6 +26,10 @@ const (
 	// so the floor keeps a small MaxInFlight from costing a round trip per
 	// message.
 	minLaneCapacity = 2
+	// orderedLaneItems bounds the queues of an ordered run's lanes together
+	// (laneCapacity): 16 MiB of pointers. A run reaches it only past 256
+	// workers, with an in-flight bound of MaxPrefetch.
+	orderedLaneItems = 2 << 20
 )
 
 // lanes is the concurrency: N handler goroutines over one consumer, with
@@ -65,19 +69,23 @@ type lanes struct {
 	// is, it takes the branch the construction already decided.
 	keyless     bool
 	partitioned bool
+
+	// inTurn is a route to every lane, by lane, and turn the lane the next
+	// delivery that is ordered against nothing goes to (place). They are an
+	// ordered run's, and only its fetch loop touches turn.
+	inTurn []dispatch.Route
+	turn   int
 }
 
 // newLanes starts the pool. h runs one item on a worker goroutine.
 //
-// workers is the concurrency and inFlight the runner's in-flight bound; the
-// per-lane capacity is derived from the two so that the lanes together hold
-// about what the runner admits, which is what keeps a full lane blocking the
-// fetch loop rather than the fetch loop starving the lanes.
-func newLanes(workers, inFlight int, ordering Ordering, h func(*runItem)) (*lanes, error) {
+// workers is the concurrency and capacity how many items each lane holds
+// (laneCapacity).
+func newLanes(workers, capacity int, ordering Ordering, h func(*runItem)) (*lanes, error) {
 	k := dispatch.Auto.Resolve()
 	cfg := dispatch.Config{
 		Workers:  workers,
-		Capacity: laneCapacity(workers, inFlight),
+		Capacity: capacity,
 	}
 	keyHash, err := hash.New(hash.Auto)
 	if err != nil {
@@ -96,19 +104,30 @@ func newLanes(workers, inFlight int, ordering Ordering, h func(*runItem)) (*lane
 	}, nil
 }
 
-// laneCapacity is how many items one lane holds.
+// laneCapacity is how many items one lane holds, from the concurrency and the
+// runner's in-flight bound. The lanes together hold about what the runner
+// admits, which is what keeps a full lane blocking the fetch loop rather than
+// the fetch loop starving the lanes.
+//
+// Each lane of an ordered run holds all of it, and as much again of what the
+// lane has given back but its worker not come to yet (laneGuard.takeOff). Such
+// a run keeps a lane waiting for a message that failed or was postponed, and
+// once that lane was full the fetch loop waited with it. One key with trouble
+// held up every other, and the deliveries the driver had received meanwhile
+// lost their leases where the runner could not see them. The queues cost two
+// pointers for each worker and message, which orderedLaneItems bounds. A run
+// past that has narrower lanes, and there the loop may wait still. In a run that
+// may not extend its leases it waits as it used to (laneGuard.takeRoom).
 //
 // The worker floor is not decoration: resolveRun refuses a concurrency below
 // 1, and a division that trusted it turned a dropped validation check into a
 // divide-by-zero panic inside the pool's constructor rather than the
 // CodeInvalidConfig the caller asked for.
-func laneCapacity(workers, inFlight int) int {
-	if workers < 1 {
-		workers = 1
-	}
-	c := inFlight / workers
-	if c < minLaneCapacity {
-		c = minLaneCapacity
+func laneCapacity(workers, inFlight int, ordered bool) int {
+	workers = max(workers, 1)
+	c := max(inFlight/workers, minLaneCapacity)
+	if ordered {
+		c = max(c, min(2*inFlight, orderedLaneItems/workers))
 	}
 	return c
 }
@@ -173,10 +192,47 @@ func partitionKey(p int32) uint64 {
 	return h ^ (h >> 29)
 }
 
+// nameLanes finds a route to every lane (inTurn). The pool says which lane a
+// route leads to and not the reverse, so it asks about one key after another
+// until every lane has turned up.
+func (l *lanes) nameLanes() {
+	l.inTurn = make([]dispatch.Route, l.pool.Lanes())
+	for key, left := uint64(0), len(l.inTurn); left > 0; key++ {
+		r := dispatch.Keyed(key)
+		if lane := &l.inTurn[l.pool.Route(r)]; !lane.Keyed {
+			*lane = r
+			left--
+		}
+	}
+}
+
+// place is route for an ordered run, which has to be able to tell the lane of
+// every delivery on it (laneGuard): the route it returns always leads to the
+// same one. It reports whether the delivery is ordered against others, those
+// whose route has the same key.
+//
+// One that is not may go anywhere. The pool spreads such items over the lanes
+// in turn without saying where each went, so this does the same by naming the
+// lane itself.
+func (l *lanes) place(d *Delivery) (r dispatch.Route, ordered bool) {
+	if r = l.route(d); r.Keyed {
+		return r, true
+	}
+	if l.turn++; l.turn == len(l.inTurn) {
+		l.turn = 0
+	}
+	return l.inTurn[l.turn], false
+}
+
 // submit queues it on its lane, blocking until the lane has room, ctx is done
-// or the pool closes. An item it accepts is always handled.
+// or the pool closes. An item it accepts is always handled. One an ordered run
+// has placed already goes to that lane (place).
 func (l *lanes) submit(ctx context.Context, it *runItem) error {
-	return l.pool.Submit(ctx, l.route(&it.d), it)
+	r := it.watch.route
+	if it.watch.h == nil {
+		r = l.route(&it.d)
+	}
+	return l.pool.Submit(ctx, r, it)
 }
 
 // close stops accepting items and waits for every item already accepted to be

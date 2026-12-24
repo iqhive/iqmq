@@ -412,6 +412,7 @@ func TestRunHandlerContextIsNotNarrowedWhileTheLeaseIsKeptAlive(t *testing.T) {
 // handed back to the runner, as failures, the waits the runner was holding.
 func TestRunTellsTheHandlerWhenItKeepsTheLeaseAlive(t *testing.T) {
 	extend := []mq.RunOption{mq.WithLeaseExtension(time.Second)}
+	ordered := []mq.RunOption{mq.WithOrderingByKey()}
 	for _, tc := range []struct {
 		name  string
 		cfg   fakeConfig
@@ -423,6 +424,8 @@ func TestRunTellsTheHandlerWhenItKeepsTheLeaseAlive(t *testing.T) {
 		{name: "to a batch handler under WithLeaseExtension", cfg: fakeConfig{extend: true, lease: time.Minute}, opts: extend, batch: true, want: true},
 		{name: "with the default run options", cfg: fakeConfig{extend: true, lease: time.Minute}},
 		{name: "from a driver that grants no lease", cfg: fakeConfig{extend: true, lease: -1}, opts: extend},
+		{name: "in an ordered run", cfg: fakeConfig{extend: true, lease: time.Minute}, opts: ordered, want: true},
+		{name: "in an ordered run, from a driver that extends no lease", cfg: fakeConfig{lease: time.Minute}, opts: ordered},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cl, _ := openFakeWith(t, tc.cfg, "orders")
@@ -613,36 +616,46 @@ func TestRetryStopsAtALeaseTheRunnerNoLongerKeeps(t *testing.T) {
 // saying it is kept. It went on saying so, two leases later, with nothing
 // extending it.
 func TestRunStopsTellingAKeptDeliveryItsLeaseIsKept(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const lease = time.Minute
-		b := newFakeBroker(fakeConfig{lease: lease, extend: true}, "orders")
-		cl := mq.NewClient(b)
-		defer func() { _ = cl.Close() }()
-		c := consume(t, cl, mq.ConsumerConfig{})
-		publishN(t, cl, 1)
-		kept := make(chan *mq.Delivery, 1)
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() {
-			done <- c.Run(ctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
-				if !d.LeaseKept() {
-					t.Error("LeaseKept = false while the handler holds the delivery, want true")
+	const lease = time.Minute
+	for _, tc := range []struct {
+		name string
+		keep mq.RunOption
+	}{
+		{"under WithLeaseExtension", mq.WithLeaseExtension(lease / 4)},
+		{"in an ordered run", mq.WithOrderingByKey()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newFakeBroker(fakeConfig{lease: lease, extend: true}, "orders")
+				cl := mq.NewClient(b)
+				defer func() { _ = cl.Close() }()
+				c := consume(t, cl, mq.ConsumerConfig{})
+				publishN(t, cl, 1)
+				kept := make(chan *mq.Delivery, 1)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					done <- c.Run(ctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+						if !d.LeaseKept() {
+							t.Error("LeaseKept = false while the handler holds the delivery, want true")
+						}
+						kept <- d
+						return nil
+					}), mq.WithSettlement(mq.SettlementManual), tc.keep)
+				}()
+				d := <-kept
+				time.Sleep(2 * lease)
+				if d.LeaseKept() {
+					t.Errorf("LeaseKept = true two leases after the handler returned, with %d extensions since, want false", c.Stats().LeaseExtensions)
 				}
-				kept <- d
-				return nil
-			}), mq.WithSettlement(mq.SettlementManual), mq.WithLeaseExtension(lease/4))
-		}()
-		d := <-kept
-		time.Sleep(2 * lease)
-		if d.LeaseKept() {
-			t.Errorf("LeaseKept = true two leases after the handler returned, with %d extensions since, want false", c.Stats().LeaseExtensions)
-		}
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Errorf("Run = %v, want context.Canceled", err)
-		}
-	})
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Errorf("Run = %v, want context.Canceled", err)
+				}
+			})
+		})
+	}
 }
 
 // TestRunDrainTimeoutCancelsTheHandlersContext is the specification's "wait for in-flight
