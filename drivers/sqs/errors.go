@@ -55,16 +55,16 @@ import (
 // whatever the last attempt met, a lookup that failed included.
 func newErrorMapper() *driverkit.ErrorMapper {
 	notFound := driverkit.Rule{Match: matchAny(
-		new(*types.QueueDoesNotExist), new(*types.ResourceNotFoundException),
+		is[*types.QueueDoesNotExist], is[*types.ResourceNotFoundException],
 	), Code: mq.CodeNotFound}
 	badRequest := driverkit.Rule{Match: matchAny(
-		new(*types.InvalidAddress), new(*types.InvalidAttributeName),
-		new(*types.InvalidAttributeValue), new(*types.InvalidIdFormat),
-		new(*types.InvalidBatchEntryId), new(*types.BatchEntryIdsNotDistinct),
-		new(*types.EmptyBatchRequest), new(*types.TooManyEntriesInBatchRequest),
+		is[*types.InvalidAddress], is[*types.InvalidAttributeName],
+		is[*types.InvalidAttributeValue], is[*types.InvalidIdFormat],
+		is[*types.InvalidBatchEntryId], is[*types.BatchEntryIdsNotDistinct],
+		is[*types.EmptyBatchRequest], is[*types.TooManyEntriesInBatchRequest],
 	), Code: mq.CodeInvalidArgument}
 	unauthorized := driverkit.Rule{Match: matchAny(
-		new(*types.InvalidSecurity), new(*types.KmsAccessDenied),
+		is[*types.InvalidSecurity], is[*types.KmsAccessDenied],
 	), Code: mq.CodeUnauthorized}
 	forbidden := driverkit.Rule{Match: matchCode(
 		"AccessDenied", "AccessDeniedException", "AuthorizationError",
@@ -72,32 +72,32 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		"InvalidClientTokenId", "UnrecognizedClientException",
 	), Code: mq.CodeForbidden}
 	unsupported := driverkit.Rule{Match: matchAny(
-		new(*types.UnsupportedOperation),
+		is[*types.UnsupportedOperation],
 	), Code: mq.CodeUnsupported}
 	leaseLost := driverkit.Rule{Match: matchAny(
-		new(*types.ReceiptHandleIsInvalid), new(*types.MessageNotInflight),
+		is[*types.ReceiptHandleIsInvalid], is[*types.MessageNotInflight],
 	), Code: mq.CodeLeaseLost}
 	tooLarge := driverkit.Rule{Match: matchAny(
-		new(*types.BatchRequestTooLong), new(*types.InvalidMessageContents),
+		is[*types.BatchRequestTooLong], is[*types.InvalidMessageContents],
 	), Code: mq.CodeMessageTooLarge}
 	overLimit := driverkit.Rule{Match: matchAny(
-		new(*types.OverLimit),
+		is[*types.OverLimit],
 	), Code: mq.CodeResourceExhausted, Retryable: true}
 	conflict := driverkit.Rule{Match: matchAny(
-		new(*types.QueueNameExists), new(*types.QueueDeletedRecently),
-		new(*types.PurgeQueueInProgress),
+		is[*types.QueueNameExists], is[*types.QueueDeletedRecently],
+		is[*types.PurgeQueueInProgress],
 	), Code: mq.CodeConflict}
 	kmsDown := driverkit.Rule{Match: matchAny(
-		new(*types.KmsDisabled), new(*types.KmsInvalidState),
-		new(*types.KmsNotFound), new(*types.KmsOptInRequired),
-		new(*types.KmsInvalidKeyUsage),
+		is[*types.KmsDisabled], is[*types.KmsInvalidState],
+		is[*types.KmsNotFound], is[*types.KmsOptInRequired],
+		is[*types.KmsInvalidKeyUsage],
 	), Code: mq.CodeUnavailable}
 	// A throttled KMS key is a throttle, not a key that is unusable, and it
 	// is definite on every operation, a publication included: the service
 	// needs the key before it can store the message, which is why the rest
 	// of the KMS family is definite as well.
 	kmsThrottle := driverkit.Rule{Match: matchAny(
-		new(*types.KmsThrottled),
+		is[*types.KmsThrottled],
 	), Code: mq.CodeThrottled, Retryable: true}
 	throttleRetry := driverkit.Rule{Match: throttled, Code: mq.CodeThrottled, Retryable: true}
 	throttlePublish := driverkit.Rule{
@@ -267,22 +267,26 @@ func bodyAltered(op, topic, id string) error {
 	}
 }
 
-// matchAny returns a predicate matching any of the service's typed errors,
-// by errors.As against each of the pointers it is given.
-//
-// The pointers are the destinations errors.As needs, and they are allocated
-// once at construction: a rule's Match is on the error path rather than the
-// hot path, but building a destination per call would allocate on every
-// failure and the rule table is shared by every operation.
-func matchAny(targets ...any) func(error) bool {
+// matchAny returns a predicate matching an error any of matches does.
+func matchAny(matches ...func(error) bool) func(error) bool {
 	return func(err error) bool {
-		for _, t := range targets {
-			if errors.As(err, t) {
+		for _, match := range matches {
+			if match(err) {
 				return true
 			}
 		}
 		return false
 	}
+}
+
+// is reports whether err carries one of the service's typed errors, T.
+//
+// Every operation shares the rule table, so nothing in it may be written to.
+// The table held a destination per type for errors.As, and two failures mapped
+// at once raced on it.
+func is[T error](err error) bool {
+	_, ok := errors.AsType[T](err)
+	return ok
 }
 
 // matchCode returns a predicate matching a smithy API error code.

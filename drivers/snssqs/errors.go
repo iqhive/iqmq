@@ -55,19 +55,19 @@ import (
 // failed included.
 func newErrorMapper() *driverkit.ErrorMapper {
 	notFound := driverkit.Rule{Match: matchAny(
-		new(*types.NotFoundException), new(*types.ResourceNotFoundException),
+		is[*types.NotFoundException], is[*types.ResourceNotFoundException],
 	), Code: mq.CodeNotFound}
 	badRequest := driverkit.Rule{Match: matchAny(
-		new(*types.InvalidParameterException), new(*types.InvalidParameterValueException),
-		new(*types.InvalidBatchEntryIdException), new(*types.BatchEntryIdsNotDistinctException),
-		new(*types.EmptyBatchRequestException), new(*types.TooManyEntriesInBatchRequestException),
-		new(*types.ValidationException),
+		is[*types.InvalidParameterException], is[*types.InvalidParameterValueException],
+		is[*types.InvalidBatchEntryIdException], is[*types.BatchEntryIdsNotDistinctException],
+		is[*types.EmptyBatchRequestException], is[*types.TooManyEntriesInBatchRequestException],
+		is[*types.ValidationException],
 	), Code: mq.CodeInvalidArgument}
 	unauthorized := driverkit.Rule{Match: matchAny(
-		new(*types.InvalidSecurityException), new(*types.KMSAccessDeniedException),
+		is[*types.InvalidSecurityException], is[*types.KMSAccessDeniedException],
 	), Code: mq.CodeUnauthorized}
 	forbidden := driverkit.Rule{Match: matchAny(
-		new(*types.AuthorizationErrorException),
+		is[*types.AuthorizationErrorException],
 	), Code: mq.CodeForbidden}
 	forbiddenCode := driverkit.Rule{Match: matchCode(
 		"AccessDenied", "AccessDeniedException", "AuthorizationError",
@@ -75,35 +75,35 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		"InvalidClientTokenId", "UnrecognizedClientException",
 	), Code: mq.CodeForbidden}
 	tooLarge := driverkit.Rule{Match: matchAny(
-		new(*types.BatchRequestTooLongException),
+		is[*types.BatchRequestTooLongException],
 	), Code: mq.CodeMessageTooLarge}
 	exhausted := driverkit.Rule{Match: matchAny(
-		new(*types.SubscriptionLimitExceededException), new(*types.TopicLimitExceededException),
-		new(*types.FilterPolicyLimitExceededException), new(*types.ReplayLimitExceededException),
-		new(*types.TagLimitExceededException),
+		is[*types.SubscriptionLimitExceededException], is[*types.TopicLimitExceededException],
+		is[*types.FilterPolicyLimitExceededException], is[*types.ReplayLimitExceededException],
+		is[*types.TagLimitExceededException],
 	), Code: mq.CodeResourceExhausted}
 	conflict := driverkit.Rule{Match: matchAny(
-		new(*types.ConcurrentAccessException), new(*types.StaleTagException),
-		new(*types.InvalidStateException),
+		is[*types.ConcurrentAccessException], is[*types.StaleTagException],
+		is[*types.InvalidStateException],
 	), Code: mq.CodeConflict}
 	kmsDown := driverkit.Rule{Match: matchAny(
-		new(*types.KMSDisabledException), new(*types.KMSInvalidStateException),
-		new(*types.KMSNotFoundException), new(*types.KMSOptInRequired),
+		is[*types.KMSDisabledException], is[*types.KMSInvalidStateException],
+		is[*types.KMSNotFoundException], is[*types.KMSOptInRequired],
 	), Code: mq.CodeUnavailable}
 	// A throttled KMS key is a throttle, not a key that is unusable, and it
 	// is definite on every operation, a publication included: SNS needs the
 	// key before it can accept the message, which is why the rest of the KMS
 	// family is definite as well.
 	kmsThrottle := driverkit.Rule{Match: matchAny(
-		new(*types.KMSThrottlingException),
+		is[*types.KMSThrottlingException],
 	), Code: mq.CodeThrottled, Retryable: true}
 	// An endpoint SNS has disabled is a subscriber that is gone, which is
 	// neither this publisher's fault nor something a retry fixes.
 	gone := driverkit.Rule{Match: matchAny(
-		new(*types.EndpointDisabledException), new(*types.PlatformApplicationDisabledException),
+		is[*types.EndpointDisabledException], is[*types.PlatformApplicationDisabledException],
 	), Code: mq.CodeUnavailable}
 	serverTyped := driverkit.Rule{Match: matchAny(
-		new(*types.InternalErrorException),
+		is[*types.InternalErrorException],
 	), Code: mq.CodeUnavailable, Retryable: true}
 	throttleRetry := driverkit.Rule{Match: throttled, Code: mq.CodeThrottled, Retryable: true}
 	throttlePublish := driverkit.Rule{
@@ -116,7 +116,7 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		"InternalError", "InternalFailure", "ServiceUnavailable", "RequestTimeout",
 	), Code: mq.CodeUnavailable, Retryable: true, Ambiguous: true}
 	publishTyped := driverkit.Rule{Match: matchAny(
-		new(*types.InternalErrorException),
+		is[*types.InternalErrorException],
 	), Code: mq.CodeUnavailable, Retryable: true, Ambiguous: true}
 	replyRetry := driverkit.Rule{Match: undecodedReply, Code: mq.CodeUnavailable, Retryable: true}
 	replyPublish := driverkit.Rule{Match: undecodedReply, Code: mq.CodeUnavailable, Retryable: true, Ambiguous: true}
@@ -215,21 +215,26 @@ func (a *sendAttempts) classify(mapped error) error {
 	return mapped
 }
 
-// matchAny returns a predicate matching any of the service's typed errors, by
-// errors.As against each of the pointers it is given.
-//
-// The pointers are the destinations errors.As needs and they are allocated
-// once at construction: building a destination per call would allocate on
-// every failure, and the rule table is shared by every operation.
-func matchAny(targets ...any) func(error) bool {
+// matchAny returns a predicate matching an error any of matches does.
+func matchAny(matches ...func(error) bool) func(error) bool {
 	return func(err error) bool {
-		for _, t := range targets {
-			if errors.As(err, t) {
+		for _, match := range matches {
+			if match(err) {
 				return true
 			}
 		}
 		return false
 	}
+}
+
+// is reports whether err carries one of the service's typed errors, T.
+//
+// Every operation shares the rule table, so nothing in it may be written to.
+// The table held a destination per type for errors.As, and two failures mapped
+// at once raced on it.
+func is[T error](err error) bool {
+	_, ok := errors.AsType[T](err)
+	return ok
 }
 
 // matchCode returns a predicate matching a smithy API error code.
