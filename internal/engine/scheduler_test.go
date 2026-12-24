@@ -266,28 +266,13 @@ func (c *manualClock) fire() {
 	}
 }
 
-// waitArmed waits until a timer is armed for d from now: the scheduler asleep
-// until a delayed record's due time.
-func (c *manualClock) waitArmed(t *testing.T, d time.Duration) {
-	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		c.mu.Lock()
-		at := c.now.Add(d)
-		armed := false
-		for _, tm := range c.timers {
-			armed = armed || tm.armed && tm.at.Equal(at)
-		}
-		c.mu.Unlock()
-		if armed {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the scheduler never went to sleep until %v from now", d)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
+// stopScheduler ends e's scheduler goroutine, for a test that stands between
+// a record's due time and the tick that announces it. A scheduler that is
+// asleep until that time is not enough: a publication's wake can still be on
+// its way to it, and one that woke after the test had moved the clock ticked
+// the lane itself, between the test's calls. The lane still tells the stopped
+// scheduler when it needs a tick, and nothing comes of it.
+func stopScheduler(e *Engine[int64]) { e.sched.close() }
 
 // TestADelayedRecordPromotedOutsideTheTickWakesAParkedFetch: a delayed record
 // that came due was moved into the ready set by whoever looked at the store
@@ -303,64 +288,66 @@ func TestADelayedRecordPromotedOutsideTheTickWakesAParkedFetch(t *testing.T) {
 	for _, a := range Arches() {
 		for _, by := range []string{"inspect", "claim"} {
 			t.Run(a.String()+"/"+by, func(t *testing.T) {
-				clk := &manualClock{now: time.Unix(1_700_000_000, 0)}
-				e, err := New(Config[int64]{
-					Kinds: KindSet{Arch: a}, Clock: clk, Clone: func(v int64) int64 { return v },
-					DefaultTopology: TopologyConfig{Partitions: 1, AckDeadline: -1},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = e.Close() })
-				top, sub, idle := queueSub(t, e)
-				busy, err := sub.Attach(ConsumerConfig{})
-				if err != nil {
-					t.Fatal(err)
-				}
-				const delay = 10 * time.Millisecond
-				for i := range 2 {
-					if err := top.Publish(context.Background(), Publish[int64]{
-						Payload: int64(i), Size: 1, Delay: delay,
-					}); err != nil {
+				synctest.Test(t, func(t *testing.T) {
+					clk := &manualClock{now: time.Unix(1_700_000_000, 0)}
+					e, err := New(Config[int64]{
+						Kinds: KindSet{Arch: a}, Clock: clk, Clone: func(v int64) int64 { return v },
+						DefaultTopology: TopologyConfig{Partitions: 1, AckDeadline: -1},
+					})
+					if err != nil {
 						t.Fatal(err)
 					}
-				}
-				clk.waitArmed(t, delay)
-				fctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				got := make(chan int, 1)
-				go func() {
-					dst := make([]Claim[int64], 1)
-					n, _ := idle.Fetch(fctx, dst)
-					got <- n
-				}()
-				for !sub.HasWaiters() {
-					time.Sleep(time.Millisecond)
-				}
-				// The fetch has registered; give it the moment it takes to
-				// look at the lane again and park.
-				time.Sleep(50 * time.Millisecond)
-				clk.set(delay) // due, and the scheduler has not ticked
-				switch by {
-				case "inspect":
-					if s := sub.Inspect(); s.Ready != 2 {
-						t.Fatalf("Inspect before the tick: %+v", s)
+					t.Cleanup(func() { _ = e.Close() })
+					top, sub, idle := queueSub(t, e)
+					busy, err := sub.Attach(ConsumerConfig{})
+					if err != nil {
+						t.Fatal(err)
 					}
-				case "claim":
-					// A fetch of one takes one of the two records that came due.
-					if n, _ := busy.Fetch(poll(t), make([]Claim[int64], 1)); n != 1 {
-						t.Fatalf("the busy consumer's fetch took %d records, want 1", n)
+					const delay = 10 * time.Millisecond
+					for i := range 2 {
+						if err := top.Publish(context.Background(), Publish[int64]{
+							Payload: int64(i), Size: 1, Delay: delay,
+						}); err != nil {
+							t.Fatal(err)
+						}
 					}
-				}
-				clk.fire() // the scheduler ticks the lane
-				select {
-				case n := <-got:
-					if n != 1 {
-						t.Fatalf("the parked fetch returned %d records, want 1", n)
+					fctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					got := make(chan int, 1)
+					go func() {
+						dst := make([]Claim[int64], 1)
+						n, _ := idle.Fetch(fctx, dst)
+						got <- n
+					}()
+					// The fetch has parked, and the scheduler sleeps until
+					// the due time with no wake left to answer.
+					synctest.Wait()
+					if !sub.HasWaiters() {
+						t.Fatal("the fetch did not park beside the delayed records")
 					}
-				case <-time.After(2 * time.Second):
-					t.Fatalf("the fetch is still parked 2s after the scheduler ticked, beside %+v", sub.Inspect())
-				}
+					clk.set(delay) // due, and the scheduler has not ticked
+					switch by {
+					case "inspect":
+						if s := sub.Inspect(); s.Ready != 2 {
+							t.Fatalf("Inspect before the tick: %+v", s)
+						}
+					case "claim":
+						// A fetch of one takes one of the two records that came due.
+						if n, _ := busy.Fetch(poll(t), make([]Claim[int64], 1)); n != 1 {
+							t.Fatalf("the busy consumer's fetch took %d records, want 1", n)
+						}
+					}
+					clk.fire() // the scheduler ticks the lane
+					synctest.Wait()
+					select {
+					case n := <-got:
+						if n != 1 {
+							t.Fatalf("the parked fetch returned %d records, want 1", n)
+						}
+					default:
+						t.Fatalf("the fetch is still parked after the scheduler ticked, beside %+v", sub.Inspect())
+					}
+				})
 			})
 		}
 	}
@@ -385,15 +372,12 @@ func TestAnEarlyPromotionKeepsTheLaneArmed(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = e.Close() })
+			stopScheduler(e)
 			top, sub, c := queueSub(t, e)
 			const delay = 10 * time.Millisecond
 			if err := top.Publish(context.Background(), Publish[int64]{Payload: 1, Size: 1, Delay: delay}); err != nil {
 				t.Fatal(err)
 			}
-			// The scheduler goes to sleep until the due time first: one that
-			// handled the publication's wake after the clock moved would tick
-			// the lane itself, between the test's calls.
-			clk.waitArmed(t, delay)
 			// A consumer looks before the record is due, as one woken by
 			// the publication does, which takes a shared log's slot into
 			// the subscription's own delayed structure.
@@ -416,8 +400,7 @@ func TestAnEarlyPromotionKeepsTheLaneArmed(t *testing.T) {
 			}
 			// A claim that takes every record it promotes leaves none to
 			// announce, and so asks for no tick that would wake every waiter
-			// for nothing. The scheduler stays asleep: its timer for the
-			// first record was never fired, and the second is later.
+			// for nothing.
 			if err := top.Publish(context.Background(), Publish[int64]{Payload: 2, Size: 1, Delay: delay}); err != nil {
 				t.Fatal(err)
 			}
@@ -512,6 +495,7 @@ func TestALaneLookedAtDuringAnEarlyPromotionStillAnnouncesIt(t *testing.T) {
 						t.Fatal(err)
 					}
 					t.Cleanup(func() { _ = e.Close() })
+					stopScheduler(e)
 					top, sub, c := queueSub(t, e)
 					ln := sub.lanes[0]
 					if _, ok := ln.store.(*priorityStore[int64]); ok != priority {
@@ -520,7 +504,6 @@ func TestALaneLookedAtDuringAnEarlyPromotionStillAnnouncesIt(t *testing.T) {
 					if err := top.Publish(context.Background(), Publish[int64]{Payload: 1, Size: 1, Delay: delay}); err != nil {
 						t.Fatal(err)
 					}
-					clk.waitArmed(t, delay)
 					// A look before the due time takes a shared log's slot
 					// into the subscription's own delayed structure.
 					if n, _ := c.Fetch(poll(t), make([]Claim[int64], 1)); n != 0 {
@@ -640,12 +623,12 @@ func TestAClaimStoppedByAReservedSlotAnnouncesWhatItPromoted(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = e.Close() })
+	stopScheduler(e)
 	top, sub, c := queueSub(t, e)
 	const delay = 10 * time.Millisecond
 	if err := top.Publish(context.Background(), Publish[int64]{Payload: 1, Size: 1, Delay: delay}); err != nil {
 		t.Fatal(err)
 	}
-	clk.waitArmed(t, delay)
 	st := sub.lanes[0].store.(*persubStore[int64])
 	held := st.ready
 	st.ready = readyQueue[*Envelope[int64]]{q: reservedQueue[*Envelope[int64]]{Queue: held.q}}

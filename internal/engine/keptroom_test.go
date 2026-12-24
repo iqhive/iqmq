@@ -444,19 +444,34 @@ func TestAPassGivesBackTheRoomItKeptBeforeTheReleaseCallbacks(t *testing.T) {
 // goroutine has reached a lock another holds.
 func waitBlockedOnMutexIn(t *testing.T, fn string) {
 	t.Helper()
-	buf := make([]byte, 1<<20)
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) {
-		n := runtime.Stack(buf, true)
-		for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
-			if strings.Contains(g, fn) && (strings.Contains(g, "Mutex).Lock") || strings.Contains(g, "lockSlow") ||
-				strings.Contains(g, "SemacquireMutex")) {
-				return
-			}
-		}
-		time.Sleep(time.Millisecond)
+	if !pollFor(func() bool { return blockedOnMutexIn(fn) }) {
+		t.Fatalf("no goroutine blocked on a mutex in %s", fn)
 	}
-	t.Fatalf("no goroutine blocked on a mutex in %s", fn)
+}
+
+// blockedOnMutexIn reports whether a goroutine is waiting on a mutex with fn
+// on its stack.
+func blockedOnMutexIn(fn string) bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for g := range strings.SplitSeq(string(buf[:n]), "\n\n") {
+		if strings.Contains(g, fn) && (strings.Contains(g, "Mutex).Lock") || strings.Contains(g, "lockSlow") ||
+			strings.Contains(g, "SemacquireMutex")) {
+			return true
+		}
+	}
+	return false
+}
+
+// pollFor looks at ok once a millisecond until it holds, and reports whether
+// it did within ten seconds.
+func pollFor(ok func() bool) bool {
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		if ok() {
+			return true
+		}
+	}
+	return false
 }
 
 // TestAnAtomicPassThatCannotKeepItsRoomDropsNothing: the publication's look

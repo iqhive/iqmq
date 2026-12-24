@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
-	"runtime"
 	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/iqhive/iqmq/internal/clock"
+	"github.com/iqhive/iqmq/internal/queue"
 	"github.com/iqhive/iqmq/internal/timer"
 )
 
@@ -105,6 +105,7 @@ func TestAChanLanePromotesBehindItsOverflow(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer func() { _ = e.Close() }()
+	stopScheduler(e) // it would promote the record between the test's steps
 	top, sub, c := queueSub(t, e)
 	ctx := context.Background()
 	for i := range ready {
@@ -116,9 +117,6 @@ func TestAChanLanePromotesBehindItsOverflow(t *testing.T) {
 	if err := top.Publish(ctx, Publish[int64]{Payload: ready, Size: 1, Delay: delay}); err != nil {
 		t.Fatal(err)
 	}
-	// The scheduler sleeps until the due time, so it cannot promote the
-	// record between the test's steps (TestAnEarlyPromotionKeepsTheLaneArmed).
-	clk.waitArmed(t, delay)
 	ln := sub.lanes[0]
 	s := ln.store.(*chanStore[int64])
 	if s.overN.Load() != 1 {
@@ -220,142 +218,181 @@ func TestATimeToLiveSweepKeepsADueDelayedRecordBehindTheReadyOnes(t *testing.T) 
 	}
 }
 
+// sweepingQueue is the ready queue of a lane that a time-to-live sweep is
+// about to empty: it calls during once, from inside the sweep, as the pop that
+// follows the first out records is answered. It delegates to the queue it
+// replaced, whatever kind that is, and has only the methods a store calls.
+type sweepingQueue struct {
+	queue.Queue[*Envelope[int64]]
+	held   readyQueue[*Envelope[int64]]
+	out    int
+	during func()
+}
+
+func (q *sweepingQueue) TryPush(e *Envelope[int64]) bool { return q.held.TryPush(e) }
+
+func (q *sweepingQueue) Len() int { return q.held.Len() }
+
+func (q *sweepingQueue) TryPop() (*Envelope[int64], bool) {
+	e, ok := q.held.TryPop()
+	if q.out > 0 {
+		q.out--
+		return e, ok
+	}
+	if during := q.during; during != nil {
+		q.during = nil
+		during()
+	}
+	return e, ok
+}
+
+// duringSweep has st call during from inside its next time-to-live sweep: with
+// the first out records out of the ready set, or with all of them out for a
+// channel-backed lane, whose channel has nowhere to call from.
+func duringSweep(t *testing.T, st partitionStore[int64], out int, during func()) {
+	t.Helper()
+	switch st := st.(type) {
+	case *persubStore[int64]:
+		st.ready = readyQueue[*Envelope[int64]]{q: &sweepingQueue{held: st.ready, out: out, during: during}}
+	case *chanStore[int64]:
+		// Nothing in the lane is delayed, so the sweep's one look at the
+		// delayed records is the one it takes behind the ready ones.
+		st.delayed = &firingScheduler{Scheduler: st.delayed, during: during}
+	default:
+		t.Fatalf("no ready structure known for %T", st)
+	}
+}
+
 // TestATimeToLiveSweepKeepsTheLaneInPublicationOrder: a sweep of a store
 // that drains (lane.expireTTL) took every record out and put the survivors
 // back one at a time. A publication does not take the lane mutex the sweep
-// holds, so one made while the survivors were going back landed ahead of the
-// ones not yet back, all published before it; and a claim, which did not take
-// it either, could take a record while the ones ahead of it were out. Either
-// way a strictly ordered lane was delivered out of publication order.
+// holds, so one made while the survivors were out landed ahead of them, all
+// published before it; and a claim, which did not take it either, could take a
+// record while the ones ahead of it were out. Either way a strictly ordered
+// lane was delivered out of publication order.
 //
-// A stream of claims runs for as long as the sweep does. A publisher blocks
-// in its re-arm on the lane mutex once a publication has gone in, so it waits
-// for the lane to empty and fill again, the survivors going back, before it
-// publishes.
+// The publication and the claim are made from inside the sweep, so that each
+// meets the records it has to come after out of the lane.
 func TestATimeToLiveSweepKeepsTheLaneInPublicationOrder(t *testing.T) {
-	const (
-		survivors = 10000
-		rounds    = 3
-	)
+	// Deep enough for a channel-backed lane to use its overflow.
+	const survivors = maxChanCap + 64
 	for _, a := range []Arch{PerSubEnvelopes, ChanFanout, FullCopy} {
 		for _, by := range []string{"publication", "claim"} {
 			t.Run(a.String()+"/"+by, func(t *testing.T) {
-				// during counts the rounds whose publisher saw the lane
-				// empty and fill again before the sweep was over.
-				during := 0
-				for round := range rounds {
-					e, err := New(Config[int64]{
-						Kinds: KindSet{Arch: a}, Clone: func(v int64) int64 { return v },
-						DefaultTopology: TopologyConfig{
-							Partitions: 1, CapacityMessages: 4 * survivors, AckDeadline: -1,
-						},
+				e, err := New(Config[int64]{
+					Kinds: KindSet{Arch: a}, Clone: func(v int64) int64 { return v },
+					DefaultTopology: TopologyConfig{
+						Partitions: 1, CapacityMessages: 2 * survivors, AckDeadline: -1,
+					},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = e.Close() })
+				top, err := e.CreateTopic("t", TopologyConfig{Ordering: OrderingStrict})
+				if err != nil {
+					t.Fatal(err)
+				}
+				sub, err := top.Subscribe("s", SubscriptionConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c, err := sub.Attach(ConsumerConfig{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx := context.Background()
+				want := make([]int64, 0, survivors+1)
+				// One record with a time to live at the head, which the
+				// sweep drops, then the survivors.
+				if err := top.Publish(ctx, Publish[int64]{Payload: 0, Size: 1, TTL: time.Hour}); err != nil {
+					t.Fatal(err)
+				}
+				for i := int64(1); i <= survivors; i++ {
+					if err := top.Publish(ctx, Publish[int64]{Payload: i, Size: 1}); err != nil {
+						t.Fatal(err)
+					}
+					want = append(want, i)
+				}
+				var (
+					wg      sync.WaitGroup
+					got     []int64
+					ln      = sub.lanes[0]
+					sweepAt = e.now() + int64(2*time.Hour)
+				)
+				// publish returns once the record is in the lane. The
+				// publisher then waits for the sweep, in its re-arm. It and
+				// claim run with the sweep's locks held, so a failure there
+				// is reported and the sweep left to finish.
+				publish := func() {
+					late := int64(len(want) + 1)
+					want = append(want, late)
+					held, _ := ln.store.Depth(sweepAt)
+					wg.Go(func() {
+						if err := top.Publish(ctx, Publish[int64]{Payload: late, Size: 1}); err != nil {
+							t.Errorf("publish %d: %v", late, err)
+						}
 					})
-					if err != nil {
-						t.Fatal(err)
-					}
-					top, err := e.CreateTopic("t", TopologyConfig{Ordering: OrderingStrict})
-					if err != nil {
-						t.Fatal(err)
-					}
-					sub, err := top.Subscribe("s", SubscriptionConfig{})
-					if err != nil {
-						t.Fatal(err)
-					}
-					c, err := sub.Attach(ConsumerConfig{})
-					if err != nil {
-						t.Fatal(err)
-					}
-					ctx := context.Background()
-					// One record with a time to live at the head, which the
-					// sweep drops, then the survivors.
-					if err := top.Publish(ctx, Publish[int64]{Payload: 0, Size: 1, TTL: time.Hour}); err != nil {
-						t.Fatal(err)
-					}
-					for i := int64(1); i <= survivors; i++ {
-						if err := top.Publish(ctx, Publish[int64]{Payload: i, Size: 1}); err != nil {
-							t.Fatal(err)
-						}
-					}
-					ln := sub.lanes[0]
-					sweepAt := e.now() + int64(2*time.Hour)
-					start, stop := make(chan struct{}), make(chan struct{})
-					var (
-						wg   sync.WaitGroup
-						got  []int64
-						late = int64(survivors)
-					)
-					wg.Add(2)
-					go func() {
-						defer wg.Done()
-						<-start
-						ln.expireTTL(sweepAt)
-						close(stop)
-					}()
-					go func() {
-						defer wg.Done()
-						<-start
-						for emptied := false; by == "publication"; {
-							select {
-							case <-stop:
-							default:
-								n, _ := ln.store.Depth(e.now())
-								emptied = emptied || n < survivors/16
-								if !emptied || n < survivors/4 {
-									continue
-								}
-								during++
-							}
-							break
-						}
-						dst := make([]Claim[int64], 16)
-						for {
-							select {
-							case <-stop:
-								return
-							default:
-							}
-							if by == "publication" {
-								late++
-								if err := top.Publish(ctx, Publish[int64]{Payload: late, Size: 1}); err != nil {
-									t.Errorf("publish %d: %v", late, err)
-									return
-								}
-								continue
-							}
-							n, _ := c.Fetch(poll(t), dst)
-							for _, cl := range dst[:n] {
-								got = append(got, cl.Payload)
-								if err := c.Ack(cl.Env, cl.Gen); err != nil {
-									t.Errorf("ack %d: %v", cl.Payload, err)
-									return
-								}
-							}
-						}
-					}()
-					close(start)
-					wg.Wait()
-					got = append(got, drainPayloads(t, c)...)
-					_ = e.Close()
-					if len(got) > 0 && got[0] == 0 {
-						// A claim that ran before the sweep took the record
-						// the sweep was for.
-						got = got[1:]
-					}
-					if int64(len(got)) != late {
-						t.Fatalf("round %d: %d records delivered, want the %d published after the one that expired",
-							round, len(got), late)
-					}
-					for i := 1; i < len(got); i++ {
-						if got[i] < got[i-1] {
-							t.Fatalf("round %d: record %d was delivered after record %d, published after it (position %d of %d)",
-								round, got[i], got[i-1], i, len(got))
-						}
+					if !pollFor(func() bool { now, _ := ln.store.Depth(sweepAt); return now > held }) {
+						t.Error("the publication never reached the lane")
 					}
 				}
-				// One processor runs the sweep to its end before the
-				// publisher looks again.
-				if by == "publication" && during == 0 && runtime.GOMAXPROCS(0) > 1 {
-					t.Fatalf("no round published while the sweep ran, so none tested the order against one")
+				// claim returns once a fetch has either taken what it found,
+				// which it leases under the lane mutex, or met the store's.
+				// The sweep holds both.
+				claim := func() {
+					taken := make(chan struct{})
+					wg.Go(func() {
+						defer close(taken)
+						dst := make([]Claim[int64], 16)
+						n, _ := c.Fetch(poll(t), dst)
+						for _, cl := range dst[:n] {
+							got = append(got, cl.Payload)
+							if err := c.Ack(cl.Env, cl.Gen); err != nil {
+								t.Errorf("ack %d: %v", cl.Payload, err)
+							}
+						}
+					})
+					if !pollFor(func() bool {
+						select {
+						case <-taken:
+							return true
+						default:
+							return blockedOnMutexIn("Store[...]).Claim(") || blockedOnMutexIn("lane[...]).lease(")
+						}
+					}) {
+						t.Error("the fetch neither took a record nor met the sweep")
+					}
+				}
+				out, during := survivors+1, publish
+				if by == "claim" {
+					// The expired record and the first survivor are out, so
+					// the fetch finds the second one at the head.
+					out, during = 2, claim
+					if a == ChanFanout {
+						// Every survivor is out, so the fetch needs a record
+						// published behind them to find.
+						during = func() { publish(); claim() }
+					}
+				}
+				ran := false
+				duringSweep(t, ln.store, out, func() { ran = true; during() })
+				if n := ln.expireTTL(sweepAt); n != 1 {
+					t.Fatalf("the sweep dropped %d records, want the 1 that had expired", n)
+				}
+				if !ran {
+					t.Fatal("nothing ran inside the sweep, so nothing tested the order against one")
+				}
+				wg.Wait()
+				got = append(got, drainPayloads(t, c)...)
+				if len(got) != len(want) {
+					t.Fatalf("%d records delivered, want the %d published after the one that expired", len(got), len(want))
+				}
+				for i := range want {
+					if got[i] != want[i] {
+						t.Fatalf("record %d was delivered in position %d, want record %d there (delivered %v ... %v)",
+							got[i], i, want[i], got[:min(3, len(got))], got[max(0, len(got)-3):])
+					}
 				}
 			})
 		}
