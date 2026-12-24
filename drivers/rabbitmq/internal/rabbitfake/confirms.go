@@ -228,6 +228,10 @@ func newConfirms() *confirms {
 func (c *confirms) listen(l chan amqp.Confirmation) {
 	c.m.Lock()
 	defer c.m.Unlock()
+	if c.closed {
+		close(l)
+		return
+	}
 	c.listeners = append(c.listeners, l)
 }
 

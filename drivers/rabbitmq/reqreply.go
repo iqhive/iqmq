@@ -488,7 +488,7 @@ func (r *requester) start(ctx context.Context) error {
 	if r.started || r.b.ctx.Err() != nil {
 		closing := r.b.ctx.Err() != nil
 		r.mu.Unlock()
-		_ = r.b.dropChannel(ch, cn)
+		_ = r.b.dropChannel(ch, cn, nil, nil)
 		if closing {
 			return mq.ErrClosed
 		}
@@ -605,7 +605,7 @@ func (r *requester) stop(only client.ChannelAlias) {
 	}
 	r.mu.Unlock()
 	if ch != nil {
-		_ = r.b.dropChannel(ch, cn)
+		_ = r.b.dropChannel(ch, cn, nil, nil)
 	}
 	for _, w := range waiters {
 		// A nil reply is how a waiter is told the endpoint went: it reports

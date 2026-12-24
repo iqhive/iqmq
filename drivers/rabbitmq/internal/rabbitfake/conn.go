@@ -131,6 +131,8 @@ type fakeConn struct {
 	// library answers every call in flight when its connection shuts down.
 	gone     chan struct{}
 	goneOnce sync.Once
+	// closeOnce has [fakeConn.close] shut the connection down once.
+	closeOnce sync.Once
 	// frameSize is the frame size the connection negotiated, zero for none
 	// ([fakeConn.FrameSize]). It is fixed at the dial.
 	frameSize int
@@ -650,17 +652,21 @@ func (c *fakeConn) Native() *amqp.Connection { return nil }
 // the dispatcher. A FAULT does not abort -- the point of
 // [ConnHandle.CloseWith] is that the driver's listener really receives the
 // error -- so it blocks on the send like the library does.
+//
+// Two may close a connection at once, and the second waits for the first, as
+// in the library's shutdown. It used to go on and stop the dispatcher, which
+// could be before the first had posted its close: every listener of every
+// channel then stayed open for good.
 func (c *fakeConn) close(cause *amqp.Error, abort bool) {
-	c.stateMu.Lock()
-	first := !c.closed
-	c.closed = true
-	chans := append([]*fakeChan(nil), c.chans...)
-	c.stateMu.Unlock()
-	c.goneOnce.Do(func() { close(c.gone) })
 	if abort {
 		c.abort()
 	}
-	if first {
+	c.closeOnce.Do(func() {
+		c.stateMu.Lock()
+		c.closed = true
+		chans := append([]*fakeChan(nil), c.chans...)
+		c.stateMu.Unlock()
+		c.goneOnce.Do(func() { close(c.gone) })
 		// Every channel goes with the connection, and every delivery those
 		// channels were holding goes back to its queue. Doing it here rather
 		// than in the dispatcher means the broker's state is already correct
@@ -676,7 +682,7 @@ func (c *fakeConn) close(cause *amqp.Error, abort bool) {
 		done := make(chan struct{})
 		c.post(frame{kind: frConnClose, err: cause, done: done}, true)
 		<-done
-	}
+	})
 	c.drain()
 }
 

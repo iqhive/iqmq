@@ -252,12 +252,14 @@ func blockConnection(t *testing.T, conn *rabbitfake.ConnHandle, b *rq.Backend, r
 // hook around every channel open on them: before, ahead of the broker seeing
 // the `channel.open`, and after, once it has answered. A hook may block, which
 // is how a test holds the dial loop at a chosen open, and the before hook may
-// refuse the open with an error of its own.
+// refuse the open with an error of its own. The closing hook runs ahead of the
+// driver's close of one of the connections.
 type openHookDialer struct {
-	inner  client.Dialer
-	n      atomic.Int32
-	before atomic.Pointer[func(conn int) error]
-	after  atomic.Pointer[func(conn int)]
+	inner   client.Dialer
+	n       atomic.Int32
+	before  atomic.Pointer[func(conn int) error]
+	after   atomic.Pointer[func(conn int)]
+	closing atomic.Pointer[func(conn int)]
 }
 
 func (d *openHookDialer) Dial(ctx context.Context, urls []string, cfg client.DialConfig) (client.Conn, error) {
@@ -285,4 +287,11 @@ func (c *openHookConn) Channel() (client.Channel, error) {
 		(*f)(c.idx)
 	}
 	return ch, err
+}
+
+func (c *openHookConn) CloseDeadline(at time.Time) error {
+	if f := c.d.closing.Load(); f != nil {
+		(*f)(c.idx)
+	}
+	return c.Conn.CloseDeadline(at)
 }

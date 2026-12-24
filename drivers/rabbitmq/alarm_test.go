@@ -152,6 +152,67 @@ func TestAConsumerClosedDuringAnAlarmLetsGoOfItsChannelWhenItClears(t *testing.T
 	}
 }
 
+// TestAPublisherClosedDuringAnAlarmHoldsNobodyUp closes one publisher while the
+// connection is blocked and the broker still owes it confirms, and then has
+// them arrive.
+//
+// The broker answers the channel's close only once it reads again, so the
+// publisher's Close hands that close over and returns, and the goroutine that
+// read the channel's confirms ended with it. The client library waits five
+// seconds for somebody to take each confirm, and reads nothing else meanwhile:
+// on RabbitMQ 4.3.5 the client's other handles stood still for 45 s after the
+// alarm for eleven confirms, and for more than five minutes for a thousand.
+func TestAPublisherClosedDuringAnAlarmHoldsNobodyUp(t *testing.T) {
+	broker, cl := openFakeWith(t, rabbitfake.Config{NotifyTimeout: time.Second}, declaring)
+	b := backendOf(t, cl)
+	closing := publishOn(t, cl, "orders")
+	ch := publisherChannel(t, broker)
+	other := publishOn(t, cl, "other")
+	cons := consumeOn(t, cl, "other", "workers")
+	if err := other.Publish(t.Context(), &mq.Message{Body: []byte("before")}); err != nil {
+		t.Fatal(err)
+	}
+	before := receiveOne(t, cons)
+	if err := before.Ack(); err != nil {
+		t.Fatal(err)
+	}
+
+	first := ch.Published()
+	ch.SetConfirmScript(rabbitfake.ConfirmScript{Style: rabbitfake.ConfirmManual})
+	const owed = 10
+	for range owed {
+		go func() { _ = closing.Publish(context.Background(), &mq.Message{Body: []byte("unconfirmed")}) }()
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(ch.PendingConfirms()) == owed })
+
+	conn := broker.LastConnection()
+	conn.Alarm("low on memory")
+	pctx, pcancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	_ = other.Publish(pctx, &mq.Message{Body: []byte("caught")})
+	pcancel()
+	waitFor(t, 5*time.Second, b.Blocked)
+	if err := closing.Close(); err != nil {
+		t.Errorf("closing the publisher during the alarm: %v", err)
+	}
+
+	// The confirms come first, and what the alarm caught is delivered after.
+	cleared := make(chan struct{})
+	go func() {
+		defer close(cleared)
+		ch.AckPublicationsThrough(first + owed)
+		conn.ClearAlarm()
+	}()
+	caught := receiveOne(t, cons)
+	if err := caught.Ack(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Publish(t.Context(), &mq.Message{Body: []byte("after")}); err != nil {
+		t.Errorf("another publisher of the client, after the alarm: %v", err)
+	}
+	<-cleared
+	waitFor(t, 5*time.Second, ch.IsClosed)
+}
+
 // TestAConsumerTheBrokerCancelledDuringAnAlarmClosesAtOnce is a consumer whose
 // queue the broker cancelled (an operator deleted it) while the connection was
 // blocked, and then the consumer's Close.

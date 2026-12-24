@@ -236,6 +236,124 @@ func TestCloseReturnsUnderAResourceAlarmOnABroker(t *testing.T) {
 	}
 }
 
+// TestClientCloseIsNotHeldByUnconfirmedRepliesOnABroker closes a client while 32
+// goroutines publish replies on it. Twenty such closes took from 10 to 20 s
+// each on RabbitMQ 4.3.5.
+//
+// IQMQ_RABBITMQ_ADDR is the broker.
+func TestClientCloseIsNotHeldByUnconfirmedRepliesOnABroker(t *testing.T) {
+	cl, err := rq.Open(t.Context(), brokerConfig(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var (
+		confirmed atomic.Int64
+		replies   sync.WaitGroup
+	)
+	t.Cleanup(replies.Wait)
+	t.Cleanup(func() { _ = cl.Close() })
+	sink, err := backendOf(t, cl).OpenSink(t.Context(), mq.SinkConfig{Topic: rq.ReplyAddress + ".gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 32 {
+		replies.Go(func() {
+			for sink.Publish(context.Background(), &mq.Message{Body: []byte("re: ping")}, &mq.PublishOptions{}) == nil {
+				confirmed.Add(1)
+			}
+		})
+	}
+	waitFor(t, 10*time.Second, func() bool { return confirmed.Load() > 1000 })
+
+	start := time.Now()
+	if err := cl.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if took := time.Since(start); took > 4*time.Second {
+		t.Errorf("Close took %v under replies, want it not to wait for somebody to read their confirms",
+			took.Round(time.Millisecond))
+	}
+}
+
+// TestAPublisherClosedDuringAnAlarmHoldsNobodyUpOnABroker is
+// TestAPublisherClosedDuringAnAlarmHoldsNobodyUp on RabbitMQ. The broker owes
+// the publisher its confirms because its classic queue's process, which gives
+// them, is suspended until the publisher has closed.
+func TestAPublisherClosedDuringAnAlarmHoldsNobodyUpOnABroker(t *testing.T) {
+	cfg := brokerConfig(t)
+	cfg.QueueType = rq.QueueClassic
+	container := os.Getenv("IQMQ_RABBITMQ_CONTAINER")
+	if container == "" {
+		t.Skip("set IQMQ_RABBITMQ_CONTAINER to the broker's docker container, to raise an alarm with rabbitmqctl")
+	}
+	cl := openBroker(t, cfg)
+	b := backendOf(t, cl)
+	t.Cleanup(func() { _ = cl.Close() })
+	consumeOn(t, cl, "orders", "workers")
+	cons := consumeOn(t, cl, "other", "workers")
+	closing, other := publishOn(t, cl, "orders"), publishOn(t, cl, "other")
+	if err := other.Publish(t.Context(), &mq.Message{Body: []byte("before")}); err != nil {
+		t.Fatal(err)
+	}
+	before := receiveOne(t, cons)
+	if err := before.Ack(); err != nil {
+		t.Fatal(err)
+	}
+	for _, topic := range []string{"orders", "other"} {
+		names, err := b.Names(topic, "workers")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { dropSubscription(t, cfg, names) })
+	}
+	names, err := b.Names("orders", "workers")
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := func(do string) {
+		t.Helper()
+		rabbitmqctl(t, container, "eval", `sys:`+do+`(rabbit_amqqueue:pid_of(<<"/">>, <<"`+names.Queue+`">>)).`)
+	}
+
+	queue("suspend")
+	resumed := false
+	t.Cleanup(func() {
+		if !resumed {
+			queue("resume")
+		}
+	})
+	const owed = 10
+	for range owed {
+		go func() { _ = closing.Publish(context.Background(), &mq.Message{Body: []byte("unconfirmed")}) }()
+	}
+	waitFor(t, 5*time.Second, func() bool { return slices.Contains(rq.OutstandingForTest(b), owed) })
+	// Long enough for the broker to have read them.
+	time.Sleep(200 * time.Millisecond)
+
+	rabbitmqctl(t, container, "set_vm_memory_high_watermark", "absolute", "1")
+	t.Cleanup(func() { rabbitmqctl(t, container, "set_vm_memory_high_watermark", "0.6") })
+	pctx, pcancel := context.WithTimeout(t.Context(), 2*time.Second)
+	_ = other.Publish(pctx, &mq.Message{Body: []byte("caught")})
+	pcancel()
+	waitFor(t, 20*time.Second, b.Blocked)
+	if err := closing.Close(); err != nil {
+		t.Errorf("closing the publisher during the alarm: %v", err)
+	}
+	resumed = true
+	queue("resume")
+
+	rabbitmqctl(t, container, "set_vm_memory_high_watermark", "0.6")
+	start := time.Now()
+	caught := receiveOne(t, cons)
+	if err := caught.Ack(); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Publish(t.Context(), &mq.Message{Body: []byte("after")}); err != nil {
+		t.Errorf("another publisher of the client, after the alarm: %v", err)
+	}
+	t.Logf("the client's other handles went on within %v of the alarm's end", time.Since(start))
+}
+
 // TestAFlappingAlarmLeavesTheDriverReadingOnABroker is
 // TestCloseReturnsUnderAFlappingAlarm on RabbitMQ: an alarm that comes back
 // before the broker has read what the client wrote when it first cleared.

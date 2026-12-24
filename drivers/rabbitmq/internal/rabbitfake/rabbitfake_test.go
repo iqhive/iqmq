@@ -3,6 +3,7 @@ package rabbitfake_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -597,6 +598,58 @@ func TestACountHeaderIsTheBrokersOnlyOnceItHasACount(t *testing.T) {
 				_ = reader.Close()
 			}
 		})
+	}
+}
+
+// TestEveryListenerOfAClosedConnectionIsClosed closes a connection from two
+// goroutines at once, as a client's Close and its dial loop do when the attempt
+// under way ends with it, while a third registers another listener. The library
+// shuts a connection down once, whoever comes second waits for that, and a
+// listener that comes too late is closed at once. The driver reads a closing
+// channel's confirms until the library closes them.
+func TestEveryListenerOfAClosedConnectionIsClosed(t *testing.T) {
+	for round := range 500 {
+		b := rabbitfake.New(rabbitfake.Config{})
+		conn := dial(t, b)
+		ch := openChannel(t, conn)
+		confirms, late := make(chan amqp.Confirmation), make(chan amqp.Confirmation)
+		returns := make(chan amqp.Return)
+		ch.NotifyPublish(confirms)
+		ch.NotifyReturn(returns)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() {
+				<-start
+				_ = conn.Close()
+			})
+		}
+		wg.Go(func() {
+			<-start
+			ch.NotifyPublish(late)
+		})
+		close(start)
+		wg.Wait()
+		for name, closed := range map[string]func() bool{
+			"the confirms": func() bool { return drained(confirms) },
+			"the returns":  func() bool { return drained(returns) },
+			"the confirms registered as the connection closed": func() bool { return drained(late) },
+		} {
+			if !closed() {
+				t.Fatalf("round %d: %s are still open once both closes have returned", round, name)
+			}
+		}
+		_ = b.Close()
+	}
+}
+
+// drained reports whether l is closed.
+func drained[T any](l <-chan T) bool {
+	select {
+	case _, ok := <-l:
+		return !ok
+	default:
+		return false
 	}
 }
 

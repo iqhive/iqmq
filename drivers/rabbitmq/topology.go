@@ -641,7 +641,7 @@ func (b *Backend) closeDeclChannel() {
 	b.declCh, b.declConn = nil, nil
 	<-b.declTurn
 	if ch != nil {
-		_ = b.dropChannel(ch, cn)
+		_ = b.dropChannel(ch, cn, nil, nil)
 	}
 }
 

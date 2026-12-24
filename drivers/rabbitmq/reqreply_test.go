@@ -1088,6 +1088,61 @@ func TestClosingAReplyPublisherLetsGoOfItsReplies(t *testing.T) {
 	}
 }
 
+// TestClientCloseIsNotHeldByUnconfirmedReplies closes a client while the broker
+// still owes it the confirms of ten replies, which the broker sends before it
+// answers the close.
+//
+// The backend closes the publisher that replies share, and nobody read its
+// confirms from then until the connection had closed. The client library waits
+// five seconds for somebody to take each one that does not fit the buffer, two
+// under the default strategy, and reads the answer to the close after them. So
+// a server that closed its client with three replies unconfirmed waited five
+// seconds, and with ten of them forty.
+func TestClientCloseIsNotHeldByUnconfirmedReplies(t *testing.T) {
+	broker := rabbitfake.New(rabbitfake.Config{
+		NotifyTimeout: time.Second,
+		Confirms:      rabbitfake.ConfirmScript{Style: rabbitfake.ConfirmManual},
+	})
+	t.Cleanup(func() { _ = broker.Close() })
+	dialer := &openHookDialer{inner: broker.Dialer()}
+	cfg := base()
+	cfg.Declare = true
+	cl, err := rq.OpenWithDialer(t.Context(), dialer, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replies sync.WaitGroup
+	t.Cleanup(replies.Wait)
+	t.Cleanup(func() { _ = cl.Close() })
+	sink, err := backendOf(t, cl).OpenSink(t.Context(), mq.SinkConfig{Topic: rq.ReplyAddress + ".gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch := broker.LastChannel()
+	const owed = 10
+	for range owed {
+		replies.Go(func() {
+			_ = sink.Publish(context.Background(), &mq.Message{Body: []byte("re: ping")}, &mq.PublishOptions{})
+		})
+	}
+	waitFor(t, 5*time.Second, func() bool { return len(ch.PendingConfirms()) == owed })
+	confirm := func(int) {
+		for _, tag := range ch.PendingConfirms() {
+			ch.AckPublication(tag)
+		}
+	}
+	dialer.closing.Store(&confirm)
+
+	start := time.Now()
+	if err := cl.Close(); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	if took := time.Since(start); took > 4*time.Second {
+		t.Errorf("Close took %v with %d replies unconfirmed, want it not to wait for somebody to read their confirms",
+			took.Round(time.Millisecond), owed)
+	}
+}
+
 // TestAReplyPublisherClosedAsItsWriteIsRefusedLeavesTheSharedChannelInStep is
 // a reply publisher closed while one of its replies is between taking its tag
 // and the library's write, which the library then refuses before it takes a

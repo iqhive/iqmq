@@ -98,6 +98,10 @@ type source struct {
 	// is only safe if the parked copy is known to be stored, and a confirm
 	// is the only thing that knows.
 	tr *confirm.Tracker
+	// confirms and returns are the current channel's notifications, which its
+	// pump reads. Close needs them for [Backend.dropChannel].
+	confirms <-chan amqp.Confirmation
+	returns  <-chan amqp.Return
 	// gen is the channel generation. It is carried on every delivery and
 	// checked at settlement, which is the second of the two staleness
 	// guards: the token table catches a token from before an invalidation,
@@ -591,7 +595,7 @@ func (s *source) attachLocked(ctx context.Context) error {
 		s.pumpCancel()
 	}
 	s.ch, s.chConn = ch, cn
-	s.tr = confirm.NewTracker(s.prefetch)
+	s.tr, s.confirms, s.returns = confirm.NewTracker(s.prefetch), confirms, returns
 	s.pumpCancel, s.pumpDone = pcancel, pctx.Done()
 	s.started = true
 	s.stranded.Store(false)
@@ -1166,7 +1170,9 @@ func (s *source) tryAlone(ch client.Channel, d *amqp.Delivery, plan *delay.Plan)
 	if err != nil {
 		return moveNotTried
 	}
-	defer func() { _ = s.b.dropChannel(own, cn) }()
+	// Nobody has to read the channel's notifications while it closes: there is
+	// room for all of them below.
+	defer func() { _ = s.b.dropChannel(own, cn, nil, nil) }()
 	lost := make(chan *amqp.Error, 1)
 	own.NotifyClose(lost)
 	// One publication: one return at most, which comes before its confirm, and
@@ -1610,64 +1616,39 @@ func (s *source) queueWent(ctx context.Context) (bool, error) {
 	}
 }
 
-// retire closes the channel of a consumer the broker cancelled.
-//
-// The close runs on a goroutine of its own while this one goes on reading the
-// channel's confirms and returns, because the library hands both over from
-// the connection's reader goroutine with a blocking send, and `returns` is
-// unbuffered on purpose (see [source.attachLocked]). A park's `basic.return`
-// that the broker sent before its `channel.close-ok` would otherwise hold
-// that reader with nobody to take it, and the close, and every other channel
-// on the connection, would wait behind it. What arrives is dropped: the
-// cancel has already resolved every park the channel was holding.
+// retire closes the channel of a consumer the broker cancelled, reading its
+// confirms and returns until the close has returned ([closeReading]).
 //
 // `channel.close` is a round trip, which the broker answers only once it
 // reads the connection again after a memory or disk alarm, and the source's
 // Close waits for this goroutine. A consumer the broker cancelled during an
 // alarm therefore took as long as the alarm to close, and Client.Close behind
 // it (TestAConsumerTheBrokerCancelledDuringAnAlarmClosesAtOnce). So the close
-// goroutine is the backend's ([Backend.closeAside]), and once the source is
-// closing this one stops waiting for it as soon as the driver reads the
-// connection as blocked, as [Backend.dropChannel] does for a channel the
-// source's Close closes itself. The close then ends when the broker reads
-// again or the connection closes.
-//
-// The drain stops with that early return. A park's `basic.return` the broker
-// sends once it reads again, before it answers the close, then finds nobody
-// reading `returns`: the client library holds its reader for its five-second
-// notification timeout, and every channel on the connection waits that long,
-// once per such return. It takes a park written before the driver heard the
-// alarm, into a delay queue deleted since; the ordinary close of a consumer
-// during an alarm has the same exposure ([source.Close]). Reading on would
-// take a goroutine besides the close's own that neither the source's Close nor
-// the pump waits for, whose end would hang on the library closing the
-// channel's notifications on every path, the lent connection's included, so
-// the bounded stall is left in place of the alarm-long wait it replaced.
+// runs on one of the backend's closers, and once the source is closing this
+// goroutine stops waiting for it as soon as the driver reads the connection as
+// blocked, as [Backend.dropChannel] does for a channel the source's Close
+// closes itself. The closer reads on until the broker reads again or the
+// connection closes.
 func (s *source) retire(ch client.Channel, confirms <-chan amqp.Confirmation, returns <-chan amqp.Return) {
 	closed := make(chan struct{})
-	// closing is the source's close while the backend owns the close, and
-	// halted the alarm once the source is closing.
-	var closing, halted <-chan struct{}
-	if s.b.closeAside(ch, closed) {
-		closing = s.closed
+	closeIt := func() {
+		defer close(closed)
+		_ = closeReading(ch, confirms, returns)
 	}
-	for {
-		select {
-		case <-closed:
-			return
-		case <-closing:
-			closing, halted = nil, s.b.haltedNow()
-		case <-halted:
-			return
-		case _, ok := <-confirms:
-			if !ok {
-				confirms = nil
-			}
-		case _, ok := <-returns:
-			if !ok {
-				returns = nil
-			}
-		}
+	if !s.b.aside(closeIt) {
+		// The teardown has closed the connection, so the close is answered at
+		// once.
+		closeIt()
+		return
+	}
+	select {
+	case <-closed:
+		return
+	case <-s.closed:
+	}
+	select {
+	case <-closed:
+	case <-s.b.haltedNow():
 	}
 }
 
@@ -1849,7 +1830,7 @@ func (s *source) claimLost(gen uint32, cause error) bool {
 	for _, w := range woken {
 		w.cause = cause
 	}
-	s.ch, s.chConn, s.tr = nil, nil, nil
+	s.ch, s.chConn, s.tr, s.confirms, s.returns = nil, nil, nil, nil, nil
 	// A source that had never started is not stranded by an invalidation: it
 	// had no channel to lose.
 	s.stranded.Store(s.started)
@@ -2054,7 +2035,7 @@ func (s *source) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closed)
 		s.mu.Lock()
-		ch, cn := s.ch, s.chConn
+		ch, cn, confirms, returns := s.ch, s.chConn, s.confirms, s.returns
 		s.mu.Unlock()
 
 		// While the broker has blocked the connection the close writes no
@@ -2066,10 +2047,7 @@ func (s *source) Close() error {
 		// (TestAConsumerClosedBehindAFullSocketReturns). Nothing is lost by
 		// it: the broker reads the channel's close, or the connection's
 		// ([Backend.dropChannel]), where it would have read them, and either
-		// puts back everything the channel holds. The pump stops reading the
-		// channel's returns as the source closes, so a park's `basic.return`
-		// the broker sends before it answers that close holds the client
-		// library's reader for five seconds (see [source.retire]).
+		// puts back everything the channel holds.
 		quiet := s.b.blocked.Load()
 		if ch != nil && !quiet {
 			// Cancelling the consumer first stops the broker sending more,
@@ -2101,7 +2079,9 @@ func (s *source) Close() error {
 		s.tokens.InvalidateAll()
 
 		if ch != nil {
-			if err := s.b.dropChannel(ch, cn); err != nil && !isBenignClose(err) && first == nil {
+			// The pump stopped reading as the source closed, and the close
+			// reads on in its place.
+			if err := s.b.dropChannel(ch, cn, confirms, returns); err != nil && !isBenignClose(err) && first == nil {
 				first = s.b.errs.Map(mq.OpClose, s.topic, s.sub, err)
 			}
 		}
@@ -2110,7 +2090,7 @@ func (s *source) Close() error {
 			s.pumpCancel()
 			s.pumpCancel = nil
 		}
-		s.ch, s.chConn, s.tr = nil, nil, nil
+		s.ch, s.chConn, s.tr, s.confirms, s.returns = nil, nil, nil, nil, nil
 		s.mu.Unlock()
 		s.wg.Wait()
 		s.b.forget(nil, s)

@@ -93,6 +93,9 @@ type sink struct {
 	// it resolves the rest as ambiguous: see [sink.takeBufferedLocked]. It is
 	// replaced and cleared with tr.
 	confirms <-chan amqp.Confirmation
+	// returns is the current channel's `basic.return` notifications, which its
+	// loop reads too. Close needs it for [Backend.dropChannel].
+	returns <-chan amqp.Return
 	// gen names the installed channel. Every attach bumps it, and the loop
 	// that reads a channel's notifications carries the generation it was
 	// started for, so a close notification that arrives after the dial loop
@@ -430,7 +433,7 @@ func (s *sink) attach(ctx context.Context) error {
 	}
 	s.gen++
 	gen := s.gen
-	s.ch, s.chConn, s.tr, s.confirms = ch, cn, tr, confirms
+	s.ch, s.chConn, s.tr, s.confirms, s.returns = ch, cn, tr, confirms, returns
 	s.stranded.Store(false)
 	s.wg.Add(1)
 	s.mu.Unlock()
@@ -493,10 +496,11 @@ func (s *sink) loop(gen uint64, confirms <-chan amqp.Confirmation, returns <-cha
 	}
 }
 
-// readOut goes on reading a closing sink's confirms and returns until its
-// channel has closed. It applies them as the loop does: [sink.Close] resolves
-// what is left as ambiguous a moment after it wakes the loop, and a publication
-// whose confirm came before that is stored. After that they name nothing.
+// readOut goes on reading a closing sink's confirms and returns until
+// [Backend.dropChannel] has taken its channel, and reads them from there. It
+// applies them as the loop does: [sink.Close] resolves what is left as
+// ambiguous a moment after it wakes the loop, and a publication whose confirm
+// came before that is stored. After that they name nothing.
 //
 // The library hands each one over from the connection's reader goroutine and
 // waits five seconds for somebody to take it. With the loop gone, a publisher
@@ -1696,7 +1700,7 @@ func (s *sink) detachLocked(cause error) ([]*pending, []confirm.Outcome) {
 	s.cause = cause
 	s.stranded.Store(true)
 	if s.tr == nil {
-		s.ch, s.chConn, s.confirms = nil, nil, nil
+		s.ch, s.chConn, s.confirms, s.returns = nil, nil, nil, nil
 		return nil, nil
 	}
 	out := s.takeBufferedLocked()
@@ -1711,7 +1715,7 @@ func (s *sink) detachLocked(cause error) ([]*pending, []confirm.Outcome) {
 	for tag := range s.waiting {
 		delete(s.waiting, tag)
 	}
-	s.ch, s.chConn, s.tr, s.confirms = nil, nil, nil, nil
+	s.ch, s.chConn, s.tr, s.confirms, s.returns = nil, nil, nil, nil, nil
 	return resolved, out
 }
 
@@ -1754,14 +1758,12 @@ func (s *sink) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closed)
 		s.mu.Lock()
-		ch, cn := s.ch, s.chConn
+		ch, cn, confirms, returns := s.ch, s.chConn, s.confirms, s.returns
 		resolved, out := s.detachLocked(mq.ErrClosed)
 		s.mu.Unlock()
 		s.finish(resolved, out)
 		if ch != nil {
-			// A closing client leaves the channel to the connection's close
-			// (see [Backend.dropChannel]).
-			if err := s.b.dropChannel(ch, cn); err != nil && !isBenignClose(err) {
+			if err := s.b.dropChannel(ch, cn, confirms, returns); err != nil && !isBenignClose(err) {
 				first = s.b.errs.Map(mq.OpClose, s.topic, "", err)
 			}
 		}

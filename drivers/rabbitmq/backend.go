@@ -179,7 +179,7 @@ type Backend struct {
 	reportingBlock bool
 	// closers are the goroutines closing the channels of handles closed
 	// while the connection was blocked (see [Backend.dropChannel]), and of
-	// consumers the broker cancelled ([Backend.closeAside]), and subscribing
+	// consumers the broker cancelled ([source.retire]), and subscribing
 	// a consumer again on a new channel ([source.repairAside]).
 	// The teardown waits for them after the connection's close, which ends
 	// any that is still waiting for the broker.
@@ -935,11 +935,20 @@ func (b *Backend) teardown() error {
 //     the connection's close, and the handle's Close returns. The broker would
 //     not have read the close any sooner, so it holds what the channel holds
 //     for exactly as long; only the caller no longer waits. The goroutine
-//     ends when the broker answers or the connection closes.
+//     ends when the broker answers or the connection closes. The handle's own
+//     goroutine ended with its Close, so this one reads the channel's
+//     confirms and returns until then ([closeReading]). Nobody did, and one
+//     publisher closed during an alarm held every other handle of the client
+//     for five seconds per confirm it was still owed
+//     (TestAPublisherClosedDuringAnAlarmHoldsNobodyUp).
 //   - While the backend is closing, a channel on a connection of the driver's
 //     own is left to that connection's close, which comes at the end of
 //     [Backend.teardown], is bounded ([Backend.closeConn]) and closes every
-//     channel on it at the broker.
+//     channel on it at the broker. The broker sends what it owes the channel
+//     before it answers that close, so a goroutine of [Backend.closers] reads
+//     it until then. The publisher that replies share is closed here, and
+//     Client.Close waited five seconds for each of its confirms past the
+//     buffer (TestClientCloseIsNotHeldByUnconfirmedReplies).
 //
 // The supervision loop used to close the kept channels when the broker said
 // `connection.unblocked`, which is a round trip on the one goroutine that
@@ -955,11 +964,15 @@ func (b *Backend) teardown() error {
 // so the teardown waits for these closes there. The notification that the
 // broker is blocking comes after it has stopped reading, so a handle closed in
 // between waits as before.
-func (b *Backend) dropChannel(ch client.Channel, cn client.Conn) error {
+//
+// confirms and returns are the channel's notifications, for a channel with a
+// listener on them, and nil otherwise.
+func (b *Backend) dropChannel(ch client.Channel, cn client.Conn, confirms <-chan amqp.Confirmation, returns <-chan amqp.Return) error {
 	if cn == nil {
-		return ch.Close()
+		return closeReading(ch, confirms, returns)
 	}
 	if b.ctx.Err() != nil && cn != b.lent {
+		b.aside(func() { readUntilClosed(confirms, returns) })
 		return nil
 	}
 	b.blockMu.Lock()
@@ -968,7 +981,7 @@ func (b *Backend) dropChannel(ch client.Channel, cn client.Conn) error {
 		// once, with no round trip, so its close waits for nothing and
 		// proves nothing about the broker (see below).
 		b.blockMu.Unlock()
-		return ch.Close()
+		return closeReading(ch, confirms, returns)
 	}
 	gen := b.blockGen
 	b.closers.Add(1)
@@ -979,30 +992,56 @@ func (b *Backend) dropChannel(ch client.Channel, cn client.Conn) error {
 			_ = ch.Close()
 			return
 		}
-		if ch.Close() == nil {
+		if closeReading(ch, confirms, returns) == nil {
 			b.readAgain(cn, gen)
 		}
 	}()
 	return nil
 }
 
-// closeAside closes ch on a goroutine of its own and closes done once the
-// close has returned, for a caller that must go on with other work meanwhile
-// ([source.retire]).
+// closeReading closes ch, and reads its confirms and returns until the close
+// has returned. What arrives is dropped: whoever closes a channel has already
+// answered for what it was holding.
 //
-// The goroutine is one of [Backend.closers] ([Backend.aside]), so the caller
-// may stop waiting for it. It reports false when the teardown is already
-// waiting for them, and the goroutine is then the caller's to wait for.
-func (b *Backend) closeAside(ch client.Channel, done chan<- struct{}) bool {
-	closeIt := func() {
-		defer close(done)
-		_ = ch.Close()
+// The library hands each one over from the goroutine that reads the
+// connection, and waits five seconds for somebody to take it. The broker can
+// send any number of them before it answers the close, and one that nobody
+// takes holds the close and every other channel of the connection behind it.
+func closeReading(ch client.Channel, confirms <-chan amqp.Confirmation, returns <-chan amqp.Return) error {
+	closed := make(chan error, 1)
+	go func() { closed <- ch.Close() }()
+	for {
+		select {
+		case err := <-closed:
+			return err
+		case _, ok := <-confirms:
+			if !ok {
+				confirms = nil
+			}
+		case _, ok := <-returns:
+			if !ok {
+				returns = nil
+			}
+		}
 	}
-	if b.aside(closeIt) {
-		return true
+}
+
+// readUntilClosed reads a channel's confirms and returns, and drops them, until
+// the library closes both, which it does when the channel or its connection
+// closes.
+func readUntilClosed(confirms <-chan amqp.Confirmation, returns <-chan amqp.Return) {
+	for confirms != nil || returns != nil {
+		select {
+		case _, ok := <-confirms:
+			if !ok {
+				confirms = nil
+			}
+		case _, ok := <-returns:
+			if !ok {
+				returns = nil
+			}
+		}
 	}
-	go closeIt()
-	return false
 }
 
 // aside runs fn on a goroutine of [Backend.closers], for round trips a handle
