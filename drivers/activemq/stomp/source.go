@@ -1085,7 +1085,7 @@ func (s *Source) pump(ctx context.Context, conn *gostomp.Conn, q *overflow, whic
 			// left the channel open; that timer is off ([Backend.dialOne]),
 			// and the library closes the channel with every other terminal
 			// message.
-			if s.reportTerminal(which, conn, m.Err) {
+			if s.reportTerminal(which, conn, withoutQuotes(m.Err)) {
 				return
 			}
 			continue

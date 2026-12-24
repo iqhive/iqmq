@@ -56,6 +56,46 @@ func TestAnErrorFrameAnswersOnlyThePublicationItProvablyIs(t *testing.T) {
 	}
 }
 
+// TestAnErrorFrameIsCutToTheBrokersOwnWords cuts the text of an ERROR frame in
+// both shapes that go-stomp hands one over in: a value for a receipt and a
+// pointer for a subscription. The frame itself is every reader's, so it stays
+// as it was.
+func TestAnErrorFrameIsCutToTheBrokersOwnWords(t *testing.T) {
+	const refused = "AMQ229032 User reader does not have permission='SEND' on address orders"
+	most := strings.Repeat("a", maxSentence)
+	for name, tc := range map[string]struct{ text, want string }{
+		"nothing to cut":           {refused, refused},
+		"a message Artemis quotes": {"AMQ339011 Error sending message CoreMessage[messageID=1, properties=TypedProperties[k=v]]@9", "AMQ339011 Error sending message ..."},
+		"a line Classic quotes":    {"Unable to parser header line [authorization:v]", "Unable to parser header line ..."},
+		"a stack trace":            {"ProtocolException: Unable to parser header line [k:v]\n\tat org.apache.activemq", "ProtocolException: Unable to parser header line ..."},
+		"the longest":              {most, most},
+		"one octet over":           {most + "b", most + " ..."},
+		"a character on the cut":   {most[1:] + "\u00e9", most[1:] + " ..."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := frame.New(frame.ERROR, frame.Message, tc.text, frame.ReceiptId, "iqmq-7")
+			f.Body = []byte(tc.text)
+			e := gostomp.Error{Message: tc.text, Frame: f}
+			value, isValue := errors.AsType[gostomp.Error](withoutQuotes(e))
+			pointer, isPointer := errors.AsType[*gostomp.Error](withoutQuotes(&e))
+			if !isValue || !isPointer {
+				t.Fatalf("the cut errors are a %T and a %T, want go-stomp's own two", withoutQuotes(e), withoutQuotes(&e))
+			}
+			for _, got := range []gostomp.Error{value, *pointer} {
+				if text, body := got.Frame.Header.Get(frame.Message), string(got.Frame.Body); got.Message != tc.want || text != tc.want || body != tc.want {
+					t.Errorf("the error says %q, its frame %q and its body %q, want %q", got.Message, text, body, tc.want)
+				}
+				if id := got.Frame.Header.Get(frame.ReceiptId); id != "iqmq-7" {
+					t.Errorf("the frame names receipt %q, want the one it answers", id)
+				}
+			}
+			if f.Header.Get(frame.Message) != tc.text || string(f.Body) != tc.text {
+				t.Errorf("the frame go-stomp gave every receipt was changed: %v %q", f.Header, f.Body)
+			}
+		})
+	}
+}
+
 // TestAStrayErrorFrameIsNotReadAsTheRefusalItNames: the stray error carries
 // the broker's sentence, and the sentence rules would claim it -- as Forbidden
 // here -- if `stray` did not come first. OpNack matters as much as OpPublish:

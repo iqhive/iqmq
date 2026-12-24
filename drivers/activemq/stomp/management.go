@@ -130,7 +130,7 @@ func (b *Backend) queueAddress(ctx context.Context, addr, queue string) (bound s
 	// sentence. Without one the ERROR frame could arrive before the
 	// subscription exists, and go-stomp would drop it.
 	opts := append(managementOpts("broker", "createQueue", ""), gostomp.SendOpt.Receipt)
-	if err := conn.Send(managementAddress, "", replyQueueArgs(reply), opts...); err != nil {
+	if err := withoutQuotes(conn.Send(managementAddress, "", replyQueueArgs(reply), opts...)); err != nil {
 		if mayHaveMade(err) {
 			b.strand(addr, reply)
 		}
@@ -182,7 +182,7 @@ func (b *Backend) ask(ctx context.Context, conn *gostomp.Conn, reply, queue stri
 		case !ok:
 			return nil, settled(ctx, gostomp.ErrClosedUnexpectedly)
 		case m.Err != nil:
-			return nil, settled(ctx, managementRefusal(m.Err))
+			return nil, settled(ctx, managementRefusal(withoutQuotes(m.Err)))
 		}
 		_ = sub.Unsubscribe()
 		return m, nil

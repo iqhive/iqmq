@@ -564,6 +564,7 @@ func (b *Backend) dialOne(ctx context.Context, addr string, dead func(error)) (*
 		// The library's default is the same number and is not exported, and
 		// [hasRoom] has to know it.
 		gostomp.ConnOpt.WriteChannelCapacity(writeQueue),
+		gostomp.ConnOpt.Logger(noLog{}),
 	}
 	if b.cfg.Login != "" || b.cfg.Passcode != "" {
 		opts = append(opts, gostomp.ConnOpt.Login(b.cfg.Login, b.cfg.Passcode.Reveal()))
@@ -592,7 +593,7 @@ func (b *Backend) dialOne(ctx context.Context, addr string, dead func(error)) (*
 	}
 	if err != nil {
 		_ = netConn.Close()
-		return nil, nil, dialTimedOut(caller, ctx, err)
+		return nil, nil, dialTimedOut(caller, ctx, withoutQuotes(err))
 	}
 	// the product gate, and the one `internal/activemq.CheckProduct`
 	// exists for: a client configured for Classic and pointed at Artemis
@@ -608,6 +609,22 @@ func (b *Backend) dialOne(ctx context.Context, addr string, dead func(error)) (*
 	}
 	return conn, watched, nil
 }
+
+// noLog is go-stomp's logger on every connection this driver dials, and writes
+// nothing, because this library has no log. go-stomp's default writes to the log
+// package's: among other things the whole text of an ERROR frame that ends a
+// subscription, with any message the broker quotes in it ([sentence]). The
+// fetch returns that error.
+type noLog struct{}
+
+func (noLog) Debugf(string, ...any)   {}
+func (noLog) Infof(string, ...any)    {}
+func (noLog) Warningf(string, ...any) {}
+func (noLog) Errorf(string, ...any)   {}
+func (noLog) Debug(string)            {}
+func (noLog) Info(string)             {}
+func (noLog) Warning(string)          {}
+func (noLog) Error(string)            {}
 
 // writeQueue is the capacity of go-stomp's write queue on every connection
 // this driver dials, and writeReserve is how much of it a gated frame (a

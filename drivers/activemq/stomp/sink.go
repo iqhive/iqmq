@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
@@ -376,6 +377,7 @@ func (s *Sink) sent(conn *gostomp.Conn, err error, receipt string, unanswered *a
 		}
 		return nil
 	}
+	err = withoutQuotes(err)
 	// The frame may have left the socket, so the failure's ambiguity is the
 	// rule table's to decide: a receipt that never came and a connection that
 	// died are both ambiguous on this path, and a broker's ERROR frame that is
@@ -388,6 +390,9 @@ func (s *Sink) sent(conn *gostomp.Conn, err error, receipt string, unanswered *a
 	}
 	if stray, ok := strayFrom(err, receipt, unanswered); ok {
 		return s.b.errs.MapNet(mq.OpPublish, s.topic, "", stray, true)
+	}
+	if strings.Contains(err.Error(), "AMQ339011") {
+		err = fmt.Errorf("%w: %w", errSendRefused, err)
 	}
 	mapped := s.b.errs.MapNet(mq.OpPublish, s.topic, "", err, true)
 	if isConnGone(err) && s.b.goneForGood() {
@@ -476,7 +481,7 @@ func isCodecRefusal(msg string) bool {
 		"content-length bytes were read and there was no trailing null byte":
 		return true
 	}
-	return strings.HasPrefix(msg, "Unable to parser header line [")
+	return strings.HasPrefix(msg, unreadableLine)
 }
 
 // needsEnvelope is what `driverkit.Envelope.Needed` cannot answer for this
@@ -669,9 +674,9 @@ func (s *Sink) frameFor(m, wire *mq.Message, o *mq.PublishOptions) (*mq.Message,
 		}
 		// MetadataAdaptive envelopes a header the frame cannot carry
 		// because a broker would act on it: a frame header, a name the
-		// broker reads, or a JMS header whose value ActiveMQ Classic cannot
-		// read. In the envelope it is part of the body, which no broker
-		// reads, and it comes back as it went out.
+		// broker reads, or one whose value ActiveMQ Classic cannot read. In
+		// the envelope it is part of the body, which no broker reads, and it
+		// comes back as it went out.
 		w, werr := s.forced.Wrap(m)
 		if werr != nil {
 			return nil, nil, werr

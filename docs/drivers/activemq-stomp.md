@@ -524,7 +524,12 @@ A refusal the publication can claim takes its code from the sentence. An
 authorisation refusal is `CodeForbidden` on both brokers (Artemis's `AMQ229032`,
 Classic's `User reader is not authorized to write to: queue://denied`), and
 Classic's codec refusing a frame over one of its size limits, such as
-`The maximum frame size was exceeded`, is `CodeMessageTooLarge`.
+`The maximum frame size was exceeded`, is `CodeMessageTooLarge`. Artemis's
+`AMQ339011 Error sending message` stays `CodeUnknown`, because Artemis sends it
+for unrelated reasons and names none. Measured on the pinned image, the answer is
+the same for an account that may not send to an address that exists, for a full
+address whose policy is `FAIL`, and for headers too large to store, so the error
+lists all three.
 
 **The `RECEIPT` frame carries the receipt id and nothing else** — no broker
 message identifier, no offset, no timestamp. So the receipt this driver fills is
@@ -1087,14 +1092,21 @@ of 50984 was refused. Both refusals are "AMQ339011 Error sending message", an
 `Unknown`, definite and not retryable. Every other publication in flight on that
 connection fails with `Unavailable` and is ambiguous, because the `ERROR` frame
 does not name it: measured, 19 small publications beside the refused one, and
-eight of them failed so. **The refusal's error text quotes the whole message**,
-every header value included: Artemis puts the message, with its properties, in
-the `ERROR` frame, and the driver passes the sentence on, so the error for five
-60000-byte headers was 300399 bytes long and a token or credential in a header
-reaches whatever logs the error. The sizes are the deployment's settings, so the
-driver does not check them before sending; keep a persistent message's headers
-well under the journal's buffer, and keep secrets out of headers you publish to
-Artemis over STOMP.
+eight of them failed so. The sizes are the deployment's settings, so the driver
+does not check them before sending; keep a persistent message's headers well
+under the journal's buffer.
+
+**No error quotes a refused message.** Artemis puts all of it in the `ERROR`
+frame, the key and every header value included. The driver cuts the frame's text
+where the message starts, and at 1024 octets in any case, so none of it reaches
+the publication's error, the errors of the others in flight, the error of a
+dead-letter copy, Health or a hook. The cut text ends in "...". Up to v1.1.6 the
+error for five 60000-byte headers held all of them in 300399 bytes, so a token in
+a header reached whatever logged the error. None of the pinned Classic's refusals
+was found to quote a message, and the same cut applies to them. One quotes the
+value of a header, an `amq-msg-type` it cannot read, and up to v1.1.6 the value
+was in the error of every publication in flight on the connection. The driver
+refuses such a header before any I/O (see [Reserved names](#reserved-names)).
 
 **The limits, and why none is advertised:**
 
@@ -1122,13 +1134,26 @@ carried as one of yours:
 | `JMS_AMQP_NATIVE` | tells Classic the body is an encoded AMQP 1.0 message: a plain body with it failed every AMQP 1.0 consumer of the subscription. On a delivery it marks an AMQP 1.0 publication, whose payload the driver reads out (see [A Classic delivery of an AMQP 1.0 publication](#a-classic-delivery-of-an-amqp-10-publication)) | nothing: it is Classic's |
 
 **Some JMS headers are held to the values Classic can read.** Classic sets the
-JMS field a SEND frame header is named after, and answers a value it cannot
-parse with an `ERROR` frame that closes the connection, taking every
-publication in flight on it. So on Classic, `JMSPriority`, `JMSXGroupSeq` and
-`JMSDeliveryMode` carry a whole number Java's `Integer.valueOf` reads, and
-`JMSTimestamp` one `Long.valueOf` reads. Measured on Classic 6.2.0:
-`JMSPriority` carried `0`, `9`, `10`, `-1` and `+7` and closed the connection
-on `high`, ` 7`, `7.5` and `2147483648`.
+JMS field a SEND frame header is named after, and closes the connection on a
+value it cannot parse, taking every publication in flight on it. So on Classic,
+`JMSPriority`, `JMSXGroupSeq` and `JMSDeliveryMode` carry a whole number Java's
+`Integer.valueOf` reads, and `JMSTimestamp` one `Long.valueOf` reads. Measured
+on Classic 6.2.0: `JMSPriority` carried `0`, `9`, `10`, `-1` and `+7` and closed
+the connection on `high`, ` 7`, `7.5` and `2147483648`.
+
+`amq-msg-type` carries `text` or `bytes` on Classic, in any case. It says which
+JMS message Classic makes of the frame. Classic answers any other value with an
+`ERROR` frame, `Unsupported message type 'map'` for `map`, and go-stomp closes
+the connection on one. Measured, an empty value, ` text`, `object` and `stream`
+were refused too.
+
+Set `text` only on a body that is valid UTF-8; the driver does not check it.
+Classic replaces each part of a body it cannot decode with U+FFFD, three bytes,
+and sends the result with the publication's `content-length`. Where the length
+has changed, go-stomp cannot read the frame and ends the connection. Measured on
+Classic 6.2.0 with the body `a\xffz`, a consumer received what was ahead of that
+message and nothing behind it, because every new connection ended there too. An
+AMQP 1.0 consumer of the queue took it out.
 
 `JMSReplyTo` carries a destination Classic can read. Classic strips a
 `queue://`, `topic://`, `temp-queue://` or `temp-topic://` prefix and fails on
@@ -1683,6 +1708,12 @@ images.
   and the partition was dropped without a word.
 - **`Backend.Native()` is the `*gostomp.Conn`**, which is the escape hatch. A
   caller that reaches for it owns what it does with it.
+- **go-stomp logs nothing on a connection this driver dials.** Its default is
+  Go's `log` package, where it wrote the whole text of an `ERROR` frame that
+  ended a subscription, up to v1.1.6. A connection you pass to `OpenWithClient`
+  keeps the logger you built it with. If you subscribe on it yourself, give it a
+  `ConnOpt.Logger` that drops that text, which can quote a message this driver
+  published.
 - **Two scenarios must not share a topic on Artemis**, because the derived queue
   name is `<topic>.<subscription>` and an Artemis queue name is unique across the
   whole broker. The harness's topic names carry a nonce for that reason.

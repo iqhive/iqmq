@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	gostomp "github.com/go-stomp/stomp/v3"
+	"github.com/go-stomp/stomp/v3/frame"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
@@ -116,7 +117,8 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		// message whose record is over the journal's buffer is refused too.
 		// Measured, both are refused as "AMQ339011 Error sending message",
 		// which names no cause and which Artemis also sends for a missing
-		// permission ([errManagementRefused]), so it is no size code.
+		// permission and for a full address, so it is no size code and no
+		// other one ([errSendRefused]).
 		// Whether a codec refusal is this publication's at all is [answers]'s
 		// question, not this rule's.
 		{Match: driverkit.MatchContains(
@@ -338,7 +340,9 @@ func isConnGone(err error) bool {
 		strings.Contains(s, "connection reset by peer") ||
 		strings.Contains(s, "broken pipe") ||
 		strings.Contains(s, "read timeout") ||
-		strings.Contains(s, "EOF")
+		// A word of its own at the end, as [io.EOF] and what wraps it end. A
+		// broker's sentence names destinations, and "GEOFENCES" is one.
+		s == "EOF" || strings.HasSuffix(s, " EOF")
 }
 
 // isUnsubscribeTimeout reports whether err says a subscription's UNSUBSCRIBE was
@@ -393,6 +397,9 @@ func (e *PartialBatchError) Unwrap() []error { return []error{mq.ErrPartial, e.E
 // leave an operator with "Unavailable" and nothing else. That is exactly the
 // answer a publication gets when an ERROR frame that does not name it closes
 // its connection, so such an error carries one.
+//
+// Both fields hold the broker's own words and end in "..." where something was
+// cut: a message the broker quotes, or what is past the first 1024 octets.
 type ErrorFrameError struct {
 	// Message is the ERROR frame's `message` header.
 	Message string
@@ -406,6 +413,72 @@ func (e *ErrorFrameError) Error() string {
 		return "iqmq/activemq/stomp: the broker sent an ERROR frame: " + e.Message
 	}
 	return "iqmq/activemq/stomp: the broker sent an ERROR frame: " + e.Message + ": " + e.Body
+}
+
+// maxSentence is how many octets of a broker's text an error quotes. The longest
+// refusals name a user, an address and a queue, each of 255 octets at most.
+const maxSentence = 1024
+
+// unreadableLine is how ActiveMQ Classic's codec begins its refusal of a header
+// line it cannot read. The line follows, in brackets.
+const unreadableLine = "Unable to parser header line"
+
+// sentence is the part of a broker's text that is its own: what comes before a
+// message that it quotes, up to maxSentence octets.
+//
+// Artemis answers a SEND it cannot store, or will not take from the account,
+// with "AMQ339011 Error sending message CoreMessage[...]", which goes on with
+// the message's key and the name and value of every header. Measured, five
+// headers of 60,000 octets made an error of 300,519. An error of this library
+// holds no header value and no key, because it is made to be logged.
+//
+// No refusal of the pinned Classic was found to quote a message. One quotes the
+// value of a header, "Unsupported message type 'x'" for `amq-msg-type: x`, and
+// the shared mapping (internal/activemq/protocol) refuses a value Classic
+// cannot read before any I/O. Its codec's for an unreadable header line can
+// quote the line, from the source.
+func sentence(text string) string {
+	own, _, _ := strings.Cut(text, "CoreMessage[")
+	if i := strings.Index(own, unreadableLine); i >= 0 {
+		own = own[:i+len(unreadableLine)]
+	}
+	if len(own) > maxSentence {
+		// Without the character the cut may have split.
+		own = strings.ToValidUTF8(own[:maxSentence], "")
+	}
+	if len(own) == len(text) {
+		return text
+	}
+	return strings.TrimSpace(own) + " ..."
+}
+
+// withoutQuotes is err with the broker's text cut to its own words
+// ([sentence]), when err is go-stomp's for an ERROR frame, and err otherwise.
+//
+// Every go-stomp error that can be one comes through here before anything
+// reads it: the rules above match on the text, so a header value of "EOF" or
+// "does not have permission" decided what a refusal meant. go-stomp hands one
+// frame to every receipt and subscription it ends, so the frame is copied.
+func withoutQuotes(err error) error {
+	if e, ok := errors.AsType[gostomp.Error](err); ok && e.Frame != nil {
+		return ownWords(e)
+	}
+	if e, ok := errors.AsType[*gostomp.Error](err); ok && e.Frame != nil {
+		own := ownWords(*e)
+		return &own
+	}
+	return err
+}
+
+// ownWords is e with its text, and a copy of its frame, cut to the broker's own
+// words.
+func ownWords(e gostomp.Error) gostomp.Error {
+	f := &frame.Frame{Command: e.Frame.Command, Header: e.Frame.Header.Clone(), Body: []byte(sentence(string(e.Frame.Body)))}
+	f.Header.Del(frame.ContentLength)
+	if text, ok := f.Header.Contains(frame.Message); ok {
+		f.Header.Set(frame.Message, sentence(text))
+	}
+	return gostomp.Error{Message: sentence(e.Message), Frame: f}
 }
 
 // strayErrorFrame is an ERROR frame that reached a publication's receipt wait
@@ -538,6 +611,14 @@ var (
 	// retry attaches to the same queue.
 	errForeignQueue = errcode.New(errcode.Conflict,
 		"iqmq/activemq/stomp: the subscription's queue is bound to another address; Artemis attaches a STOMP consumer to a queue by its name alone, and an Artemis queue name is unique across the whole broker, so a queue of this name on another address belongs to another topic or application; nothing from it was handed out or acknowledged")
+	// errSendRefused is Artemis's "AMQ339011 Error sending message", its answer
+	// to a SEND for unrelated reasons. Measured on the pinned image, the frame is
+	// the same but for the message it quotes, whether the account may not send
+	// to an address that exists, the address is full, or the headers are too
+	// large to store. A caller has to do something different about each, so the
+	// code stays Unknown and the text lists them.
+	errSendRefused = errcode.New(errcode.Unknown,
+		"iqmq/activemq/stomp: Artemis refused the message and names no cause; the measured ones are an account that may not send to the address, a full address whose policy is FAIL, and headers too large for the broker to store")
 	// errManagementRefused, errQueueQuestionFailed, errNoQueueAnswer and
 	// errBadQueueAnswer are the question Config.VerifyQueueAddress asks going
 	// wrong ([Backend.queueAddress]).

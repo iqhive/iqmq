@@ -640,8 +640,8 @@ var (
 	ErrReservedHeader = errcode.New(errcode.InvalidArgument,
 		"iqmq/activemq: the header key is under the reserved \"x-iqmq-\" prefix, which these drivers use for the slots neither protocol has")
 	// ErrProtocolHeader is a header whose name collides with a STOMP frame
-	// header or with one of the broker's own, or a JMS header field whose
-	// value ActiveMQ Classic cannot read ([classicJMSValue]).
+	// header or with one of the broker's own, or one whose value ActiveMQ
+	// Classic parses and cannot read ([classicJMSValue]).
 	//
 	// It is refused rather than shadowed because both directions of the
 	// shadow are silent: a caller's `expires` header would become the
@@ -650,7 +650,7 @@ var (
 	// reads it, so the STOMP driver envelopes such a message under
 	// MetadataAdaptive.
 	ErrProtocolHeader = errcode.New(errcode.InvalidArgument,
-		"iqmq/activemq: the header is a STOMP frame header, a name the broker acts on, or a JMS header whose value ActiveMQ Classic cannot read; set the message field or publish option it stands for, or carry it in the envelope with MetadataPortableEnvelope or MetadataAdaptive")
+		"iqmq/activemq: the header is a STOMP frame header, a name the broker acts on, or one whose value ActiveMQ Classic cannot read; set the message field or publish option it stands for, or carry it in the envelope with MetadataPortableEnvelope or MetadataAdaptive")
 	// ErrTextOnly is a header value or a key that is not valid UTF-8, over a
 	// protocol whose every value is text.
 	ErrTextOnly = errcode.New(errcode.Unsupported,
@@ -921,19 +921,27 @@ var artemisAnnotations = map[string]struct{}{
 const artemisJMSAnnotations = "x-opt-jms-"
 
 // classicJMSValue holds the JMS header fields ActiveMQ Classic sets from a
-// STOMP frame header of the same name to the values it can read.
+// STOMP frame header of the same name, and `amq-msg-type`, to the values it can
+// read.
 //
-// Classic parses each with Java's Integer.valueOf, Long.valueOf or its
-// destination parser, and answers a value that fails with an ERROR frame and
-// the end of the connection, taking every publication in flight on it.
-// Measured on Classic 6.2.0: `JMSPriority` carried `0`, `9`, `10`, `-1` and
-// `+7` and closed the connection on `high`, ` 7`, `7.5` and `2147483648`;
+// Classic parses each field with Java's Integer.valueOf, Long.valueOf or its
+// destination parser, and closes the connection on a value that fails, taking
+// every publication in flight on it. Measured on Classic 6.2.0: `JMSPriority`
+// carried `0`, `9`, `10`, `-1` and `+7` and closed the connection on `high`,
+// ` 7`, `7.5` and `2147483648`;
 // `JMSXGroupSeq` carried `-1` and closed it on `abc`, `1.5` and `2147483648`;
 // `JMSTimestamp` closed it on `abc` and `9223372036854775808`; `JMSDeliveryMode`
 // on `abc` and `true`; and `JMSReplyTo` on every value [classicDestination]
 // refuses. Artemis carries every one of these as an ordinary property, so the
 // rule is Classic's. A `JMSDeliveryMode` Classic can read but other than 2,
 // PERSISTENT, is the sink's to refuse, on a durable confirmation only.
+//
+// `amq-msg-type` says which JMS message Classic makes of the frame, `text` or
+// `bytes`. It answers any other value with an ERROR frame that quotes it,
+// "Unsupported message type 'x'", and go-stomp closes the connection on one. So
+// up to v1.1.6 every publication in flight on it failed as well, with another
+// caller's header value in its error. Measured on Classic 6.2.0: `TEXT` and
+// `Bytes` were read, and an empty value, ` text`, `map` and `object` were not.
 //
 // The grammar is narrower than Java's where that is simpler (no non-ASCII
 // digits, no destination options), which costs a refusal and never a
@@ -944,6 +952,13 @@ var classicJMSValue = map[string]func(string) bool{
 	"JMSTimestamp":    javaLong,
 	"JMSDeliveryMode": javaInt,
 	"JMSReplyTo":      classicDestination,
+	"amq-msg-type":    classicMessageType,
+}
+
+// classicMessageType reports whether ActiveMQ Classic makes a JMS message of a
+// frame whose `amq-msg-type` is v.
+func classicMessageType(v string) bool {
+	return strings.EqualFold(v, "text") || strings.EqualFold(v, "bytes")
 }
 
 // javaInt reports whether Java's Integer.valueOf reads v.
@@ -1049,8 +1064,8 @@ func ReservedProperty(key string) bool {
 //
 // It is the STOMP arm's whole list: [ReservedProperty], which the AMQP 1.0 arm
 // shares, the properties only this arm reserves ([stompProperties] and
-// Artemis's `_AMQ_` prefix), and STOMP's own frame headers. A JMS header whose
-// value Classic cannot read is refused on publication as well, by value
+// Artemis's `_AMQ_` prefix), and STOMP's own frame headers. A header whose value
+// Classic parses and cannot read is refused on publication as well, by value
 // ([classicJMSValue]); it is not on this list, so a delivery's is handed back.
 func ReservedFrameHeader(key string) bool {
 	if ReservedProperty(key) || hasPrefix(key, artemisPrefix) {

@@ -174,6 +174,8 @@ func TestAnErrorFrameForAnotherFrameLeavesThePublicationAmbiguous(t *testing.T) 
 	}{
 		{activemq.Artemis, "AMQ229032 User reader does not have permission='CREATE_ADDRESS' on address denied"},
 		{activemq.Classic, "User reader is not authorized to write to: queue://denied"},
+		// A name with "EOF" in it, which is not the connection's end.
+		{activemq.Artemis, "AMQ229032 User reader does not have permission='CREATE_ADDRESS' on address GEOFENCES"},
 	} {
 		t.Run(tc.broker.String(), func(t *testing.T) {
 			t.Parallel()

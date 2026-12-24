@@ -498,13 +498,16 @@ func TestReservedFrameHeader(t *testing.T) {
 //     consumer a message with `JMSXGroupSeq: abc` was delivered to.
 //
 // The values after them are refused over STOMP on Classic only: its JMS
-// setters close the connection on a value they cannot read. The names after
-// those are carried as they were before, on the arm the case names: over STOMP
-// `JMSType`, `JMSCorrelationID`, `JMSReplyTo`, `JMSTimestamp` and a valid
-// `JMSPriority` or `JMSXGroupSeq` set the JMS field they are named after; over
-// AMQP 1.0 none of the carried ones changed anything on either product; and
-// Classic does not apply `transformation` to a frame with a `content-length`,
-// which every SEND has.
+// setters close the connection on a value they cannot read, and it answers an
+// `amq-msg-type` other than `text` or `bytes`, which went out up to v1.1.6, with
+// an ERROR frame that quotes the value to every publication in flight. The
+// names after those are carried as they were before, on the arm the case names:
+// over STOMP `JMSType`, `JMSCorrelationID`, `JMSReplyTo`, `JMSTimestamp` and a
+// valid `JMSPriority` or `JMSXGroupSeq` set the JMS field they are named after,
+// and a valid `amq-msg-type` picks the JMS message Classic makes of the frame;
+// over AMQP 1.0 none of the carried ones changed anything on either product;
+// and Classic does not apply `transformation` to a frame with a
+// `content-length`, which every SEND has.
 func TestTheNamesTheBrokersActOnAreNotCarried(t *testing.T) {
 	both := []string{
 		"AMQ_SCHEDULED_REPEAT", "AMQ_SCHEDULED_PERIOD", "AMQ_SCHEDULED_CRON", "scheduledJobId",
@@ -533,6 +536,9 @@ func TestTheNamesTheBrokersActOnAreNotCarried(t *testing.T) {
 		{"JMSReplyTo", ""},
 		{"JMSReplyTo", "queue://"},
 		{"JMSReplyTo", "a,queue://"},
+		{"amq-msg-type", "map"},
+		{"amq-msg-type", " text"},
+		{"amq-msg-type", ""},
 	}
 	// Carried on both arms, as before.
 	carriedValues := []kv{
@@ -562,6 +568,8 @@ func TestTheNamesTheBrokersActOnAreNotCarried(t *testing.T) {
 			{"JMSXGroupSeq", "-1"},
 			{"JMSDeliveryMode", "1"},
 			{"JMSDeliveryMode", "2"},
+			{"amq-msg-type", "text"},
+			{"amq-msg-type", "Bytes"},
 		}, carriedValues),
 		AMQP10: slices.Concat([]kv{
 			{"destination-type", "ANYCAST"},

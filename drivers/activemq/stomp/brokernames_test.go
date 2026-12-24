@@ -17,7 +17,8 @@ import (
 
 // brokerReadHeaders are a caller's headers under names, or with values, a
 // broker acts on when they arrive on a SEND frame, with what each did when it
-// was carried as an ordinary header up to v1.1.3. Measured through this driver
+// was carried as an ordinary header, up to v1.1.3 or, for amq-msg-type, up to
+// v1.1.6. Measured through this driver
 // under MetadataNativeStrict against apache/activemq-classic:6.2.0 with its
 // scheduler on and apache/activemq-artemis:2.44.0-alpine
 // (TestBrokerReadHeadersOnABroker).
@@ -45,6 +46,7 @@ var brokerReadHeaders = []struct {
 	{"JMSReplyTo", "", [2]string{}, "v1.1.4", true, "Classic closed the connection"},
 	{"JMSReplyTo", "queue://a,topic://", [2]string{}, "v1.1.4", true, "Classic closed the connection"},
 	{"JMSDeliveryMode", "true", [2]string{}, "v1.1.4", true, "Classic closed the connection"},
+	{"amq-msg-type", "map", [2]string{}, "v1.1.7", true, "Classic answered with an ERROR frame, and its value reached the errors of others"},
 	{"JMSXDeliveryCount", "5", [2]string{}, "v1.1.4", false, "Classic delivered it as attempt 5, redelivered, on its first delivery"},
 	{"JMSRedelivered", "true", [2]string{}, "v1.1.4", false, "Classic delivered it as attempt 2, redelivered, on its first delivery"},
 	{"JMSXGroupID", "g", [2]string{}, "", false, "both read it as the message group"},
@@ -56,9 +58,10 @@ var brokerReadHeaders = []struct {
 // Measured on both pinned images: `JMSType`, `JMSCorrelationID`,
 // `JMSReplyTo` and `JMSTimestamp` set the JMS type, correlation ID, reply-to
 // and creation time; Classic set the priority from `JMSPriority: 7`, ended a
-// message group on `JMSXGroupSeq: -1` and published `JMSDeliveryMode: 1`
+// message group on `JMSXGroupSeq: -1`, published `JMSDeliveryMode: 1`
 // non-persistently, which on a sink that does not promise durability is what
-// a caller sets it for; and the rest were carried or taken without effect.
+// a caller sets it for, and made a JMS text message of `amq-msg-type: text`;
+// and the rest were carried or taken without effect.
 var jmsHeadersAsBefore = [][2]string{
 	{"JMSType", "OrderCreated"},
 	{"JMSCorrelationID", "c-1"},
@@ -70,6 +73,7 @@ var jmsHeadersAsBefore = [][2]string{
 	{"JMSTimestamp", "1"},
 	{"JMSXUserID", "producer"},
 	{"JMS_vendor", "v"},
+	{"amq-msg-type", "text"},
 }
 
 // TestANameTheBrokerReadsIsNotCarried publishes each of brokerReadHeaders in
@@ -357,6 +361,10 @@ func TestBrokerReadHeadersOnABroker(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 			defer cancel()
 			for i, h := range brokerReadHeaders {
+				if v, old := rootModuleBefore(t, h.since); h.since != "" && old {
+					t.Logf("%s is left out: this build uses root module %s, whose shared mapping carries it", h.name, v)
+					continue
+				}
 				for _, mode := range []mq.MetadataMode{mq.MetadataNativeStrict, mq.MetadataAdaptive} {
 					c := cfg
 					c.Metadata = mode

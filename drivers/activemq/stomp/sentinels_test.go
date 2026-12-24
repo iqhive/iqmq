@@ -124,7 +124,9 @@ func TestConnectionDeathIsNotABrokersSentence(t *testing.T) {
 		"go-stomp's synthetic sentence": {err: errors.New("connection closed"), want: true},
 		"a socket that went":            {err: errors.New("use of closed network connection"), want: true},
 		"a peer that reset":             {err: errors.New("connection reset by peer"), want: true},
-		"an EOF":                        {err: errors.New("unexpected EOF"), want: true},
+		"an EOF":                        {err: errors.New("EOF"), want: true},
+		"an EOF inside a frame":         {err: errors.New("unexpected EOF"), want: true},
+		"a name with EOF in it":         {err: errors.New("AMQ229032 User reader does not have permission='SEND' on address GEOFENCES"), want: false},
 		"go-stomp's unexpected close":   {err: gostompClosedUnexpectedly(), want: true},
 	} {
 		t.Run(name, func(t *testing.T) {
