@@ -166,7 +166,9 @@ client the driver dials now reads under the longer of `Block` and
 `DurableTimeout`, plus `DialTimeout`. A go-redis client handed to
 `OpenWithClient` keeps its own `ReadTimeout`, and the driver fits
 `DurableTimeout` inside it as it fits `Block`: a default one is shortened, and
-one you set that does not fit is refused when the backend opens.
+one you set that does not fit is refused when the backend opens. On a client
+built without a `ReadTimeout` neither is shortened or refused, and the driver's
+commands get a timeout that fits both ([goredis](goredis.md#config-dsn)).
 
 **A command whose dial connected nowhere was never written**, so its failure
 is definite and retryable: a publication may be repeated, and a settlement
@@ -272,7 +274,9 @@ entries, and cannot expire one message out of the middle.
   side something keeps open, such as a proxy or a load balancer. `Fetch`
   returns a retryable `Unavailable`, `Health` goes `Degraded`, and the next
   `Fetch` reads on another connection. On go-redis the client's `ReadTimeout`
-  ends the read and the failure is reported the same way. Until then, from a
+  ends the read (on a client you built without one, the timeout the driver
+  gives [its own commands](goredis.md#config-dsn)) and the failure is reported
+  the same way. Until then, from a
   second after the block, the source's sweep claims nothing, so expired
   messages go to the consumers that are fetching. Earlier versions waited for
   the answer for good on rueidis when the `Fetch` had no deadline, with

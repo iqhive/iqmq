@@ -65,11 +65,24 @@ func (m *movedMaster) Do(ctx context.Context, c streams.Cmd) (streams.Value, err
 	return m.verbRecorder.Do(ctx, c)
 }
 
-// movedCluster is a go-redis cluster client over two in-memory masters, with
-// UniversalOptions' own settings, whose every slot is on the first until move
-// is called and on the second after it. It returns the backend over that
-// client, move, and the second master.
-func movedCluster(t *testing.T) (*rd.Backend, func(), *verbRecorder) {
+// movedCluster is a backend over a [movedClusterClient]. It returns the
+// client's move and second master too.
+func movedCluster(t *testing.T, tweak ...func(*redis.ClusterOptions)) (*rd.Backend, func(), *verbRecorder) {
+	t.Helper()
+	client, move, old, next := movedClusterClient(t, tweak...)
+	b, err := goredis.BackendWithClient(context.Background(), client, driverkit.ClientOwned, baseConfig(old.Server))
+	if err != nil {
+		t.Fatalf("BackendWithClient: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	return b, move, next
+}
+
+// movedClusterClient is a go-redis cluster client over two in-memory masters,
+// with UniversalOptions' own settings but for tweak's, whose every slot is on
+// the first until move is called and on the second after it. It returns move
+// and the two masters with it.
+func movedClusterClient(t *testing.T, tweak ...func(*redis.ClusterOptions)) (client *redis.ClusterClient, move func(), old *movedMaster, next *verbRecorder) {
 	t.Helper()
 	serve := func(cmder streams.Commander) string {
 		srv, err := respsrv.Serve(cmder, respsrv.Options{Version: "7.4.2"})
@@ -79,9 +92,9 @@ func movedCluster(t *testing.T) (*rd.Backend, func(), *verbRecorder) {
 		t.Cleanup(func() { _ = srv.Close() })
 		return srv.Addr()
 	}
-	next := &verbRecorder{Server: fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})}
+	next = &verbRecorder{Server: fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})}
 	nextAddr := serve(next)
-	old := &movedMaster{verbRecorder: &verbRecorder{Server: fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})}, to: nextAddr}
+	old = &movedMaster{verbRecorder: &verbRecorder{Server: fakestreams.New(fakestreams.Options{AOF: true, Version: "7.4.2"})}, to: nextAddr}
 	oldAddr := serve(old)
 	var owner atomic.Value
 	owner.Store(oldAddr)
@@ -90,16 +103,16 @@ func movedCluster(t *testing.T) (*rd.Backend, func(), *verbRecorder) {
 		addr, _ := owner.Load().(string)
 		return []redis.ClusterSlot{{Start: 0, End: 16383, Nodes: []redis.ClusterNode{{Addr: addr}}}}, nil
 	}
-	b, err := goredis.BackendWithClient(context.Background(), redis.NewClusterClient(opt), driverkit.ClientOwned, baseConfig(old.Server))
-	if err != nil {
-		t.Fatalf("BackendWithClient: %v", err)
+	for _, f := range tweak {
+		f(opt)
 	}
-	t.Cleanup(func() { _ = b.Close() })
-	move := func() {
+	client = redis.NewClusterClient(opt)
+	t.Cleanup(func() { _ = client.Close() })
+	move = func() {
 		owner.Store(nextAddr)
 		old.moved.Store(true)
 	}
-	return b, move, next
+	return client, move, old, next
 }
 
 // TestAPinnedPublicationFindsTheNewMasterAfterASlotMoves is a durable

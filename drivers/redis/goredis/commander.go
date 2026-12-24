@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	redis "github.com/redis/go-redis/v9"
 
@@ -41,6 +42,10 @@ type commander struct {
 	// driver that always closed would tear down a client the application
 	// still uses, and one that never closed would leak the one it dialled.
 	own bool
+	// bound is the read and the write timeout of the driver's commands on a
+	// client lent without a read timeout, and zero on any other client, whose
+	// own timeouts they have (see [bounded]).
+	bound time.Duration
 }
 
 var (
@@ -66,6 +71,11 @@ var (
 // A *redis.Ring is refused here as [BackendWithClient] refuses it, so that a
 // commander handed to `drivers/redis.BackendWithCommander` is not a way round
 // that refusal.
+//
+// A client without a read timeout (ReadTimeout -1 or -2) is used as it is, and
+// a command whose connection goes silent then waits for good: this constructor
+// is given no Config to take a timeout from. [BackendWithClient] is, and gives
+// the driver's commands one.
 func NewCommander(client redis.UniversalClient) (streams.Commander, error) {
 	if client == nil {
 		return nil, errNilClient
@@ -152,7 +162,7 @@ func (c *commander) Nodes(ctx context.Context) ([]streams.Commander, error) {
 	// ForEachMaster calls fn on every master concurrently.
 	err := cl.ForEachMaster(ctx, func(_ context.Context, node *redis.Client) error {
 		mu.Lock()
-		out = append(out, &commander{client: node})
+		out = append(out, &commander{client: node, bound: c.bound})
 		mu.Unlock()
 		return nil
 	})
@@ -243,11 +253,108 @@ type noRetry struct{ *redis.Cmd }
 // NoRetry is the answer every go-redis retry loop asks for.
 func (noRetry) NoRetry() bool { return true }
 
+// sender is what the driver sends its commands through: a go-redis client, or
+// a connection of one.
+type sender interface {
+	Process(ctx context.Context, cmd redis.Cmder) error
+	Pipeline() redis.Pipeliner
+}
+
+// sender is the commander's client as the driver's commands go through it.
+func (c *commander) sender() sender {
+	if cl, ok := c.client.(*redis.Client); ok {
+		return c.on(cl)
+	}
+	return c.client
+}
+
+// on is client, which is the commander's own or a node's of its cluster, as
+// the driver's commands go through it.
+func (c *commander) on(client *redis.Client) sender {
+	if c.bound <= 0 {
+		return client
+	}
+	return bounded(client, c.bound)
+}
+
+// bounded is client with bound for its read and its write timeout, over its
+// own connections and with its own hooks. It is for the driver's commands on a
+// client lent without a read timeout (ReadTimeout -1 or -2).
+//
+// go-redis puts a client's timeouts on each of its commands, one the driver
+// builds cannot carry its own (see [UniversalOptions]), and go-redis does not
+// watch a context while it reads. So nothing ended a read whose connection had
+// gone silent: its Fetch was parked for good with Health Ready, and neither a
+// cancelled Run nor a Close could end it.
+//
+// WithTimeout makes a second client over the pools of the first and leaves the
+// first as it was, but without the first one's hooks, which are a caller's
+// tracing, say. A Conn has them, so the commands go through one whose last
+// hook hands them to the second client. That Conn is never asked for a
+// connection, so there is nothing of it to close. Both are made for each
+// command, so that a hook added to client later sees the commands sent after
+// it. That costs a command one to two microseconds and 2 KB.
+//
+// A cluster client has no WithTimeout, so its commands go to the client of the
+// key's master (see [commander.byNode]). One that meets a redirect there is
+// sent again through the cluster client, which follows it, and that attempt
+// has no bound: go-redis names no node to a caller but by the slot map, which
+// does not show one a slot is still moving to.
+func bounded(client *redis.Client, bound time.Duration) sender {
+	conn := client.Conn()
+	conn.AddHook(handOver{to: client.WithTimeout(bound)})
+	return conn
+}
+
+// handOver is a go-redis hook that ends the chain it is last in by sending the
+// command through another client.
+type handOver struct{ to *redis.Client }
+
+// DialHook leaves dialling as it is: to's pool does it.
+func (handOver) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+// ProcessHook sends one command.
+func (h handOver) ProcessHook(redis.ProcessHook) redis.ProcessHook { return h.to.Process }
+
+// ProcessPipelineHook sends a pipeline.
+func (h handOver) ProcessPipelineHook(redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		pipe := h.to.Pipeline()
+		if err := pipe.BatchProcess(ctx, cmds...); err != nil {
+			return err
+		}
+		_, err := pipe.Exec(ctx)
+		return err
+	}
+}
+
 // Do sends one command.
 func (c *commander) Do(ctx context.Context, cmd streams.Cmd) (streams.Value, error) {
 	if !cmd.Valid() {
 		return streams.Nil(), errBadCommand
 	}
+	read := replicaReads(c.client) != nil && replicaRead(cmd)
+	if cl := c.byNode(read); cl != nil {
+		node, err := cl.MasterForKey(ctx, cmdKey(cmd))
+		if err != nil {
+			return streams.Nil(), err
+		}
+		v, err := process(ctx, c.on(node), cmd)
+		if !isRedirect(err) {
+			return v, err
+		}
+		if read {
+			cl.ReloadState(ctx) // as DoPinned does
+			return v, err
+		}
+		// The node did not run it. The cluster client follows the redirect.
+	}
+	v, err := process(ctx, c.sender(), cmd)
+	return v, c.unfollowed(err)
+}
+
+// process sends cmd through to.
+func process(ctx context.Context, to sender, cmd streams.Cmd) (streams.Value, error) {
 	built, err := build(ctx, cmd)
 	if err != nil {
 		return streams.Nil(), err
@@ -258,21 +365,8 @@ func (c *commander) Do(ctx context.Context, cmd streams.Cmd) (streams.Value, err
 	// was given and returns the same value, and reading it from the command
 	// is what keeps the null reply ([redis.Nil]) on the one path that turns
 	// it into a value.
-	if cl := replicaReads(c.client); cl != nil && replicaRead(cmd) {
-		node, err := cl.MasterForKey(ctx, cmdKey(cmd))
-		if err != nil {
-			return streams.Nil(), err
-		}
-		_ = node.Process(ctx, noRetry{built})
-		v, err := convert(built.Result())
-		if isRedirect(err) {
-			cl.ReloadState(ctx) // as DoPinned does
-		}
-		return v, err
-	}
-	_ = c.client.Process(ctx, noRetry{built})
-	v, err := convert(built.Result())
-	return v, c.unfollowed(err)
+	_ = to.Process(ctx, noRetry{built})
+	return convert(built.Result())
 }
 
 // unfollowed is err as the driver reports it, with a redirect a single-node
@@ -338,18 +432,59 @@ func (c *commander) DoMulti(ctx context.Context, cmds []streams.Cmd) ([]streams.
 	if len(cmds) == 0 {
 		return nil, nil
 	}
-	if cl := replicaReads(c.client); cl != nil && allReplicaReads(cmds) {
+	if cl := c.byNode(replicaReads(c.client) != nil && allReplicaReads(cmds)); cl != nil {
 		node, err := cl.MasterForKey(ctx, firstKey(cmds))
 		if err != nil {
 			return nil, err
 		}
-		out, err := execPipeline(ctx, node.Pipeline(), cmds)
+		out, err := execPipeline(ctx, c.on(node).Pipeline(), cmds)
 		if redirected(out, err) {
-			cl.ReloadState(ctx) // as DoPinned does
+			follow(ctx, cl, cmds, out)
 		}
 		return out, err
 	}
-	return c.unfollowedAll(execPipeline(ctx, c.client.Pipeline(), cmds))
+	return c.unfollowedAll(execPipeline(ctx, c.sender().Pipeline(), cmds))
+}
+
+// follow sends the commands of a pipeline that a node answered with a redirect
+// again, through the cluster client, which follows one, and puts their results
+// in out. The node ran none of them, and no other command is sent twice. Those
+// the cluster client would send to a replica fail as retryable instead, and
+// the slot map is reloaded, as DoPinned does.
+func follow(ctx context.Context, cl *redis.ClusterClient, cmds []streams.Cmd, out []streams.Result) {
+	var (
+		again []streams.Cmd
+		at    []int
+	)
+	for i, res := range out {
+		if isRedirect(res.Err) {
+			again = append(again, cmds[i])
+			at = append(at, i)
+		}
+	}
+	if replicaReads(cl) != nil && allReplicaReads(again) {
+		cl.ReloadState(ctx)
+		return
+	}
+	res, err := execPipeline(ctx, cl.Pipeline(), again)
+	for i, n := range at {
+		if err != nil {
+			out[n] = streams.Result{Err: err}
+			continue
+		}
+		out[n] = res[i]
+	}
+}
+
+// byNode is the cluster client whose key's master a call goes to directly, or
+// nil when the call goes through the commander's client. It goes to the master
+// when it reads what a replica may not have yet (read, see [replicaReads]) and
+// when the cluster client has no read timeout (see [bounded]).
+func (c *commander) byNode(read bool) *redis.ClusterClient {
+	if cl, ok := c.client.(*redis.ClusterClient); ok && (read || c.bound > 0) {
+		return cl
+	}
+	return nil
 }
 
 // replicaReads is client as a cluster client that sends read-only commands
@@ -372,10 +507,13 @@ func (c *commander) DoMulti(ctx context.Context, cmds []streams.Cmd) ([]streams.
 // master already and follows MOVED and ASK: the first version of this sent
 // those to the master's own client too, and on a cluster resharding a topic's
 // slot every publication and settlement for it failed with ASK, and with MOVED
-// after, until the client reloaded its map. On the master's own connection
-// nothing follows a redirect, so a read that meets one fails as retryable and
-// the client's slot map is reloaded, as for DoPinned; for Close's check that
-// means the consumer row is kept, which is the safe side.
+// after, until the client reloaded its map. (Over a cluster client without a
+// read timeout they do go to the master's own client, and one that meets a
+// redirect there goes through the cluster client next: see [bounded].) On the
+// master's own connection nothing follows a redirect, so a read that meets one
+// fails as retryable and the client's slot map is reloaded, as for DoPinned;
+// for Close's check that means the consumer row is kept, which is the safe
+// side.
 func replicaReads(client redis.UniversalClient) *redis.ClusterClient {
 	if cl, ok := client.(*redis.ClusterClient); ok && cl.Options().ReadOnly {
 		return cl
@@ -426,13 +564,13 @@ func (c *commander) DoPinned(ctx context.Context, cmds []streams.Cmd) ([]streams
 	}
 	switch cl := c.client.(type) {
 	case *redis.Client:
-		return c.unfollowedAll(pinnedPipeline(ctx, cl, cmds))
+		return c.unfollowedAll(c.pinnedPipeline(ctx, cl, cmds))
 	case *redis.ClusterClient:
 		node, err := cl.MasterForKey(ctx, firstKey(cmds))
 		if err != nil {
 			return nil, err
 		}
-		out, err := pinnedPipeline(ctx, node, cmds)
+		out, err := c.pinnedPipeline(ctx, node, cmds)
 		if redirected(out, err) {
 			// MasterForKey reads the client's cached slot map, and only the
 			// client's own command paths refresh it when a node answers
@@ -450,7 +588,11 @@ func (c *commander) DoPinned(ctx context.Context, cmds []streams.Cmd) ([]streams
 }
 
 // pinnedPipeline sends cmds as one pipeline on one of client's connections.
-func pinnedPipeline(ctx context.Context, client *redis.Client, cmds []streams.Cmd) ([]streams.Result, error) {
+func (c *commander) pinnedPipeline(ctx context.Context, client *redis.Client, cmds []streams.Cmd) ([]streams.Result, error) {
+	if c.bound > 0 {
+		// A single-node client runs a pipeline on one connection.
+		return execPipeline(ctx, bounded(client, c.bound).Pipeline(), cmds)
+	}
 	conn := client.Conn()
 	defer func() { _ = conn.Close() }()
 	return execPipeline(ctx, conn.Pipeline(), cmds)
@@ -559,6 +701,10 @@ func (c *commander) Close() error {
 // Ping is the liveness check one round trip that consumes no message
 // and creates no topology.
 func (c *commander) Ping(ctx context.Context) error {
+	if c.bound > 0 {
+		_, err := c.Do(ctx, streams.Ping())
+		return err
+	}
 	return c.client.Ping(ctx).Err()
 }
 

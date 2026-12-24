@@ -195,7 +195,8 @@ type Config struct {
 	// OpenWithClient reads every reply under its own ReadTimeout, so a
 	// DurableTimeout left at its default is shortened to fit inside it and
 	// one set that does not fit is refused there; the client that module
-	// dials is given a ReadTimeout that fits.
+	// dials is given a ReadTimeout that fits, and so are the driver's
+	// commands over a client built without one.
 	DurableTimeout time.Duration
 	// DialTimeout bounds the initial connection, and how long after its
 	// block a Fetch's read may go unanswered before it is given up, which

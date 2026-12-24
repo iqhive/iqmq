@@ -81,6 +81,14 @@ Checked while building this driver; re-verify when the pin moves.
   `Cmder.readTimeout()` and `baseCmd.setReadTimeout` are unexported, so the
   only lever for a blocking command is the connection's `ReadTimeout`.
   _Verified against: go-redis v9.22.0 `command.go:553`, `command.go:557`._
+- **`Client.WithTimeout` shares the client's connections and drops its hooks.**
+  It is how the driver bounds its commands on a client lent without a read
+  timeout, so they go through a `Conn` of the lent client, which keeps the
+  hooks, and a last hook there hands them to the client `WithTimeout` made. A
+  `ClusterClient` has no such method.
+  _Verified against: go-redis v9.23.0 `redis.go` (`WithTimeout`,
+  `baseClient.clone`, `newConn`);
+  `TestALentClientsHooksSeeEveryCommandOfTheDriver`._
 - **go-redis's default `ReadTimeout` is five seconds, and so is this driver's
   default `Block`.** They raced: every idle fetch came back as
   `read tcp …: i/o timeout`. `ReadTimeout` is now the block plus the dial
@@ -432,6 +440,36 @@ context's deadline reaches the socket, so a client built without it makes
 every `Publish` and `Fetch` wait for the server up to `ReadTimeout`, whatever
 its deadline. Set it when you build the client.
 
+A client you built without a read timeout (`ReadTimeout` -1 or -2) still has
+none for your own commands. The driver's commands on it get the `ReadTimeout`
+of a client the driver dials (the table above; 10 s at the defaults) for their
+reads and their writes, through go-redis's `WithTimeout`, which shares your
+client's connections. Versions up to v1.1.6 sent them with no timeout. When the
+far side of a `Receive`'s connection was gone and something kept the near side
+open, such as a proxy or a load balancer, the `Receive` never ended, `Health`
+stayed `Ready`, and neither cancelling its `Run` nor `Client.Shutdown` stopped
+it. That read now fails as retryable, `Health` turns `Degraded`, and the next
+read dials again; a publication, a settlement and a `Close` end too. A server
+that takes longer than the timeout to answer fails the command as well, so if
+yours can, build the client with the `ReadTimeout` it needs.
+
+Only the client of a single node has `WithTimeout`. On a cluster client without
+a read timeout each command therefore goes to the client of its key's master,
+and one that master answers with a redirect is sent again through the cluster
+client, which follows it. Two things there can still wait for good on a silent
+connection: a command sent again after a redirect, and go-redis's own reading
+of the slot map. Give a cluster client a `ReadTimeout`. And with `ReadTimeout`
+-2 on Windows, where go-redis does not clear a deadline on a connection it takes
+from its pool, a command of your own can meet the deadline of a driver command
+that used the connection before it.
+
+A Sentinel client (`NewFailoverClient`) asks a Sentinel for the master's address
+at each dial, under the `ReadTimeout` you built the client with and not the
+driver's. Without one, a command that needs a new connection waits on a
+Sentinel whose connection is silent until the command's context ends. Cancelling
+a `Run` therefore stops it, and a `Publish` whose context never ends waits for
+good. Give a Sentinel client a `ReadTimeout` too.
+
 A cluster client with `ReadOnly` set, or `RouteByLatency` or `RouteRandomly`,
 which set it, sends its read-only commands to replicas, and keeps doing so for
 your own. The driver's reads, the calls such a client would send to a replica
@@ -457,9 +495,9 @@ added with the cluster client's `AddHook` does not see them.
   deadline is not seen until the server answers, so it ends a parked `Fetch`
   up to one `Block` later than on rueidis. A deadline is seen. A settlement
   waits the same way: an `Ack` or `Nack` whose context is cancelled waits for
-  the server's answer up to the client's `ReadTimeout`, with no bound on a
-  client you built with `ReadTimeout` -1 or -2, and a consumer's `Close`
-  waits for it.
+  the server's answer up to the client's `ReadTimeout` (on a client you built
+  with `ReadTimeout` -1 or -2, up to the one the driver gives its own
+  commands), and a consumer's `Close` waits for it.
 - **A cancelled open can end about half a second late.** go-redis repeats a
   dial that failed, its cancelled one included, five times 100 ms apart, and
   the open waits for that. It used to wait for the open's timeouts.
@@ -475,9 +513,11 @@ added with the cluster client's `AddHook` does not see them.
   this driver does not send.
 - **A hook added with a cluster client's `AddHook` does not see every
   command.** A batch, a durable publication and `ListTopics`' `SCAN`s run on
-  a node's own client, so only a hook added to each node (through
-  `OnNewNode`, as redisotel does) sees them. A hook on a single-server client
-  sees everything.
+  a node's own client, and so does every command over a cluster client without
+  a read timeout, so only a hook added to each node (through `OnNewNode`, as
+  redisotel does) sees them. A hook on a single-server client sees every command
+  of the driver. If that client has no read timeout, the hook does not see the
+  handshake (`HELLO`, `AUTH`) of a connection the driver opens.
 - **A client of a type this driver does not know** (your own wrapper of a
   `UniversalClient`, for example) gets a plain pipeline for a durable
   publication's `XADD` and `WAITAOF`. That is correct for a wrapper around a
@@ -485,7 +525,11 @@ added with the cluster client's `AddHook` does not see them.
   a wrapper is not seen, so it is not refused. The driver cannot read the
   wrapper's `ReadTimeout` either, so it assumes go-redis's
   default of five seconds: a `Block` left at its default is shortened to four,
-  and a `Block` you set is yours to fit inside the timeout.
+  and a `Block` you set is yours to fit inside the timeout. When the client
+  inside has no read timeout, the driver's commands on it get none, and one
+  whose connection goes silent can wait for good. Those of a `NewCommander`
+  get none either, because it is given no `Config` to take one from. Build the
+  client with a `ReadTimeout` in both cases.
 - **A single-node client on a cluster node fails the slots it does not own.**
   A `*redis.Client` you hand to `OpenWithClient` for one node of a Redis
   Cluster, or the one `Open` keeps when the address does not answer
@@ -526,6 +570,10 @@ is the whole reason a second implementation of one contract is worth having.
 | `TestOneAddressOfAClusterIsACluster` | an in-memory two-master cluster given by one address: every topic, on either master's slots, takes a publication |
 | `TestARedirectASingleNodeClientCannotFollowIsInvalidConfig` | a single-node client handed in for one cluster node: a topic on the node's own slots works, and one on the other master's is a definite `CodeInvalidConfig` naming the cluster client |
 | `TestTheClientTheDriverDialsSpeaksTLS`, `TestTypedInsecureSkipVerifyIsHonoured` | a TLS-only server with a certificate no system root trusts: the client the driver dials does the handshake and verifies it, and `InsecureSkipVerify` on a typed `Config` skips it |
+| `TestAReadOnALentClientWithoutAReadTimeoutIsGivenUp`, `TestARunOnALentClientWithoutAReadTimeoutCanBeStopped`, `TestNothingWaitsForeverOnALentClientWithoutAReadTimeout` | clients built with `ReadTimeout` -1 and -2, for one server and for a cluster, whose connections go silent: the read ends and `Health` shows it, the `Run` can be stopped, and a publication, a settlement and a `Close` end |
+| `TestAnIdleReadOnALentClientOutlastsItsBlock` | on the same clients the driver's timeout is longer than the block of a read, so a `Receive` on an idle subscription stays parked and `Health` stays `Ready` |
+| `TestTheDriversBoundIsNotTheLentClients`, `TestALentClientsHooksSeeEveryCommandOfTheDriver` | on such a client the caller's own commands still have no timeout, and its hooks see the driver's commands |
+| `TestAClusterClientWithoutAReadTimeoutFollowsRedirects` | over such a cluster client a publication to a slot that has just moved reaches the new master at the first attempt, and of a pipeline only the commands that met the redirect are sent again |
 | `TestAPinnedPublicationFindsTheNewMasterAfterASlotMoves` | a durable publication and a batch after their slot moved to another master: one attempt fails as retryable, the next reaches the new master |
 | `TestFitBlockAssumesTheDefaultForAWrapper` | a wrapper of a type the driver cannot read gets a `Block` that fits go-redis's five-second read timeout |
 | `TestGoRedisOwnRefusalsAreClassified` | a pool with no free connection is `ResourceExhausted`, retryable and definite; a closed client is `CodeClosed` |

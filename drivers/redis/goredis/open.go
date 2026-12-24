@@ -203,14 +203,17 @@ func clusterEnabled(ctx context.Context, client *redis.Client, bound time.Durati
 //   - ReadTimeout bounds the XREADGROUP block and a ConfirmDurable
 //     publication's WAITAOF. A Block or a DurableTimeout left at its default
 //     is shortened to fit inside it, and one you set that does not fit is
-//     refused as invalid configuration.
+//     refused as invalid configuration. On a *redis.Client or a
+//     *redis.ClusterClient without a read timeout (ReadTimeout -1 or -2) the
+//     driver's commands get the read timeout of a client it dials (see
+//     [UniversalOptions]; ten seconds by default) for their reads and writes,
+//     and your own commands still have none.
 //   - ContextTimeoutEnabled decides whether a context's deadline reaches the
 //     socket. Without it a Publish or a Fetch waits for the server's answer up
 //     to ReadTimeout, whatever its deadline; [UniversalOptions] turns it on.
 //     A cancellation without a deadline is not seen either way, so a
-//     cancelled Ack or Nack waits for the server up to ReadTimeout too (with
-//     no bound when ReadTimeout is -1 or -2), and a consumer's Close waits
-//     for it.
+//     cancelled Ack or Nack waits for the server up to ReadTimeout too, and a
+//     consumer's Close waits for it.
 //
 // A *redis.Ring is refused with CodeInvalidConfig before anything is sent, and
 // the refusal does not close it, as no refusal here does. A Ring that marks a
@@ -222,8 +225,9 @@ func clusterEnabled(ctx context.Context, client *redis.Client, bound time.Durati
 // over its own *redis.Client. A batch, a durable publication and
 // Admin.ListTopics' SCANs on a cluster run on a node's own client, and so do
 // the driver's reads over a cluster client with ReadOnly set (they go to the
-// master, not a replica), so a hook added with the cluster client's AddHook
-// does not see them, and one added to each node (through OnNewNode) does.
+// master, not a replica) and all its commands over one without a read timeout,
+// so a hook added with the cluster client's AddHook does not see them, and one
+// added to each node (through OnNewNode) does.
 func OpenWithClient(ctx context.Context, client redis.UniversalClient, own driverkit.Ownership, cfg Config) (*mq.Client, error) {
 	b, err := BackendWithClient(ctx, client, own, cfg)
 	if err != nil {
@@ -254,7 +258,11 @@ func BackendWithClient(ctx context.Context, client redis.UniversalClient, own dr
 	// told the same ownership so that its own Close does not either. Both
 	// halves are needed: the backend closes the commander, and the commander
 	// is what holds the client.
-	return rd.BackendWithCommander(ctx, &commander{client: client, own: own == driverkit.ClientOwned}, own, cfg)
+	c := &commander{client: client, own: own == driverkit.ClientOwned}
+	if read, known := readTimeout(client); known && read <= 0 {
+		c.bound = readBound(cfg)
+	}
+	return rd.BackendWithCommander(ctx, c, own, cfg)
 }
 
 // fitBlock keeps the XREADGROUP block inside a borrowed client's read
@@ -269,7 +277,8 @@ func BackendWithClient(ctx context.Context, client redis.UniversalClient, own dr
 // shortened to fit instead, with a second, or half the timeout if that is
 // shorter, left for the reply; a block the caller set explicitly that does
 // not fit is refused, because shortening a value somebody chose would hide the
-// conflict from them. A client with no read timeout is left as it is.
+// conflict from them. A client with no read timeout has nothing to fit: the
+// driver's commands on it get one made for the block (see [readBound]).
 //
 // A client of a type whose options this driver cannot read (a caller's own
 // wrapper) is assumed to have go-redis's default read timeout, and since that
@@ -303,7 +312,7 @@ func fitBlock(client redis.UniversalClient, cfg Config) (Config, error) {
 // client's read timeout, by fitBlock's rules: a DurableTimeout left at its
 // default is shortened to fit, with a second, or half the timeout if that is
 // shorter, left for the reply; one the caller set that does not fit is
-// refused; a client with no read timeout is left as it is, and one whose
+// refused; a client with no read timeout has nothing to fit, and one whose
 // options this driver cannot read is assumed to have go-redis's default and
 // only a default DurableTimeout is changed for it.
 //
@@ -353,6 +362,28 @@ func readTimeout(client redis.UniversalClient) (time.Duration, bool) {
 		return cl.Options().ReadTimeout, true
 	}
 	return 0, false
+}
+
+// readBound is how long the driver waits for the answer to a command, where
+// that is the driver's to say: the read timeout of a client it dials, and of
+// its commands on a client lent without one. See [UniversalOptions].
+func readBound(cfg Config) time.Duration {
+	dial := cfg.DialTimeout
+	if dial <= 0 {
+		dial = rd.DefaultDialTimeout
+	}
+	block := cfg.Block
+	if block <= 0 {
+		block = rd.DefaultBlock
+	}
+	durable := cfg.DurableTimeout
+	if durable <= 0 {
+		durable = rd.DefaultDurableTimeout
+	}
+	// A second at least past the block: Redis ends it at its next timer
+	// tick, up to 100ms late, and a short DialTimeout gave an idle read
+	// no time to be answered.
+	return max(block+max(dial, time.Second), durable+dial)
 }
 
 // goRedisReadTimeout is the read timeout go-redis gives a client whose
@@ -441,7 +472,8 @@ func hooksSet(h mq.Hooks) bool {
 // timeout before it fails; a call with a deadline is bounded by it, and the
 // driver's own loops and closes carry deadlines. A client handed to
 // [OpenWithClient] keeps its own ReadTimeout, and the DurableTimeout is
-// fitted to it instead, as the block is.
+// fitted to it instead, as the block is; one without a read timeout keeps
+// having none for the caller's commands, and the driver's get this one.
 //
 // ContextTimeoutEnabled is true, because without it go-redis gives the socket
 // a background context and a caller's deadline means nothing: a Publish whose
@@ -478,25 +510,14 @@ func UniversalOptions(cfg Config) *redis.UniversalOptions {
 	if dial <= 0 {
 		dial = rd.DefaultDialTimeout
 	}
-	block := resolved.Block
-	if block <= 0 {
-		block = rd.DefaultBlock
-	}
-	durable := resolved.DurableTimeout
-	if durable <= 0 {
-		durable = rd.DefaultDurableTimeout
-	}
 	var opt *redis.UniversalOptions
 	opt = &redis.UniversalOptions{
-		Addrs:       resolved.Addrs,
-		Username:    resolved.Username,
-		Password:    resolved.Password.Reveal(),
-		DB:          resolved.DB,
-		DialTimeout: dial,
-		// A second at least past the block: Redis ends it at its next timer
-		// tick, up to 100ms late, and a short DialTimeout gave an idle read
-		// no time to be answered.
-		ReadTimeout:  max(block+max(dial, time.Second), durable+dial),
+		Addrs:        resolved.Addrs,
+		Username:     resolved.Username,
+		Password:     resolved.Password.Reveal(),
+		DB:           resolved.DB,
+		DialTimeout:  dial,
+		ReadTimeout:  readBound(resolved),
 		WriteTimeout: dial,
 		MaxRetries:   -1,
 		Dialer: func(ctx context.Context, network, addr string) (net.Conn, error) {

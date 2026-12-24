@@ -79,6 +79,18 @@ func (readOnlyTable) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.P
 // subscription. Here the replica has the stream and the group and none of
 // the master's deliveries, as one that is behind does.
 func TestAReadOnlyClusterClientDoesNotReadTheDriversStateFromAReplica(t *testing.T) {
+	onReadTimeouts(t, aReadOnlyClientReadsTheMaster)
+}
+
+// onReadTimeouts runs test over a client with UniversalOptions' read timeout
+// and over one without a read timeout, whose commands the driver sends to a
+// master's own client.
+func onReadTimeouts(t *testing.T, test func(t *testing.T, tweak func(*redis.ClusterOptions))) {
+	t.Run("with a read timeout", func(t *testing.T) { test(t, func(*redis.ClusterOptions) {}) })
+	t.Run("without a read timeout", func(t *testing.T) { test(t, func(o *redis.ClusterOptions) { o.ReadTimeout = -1 }) })
+}
+
+func aReadOnlyClientReadsTheMaster(t *testing.T, tweak func(*redis.ClusterOptions)) {
 	serve := func(cmder streams.Commander) string {
 		srv, err := respsrv.Serve(cmder, respsrv.Options{Version: "7.4.2"})
 		if err != nil {
@@ -95,6 +107,7 @@ func TestAReadOnlyClusterClientDoesNotReadTheDriversStateFromAReplica(t *testing
 	opt.ClusterSlots = func(context.Context) ([]redis.ClusterSlot, error) {
 		return []redis.ClusterSlot{{Start: 0, End: 16383, Nodes: []redis.ClusterNode{{Addr: masterAddr}, {Addr: replicaAddr}}}}, nil
 	}
+	tweak(opt)
 	cluster := redis.NewClusterClient(opt)
 	cluster.OnNewNode(func(node *redis.Client) { node.AddHook(readOnlyTable{}) })
 	t.Cleanup(func() { _ = cluster.Close() })
@@ -171,6 +184,10 @@ func (m readOnlyMoved) Do(ctx context.Context, c streams.Cmd) (streams.Value, er
 // ASK, and with MOVED after, until the client reloaded its map (measured on a
 // two-master 7.4 cluster).
 func TestAReadOnlyClusterClientFollowsARedirectForAWrite(t *testing.T) {
+	onReadTimeouts(t, aReadOnlyClientFollowsAWrite)
+}
+
+func aReadOnlyClientFollowsAWrite(t *testing.T, tweak func(*redis.ClusterOptions)) {
 	serve := func(cmder streams.Commander) string {
 		srv, err := respsrv.Serve(cmder, respsrv.Options{Version: "7.4.2"})
 		if err != nil {
@@ -191,6 +208,7 @@ func TestAReadOnlyClusterClientFollowsARedirectForAWrite(t *testing.T) {
 		addr, _ := owner.Load().(string)
 		return []redis.ClusterSlot{{Start: 0, End: 16383, Nodes: []redis.ClusterNode{{Addr: addr}}}}, nil
 	}
+	tweak(opt)
 	cluster := redis.NewClusterClient(opt)
 	cluster.OnNewNode(func(node *redis.Client) { node.AddHook(readOnlyTable{}) })
 	t.Cleanup(func() { _ = cluster.Close() })
