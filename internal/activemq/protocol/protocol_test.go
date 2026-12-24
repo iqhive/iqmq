@@ -435,15 +435,18 @@ func TestReservedFrameHeader(t *testing.T) {
 			t.Errorf("ReservedProperty(%q) = true: only the STOMP arm reserves it, so the AMQP 1.0 arm would refuse a header it can carry", key)
 		}
 	}
-	// And Artemis's annotations are the AMQP 1.0 arm's own half: over STOMP
+	// And the brokers' annotations are the AMQP 1.0 arm's own half: over STOMP
 	// they are nobody's.
-	for _, key := range []string{AnnotationDeliveryDelay, AnnotationDeliveryTime, "x-opt-jms-dest", "x-opt-jms-msg-type", "x-opt-routing-type"} {
+	for _, key := range []string{
+		AnnotationDeliveryDelay, AnnotationDeliveryTime, "x-opt-jms-dest", "x-opt-jms-msg-type", "x-opt-routing-type",
+		"x-opt-ingress-time", "x-opt-amq-fed-hops", "x-opt-delivery-repeat", "x-opt-delivery-period", "x-opt-delivery-cron",
+	} {
 		if !ReservedAnnotation(key) || ReservedFrameHeader(key) {
 			t.Errorf("ReservedAnnotation(%q) = %v and ReservedFrameHeader = %v, want true and false", key,
 				ReservedAnnotation(key), ReservedFrameHeader(key))
 		}
 	}
-	for _, key := range []string{"x-opt-something", "x-opt-jms", "x-opt-", "trace", ""} {
+	for _, key := range []string{"x-opt-something", "x-opt-jms", "x-opt-", "x-opt-ORIG-ADDRESS", "x-opt-delivery", "trace", ""} {
 		if ReservedAnnotation(key) {
 			t.Errorf("ReservedAnnotation(%q) = true: it is the caller's annotation", key)
 		}
@@ -496,6 +499,14 @@ func TestReservedFrameHeader(t *testing.T) {
 //     message the driver had delayed itself; Classic lost a message with
 //     `JMSDeliveryMode: 1` when it restarted; and Artemis removed every STOMP
 //     consumer a message with `JMSXGroupSeq: abc` was delivered to.
+//   - Up to v1.1.6 five more annotations went out as text over AMQP 1.0.
+//     Artemis casts `x-opt-ingress-time` and `x-opt-amq-fed-hops` to a number:
+//     the first made it remove every STOMP and JMS consumer offered the
+//     message, and the second lost the message on its way to a federated
+//     broker. Classic casts `x-opt-delivery-repeat` and
+//     `x-opt-delivery-period`, and could then read none of the message's
+//     fields, so its TTL was ignored and no selector matched it; and
+//     `x-opt-delivery-cron` held a message back until its schedule.
 //
 // The values after them are refused over STOMP on Classic only: its JMS
 // setters close the connection on a value they cannot read, and it answers an
@@ -517,6 +528,7 @@ func TestTheNamesTheBrokersActOnAreNotCarried(t *testing.T) {
 		STOMP: slices.Concat([]string{"destination-type", "transaction", "JMS_AMQP_NATIVE", "JMSXGroupID", "_AMQ_GROUP_ID"}, both),
 		AMQP10: slices.Concat([]string{
 			"x-opt-delivery-delay", "x-opt-delivery-time", "x-opt-jms-dest", "x-opt-jms-msg-type", "x-opt-jms-reply-to", "x-opt-routing-type",
+			"x-opt-ingress-time", "x-opt-amq-fed-hops", "x-opt-delivery-repeat", "x-opt-delivery-period", "x-opt-delivery-cron",
 			"JMSDeliveryMode", "JMSXGroupSeq",
 		}, both),
 	}

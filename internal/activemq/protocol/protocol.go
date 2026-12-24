@@ -899,9 +899,9 @@ var stompFrameHeaders = map[string]struct{}{
 // new one from reaching an application as a header.
 const artemisPrefix = "_AMQ_"
 
-// artemisAnnotations are the MESSAGE ANNOTATIONS Artemis reads, which clash on
+// brokerAnnotations are the MESSAGE ANNOTATIONS a broker reads, which clash on
 // the AMQP 1.0 arm and on no other, and artemisJMSAnnotations the prefix of
-// the ones its JMS mapping reads.
+// the ones Artemis's JMS mapping reads.
 //
 // Measured on Artemis 2.44.0: a message the driver delayed came back with its
 // `x-opt-delivery-delay`, and a JMS producer's message came back with
@@ -911,11 +911,35 @@ const artemisPrefix = "_AMQ_"
 // Artemis reads off every publication (AMQPMessage.getRoutingType casts it to a
 // Number), and a caller's, which goes out as text, was refused at the broker
 // the same way, under MetadataAdaptive as well, as CodeUnknown after I/O.
-// Every other `x-opt-` header is still an annotation of the caller's.
-var artemisAnnotations = map[string]struct{}{
+//
+// The others were accepted as text, up to v1.1.6, and did their harm later.
+// Measured on Artemis 2.44.0 and Classic 6.2.0:
+//
+//   - `x-opt-ingress-time` is Artemis's stamp under `enable-ingress-timestamp`.
+//     With it as text Artemis removed every STOMP and JMS consumer offered the
+//     message, "AMQ222151: removing consumer which did not handle a message".
+//   - `x-opt-amq-fed-hops` is Artemis's count of the AMQP federation links a
+//     message has crossed. With it as text the next federated broker failed
+//     to cast it, or its hop limit did not match it, and the message was lost.
+//   - `x-opt-delivery-repeat` and `x-opt-delivery-period` are Classic's repeat
+//     schedule. With one as text Classic could read none of the message's
+//     fields, so its TTL was ignored and no selector matched it.
+//   - `x-opt-delivery-cron` is text on the wire as well, and Classic's
+//     scheduler held the message back until the schedule.
+//
+// None is published as the number it was either: a forwarded message is new to
+// the broker it enters, and its arrival, its hops and its schedule are not the
+// original's. Every other `x-opt-` header is still an annotation of the
+// caller's.
+var brokerAnnotations = map[string]struct{}{
 	AnnotationDeliveryDelay: {},
 	AnnotationDeliveryTime:  {},
 	"x-opt-routing-type":    {},
+	"x-opt-ingress-time":    {},
+	"x-opt-amq-fed-hops":    {},
+	"x-opt-delivery-repeat": {},
+	"x-opt-delivery-period": {},
+	"x-opt-delivery-cron":   {},
 }
 
 const artemisJMSAnnotations = "x-opt-jms-"
@@ -1081,14 +1105,14 @@ func ReservedFrameHeader(key string) bool {
 	return ok
 }
 
-// ReservedAnnotation reports whether key is a message annotation Artemis
+// ReservedAnnotation reports whether key is a message annotation a broker
 // reads, and is therefore neither carried from an application nor handed back
 // to one OVER AMQP 1.0.
 func ReservedAnnotation(key string) bool {
 	if hasPrefix(key, artemisJMSAnnotations) {
 		return true
 	}
-	_, ok := artemisAnnotations[key]
+	_, ok := brokerAnnotations[key]
 	return ok
 }
 
@@ -1533,9 +1557,9 @@ func restore(dst *mq.Message, f *Fields, o Options, k Kind) error {
 			// that name is the caller's and comes back.
 			continue
 		case !text && ReservedOverAMQP(e.Key):
-			// The names reserved over AMQP 1.0 only: Artemis's own
-			// annotations, which a delivery carries as they were published,
-			// and the properties a broker acts on over that arm.
+			// The names reserved over AMQP 1.0 only: the brokers' own
+			// annotations, which a delivery carries as they were published
+			// or stamped, and the properties a broker acts on over that arm.
 			continue
 		}
 		dst.Headers.Add(e.Key, e.value())

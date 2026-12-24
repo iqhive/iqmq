@@ -1,11 +1,15 @@
 package activemq_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -21,10 +25,11 @@ import (
 
 // brokerReadHeaders are a caller's headers under names a broker acts on when
 // they arrive on an AMQP 1.0 transfer, one or two per family, with what each did
-// when it was carried as an ordinary header up to v1.1.4. Measured through this
-// driver under MetadataNativeStrict against apache/activemq-classic:6.2.0 with
-// its scheduler on and apache/activemq-artemis:2.44.0-alpine
-// (TestBrokerReadHeadersOnABroker).
+// when it was carried as an ordinary header, up to v1.1.4 or to the release
+// before since. Measured against apache/activemq-classic:6.2.0 with its
+// scheduler on and apache/activemq-artemis:2.44.0-alpine, through this driver
+// under MetadataNativeStrict (TestBrokerReadHeadersOnABroker), and with go-amqp
+// alone for the names with a since.
 var brokerReadHeaders = []struct {
 	name, value string
 	// also is a second header the first needs to do anything, or none.
@@ -36,6 +41,9 @@ var brokerReadHeaders = []struct {
 	// to do anything.
 	delay time.Duration
 	did   string
+	// since is the root release that reserves the name, for the names a
+	// GOWORK=off build may not have yet.
+	since string
 }{
 	{name: "AMQ_SCHEDULED_REPEAT", value: "3", also: [2]string{"AMQ_SCHEDULED_PERIOD", "200"}, did: "Classic delivered one publication four times"},
 	{name: "AMQ_SCHEDULED_CRON", value: "0 0 1 1 *", did: "Classic held the message until its schedule"},
@@ -48,6 +56,23 @@ var brokerReadHeaders = []struct {
 	{name: "JMSRedelivered", value: "true", did: "Classic delivered it as attempt 2, redelivered, on its first delivery"},
 	{name: "JMSDeliveryMode", value: "1", did: "Classic lost the accepted message when it restarted"},
 	{name: "JMSXGroupSeq", value: "abc", did: "Artemis removed every STOMP consumer the message was delivered to"},
+	{name: "x-opt-ingress-time", value: "1798120449027", since: "v1.1.7", did: "Artemis removed every STOMP and JMS consumer offered the message"},
+	{name: "x-opt-amq-fed-hops", value: "1", since: "v1.1.7", did: "Artemis lost the message on its way to a federated broker"},
+	{name: "x-opt-delivery-repeat", value: "3", since: "v1.1.7", did: "Classic ignored the message's TTL, and no selector matched it"},
+	{name: "x-opt-delivery-period", value: "200", since: "v1.1.7", did: "Classic ignored the message's TTL, and no selector matched it"},
+	{name: "x-opt-delivery-cron", value: "0 0 1 1 *", since: "v1.1.7", did: "Classic held the message until its schedule"},
+}
+
+// notReservedYet skips a test of a name that the root module this binary was
+// built with does not reserve yet.
+func notReservedYet(t *testing.T, name, since string) {
+	t.Helper()
+	if since == "" {
+		return
+	}
+	if v, old := rootModuleBefore(t, since); old {
+		t.Skipf("the root module %s does not reserve %s; it does from %s", v, name, since)
+	}
 }
 
 // jmsHeadersAsBefore are JMS names, and Artemis and Classic plumbing, that
@@ -75,8 +100,9 @@ var jmsHeadersAsBefore = [][2]string{
 // MetadataNativeStrict, as the shared mapping refuses it over STOMP;
 // MetadataPortableEnvelope and MetadataAdaptive carry it in the envelope, in the
 // body, where no broker reads it; and MetadataLenientDrop leaves it out of the
-// transfer. Up to v1.1.4 every mode but the portable one carried it as an
-// application property or a message annotation.
+// transfer. Up to v1.1.4, or to the release before the name's since, every mode
+// but the portable one carried it as an application property or a message
+// annotation.
 func TestANameTheBrokerReadsIsNotCarried(t *testing.T) {
 	t.Parallel()
 	for _, h := range brokerReadHeaders {
@@ -85,6 +111,7 @@ func TestANameTheBrokerReadsIsNotCarried(t *testing.T) {
 		} {
 			t.Run(h.name+"/"+mode.String(), func(t *testing.T) {
 				t.Parallel()
+				notReservedYet(t, h.name, h.since)
 				cfg := artemisConfig()
 				b, p := openPeer(t, cfg, artemisProps())
 				sink, _ := addresses(t, cfg, "orders", "")
@@ -329,6 +356,179 @@ func TestAnArtemisRoutingTypeOnABroker(t *testing.T) {
 	}
 }
 
+// TestABrokersAnnotationIsNotRelayed delivers a message with each annotation a
+// broker stamps on one, or a producer of another client schedules one with, in
+// the type it has on the wire, and publishes the delivery's message again, as a
+// forwarder or the runner's dead-letter copy does.
+//
+// Up to v1.1.6 the annotation came back as a header and went out as text, and
+// the brokers cast it to a number or acted on it (brokerReadHeaders says what
+// each did). The copy enters the broker as a message of its own, so the time
+// it arrived, the federation links it has crossed and its schedule are not the
+// original's.
+func TestABrokersAnnotationIsNotRelayed(t *testing.T) {
+	t.Parallel()
+	for name, native := range map[string]any{
+		"x-opt-ingress-time": int64(1798120449027), "x-opt-amq-fed-hops": int32(1),
+		"x-opt-delivery-repeat": int32(3), "x-opt-delivery-period": int64(200), "x-opt-delivery-cron": "0 0 1 1 *",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			notReservedYet(t, name, "v1.1.7")
+			cfg := artemisConfig()
+			b, p := openPeer(t, cfg, artemisProps())
+			_, source := addresses(t, cfg, "orders", "workers")
+			sink, _ := addresses(t, cfg, "relayed", "")
+			src := openSource(t, b, "orders", "workers", 4)
+			warm(t, b)
+			m := tagged("t1", "b")
+			m.Annotations = amqp.Annotations{name: native, "x-opt-other": "v"}
+			if err := p.Deliver(source, m); err != nil {
+				t.Fatalf("Deliver: %v", err)
+			}
+			d := fetchOne(t, src, 5*time.Second)
+			if v, ok := d.Message.Headers.Get(name); ok {
+				t.Errorf("the delivery handed the caller %s = %q", name, v)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := openModeSink(t, b, "relayed", mq.MetadataNativeStrict).Publish(ctx, d.Message, nil); err != nil {
+				t.Fatalf("publishing the delivery's message again: %v", err)
+			}
+			sent := p.Sent(sink)
+			if len(sent) != 1 {
+				t.Fatalf("%d transfers, want one", len(sent))
+			}
+			if v, ok := sent[0].Annotations[name]; ok {
+				t.Errorf("the copy carries %s as %T(%v)", name, v, v)
+			}
+			if sent[0].Annotations["x-opt-other"] != "v" {
+				t.Errorf("the copy's annotations are %v, want the ordinary x-opt-other with them", sent[0].Annotations)
+			}
+		})
+	}
+}
+
+// TestARelayedIngressTimeOnABroker relays a message that Artemis has stamped
+// with its ingress time, on the broker IQMQ_ARTEMIS_ADDR names, and reads the
+// copy over STOMP at the "stomp" address of IQMQ_ARTEMIS_ADDRS.
+//
+// The message goes in with the annotation as Artemis writes it, a long, so the
+// broker needs no `enable-ingress-timestamp`. Up to v1.1.6 the copy had it as
+// text, and Artemis closed the STOMP connection on it: "class java.lang.String
+// cannot be cast to class java.lang.Number", AMQ222151.
+func TestARelayedIngressTimeOnABroker(t *testing.T) {
+	var stomp string
+	for part := range strings.SplitSeq(os.Getenv("IQMQ_ARTEMIS_ADDRS"), ",") {
+		if addr, ok := strings.CutPrefix(strings.TrimSpace(part), "stomp="); ok {
+			stomp = addr
+		}
+	}
+	if os.Getenv("IQMQ_ARTEMIS_ADDR") == "" || stomp == "" {
+		t.Skip("set IQMQ_ARTEMIS_ADDR and IQMQ_ARTEMIS_ADDRS=stomp=host:port (and IQMQ_ACTIVEMQ_USER, " +
+			"IQMQ_ACTIVEMQ_PASSWORD) to run this against Artemis")
+	}
+	notReservedYet(t, "x-opt-ingress-time", "v1.1.7")
+	cfg := brokerAt(t, "iqmq.ingress.")
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	for _, topic := range []string{"stamped", "relayed"} {
+		if err := amq.Provision(ctx, cfg, testkit.Need{Topic: topic, Subscriptions: []string{"workers"}}); err != nil {
+			t.Fatalf("Provision(%q): %v", topic, err)
+		}
+	}
+	b, err := amq.OpenBackend(ctx, cfg)
+	if err != nil {
+		t.Fatalf("OpenBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	src, err := b.OpenSource(ctx, mq.SourceConfig{Topic: "stamped", Subscription: "workers", Prefetch: 1})
+	if err != nil {
+		t.Fatalf("OpenSource: %v", err)
+	}
+	defer func() { _ = src.Close() }()
+
+	address, _ := addresses(t, cfg, "stamped", "")
+	stamped := amqp.NewMessage([]byte("relayed"))
+	stamped.Annotations = amqp.Annotations{"x-opt-ingress-time": time.Now().UnixMilli()}
+	sendRaw(ctx, t, cfg, address, stamped)
+
+	d := fetchOne(t, src, 10*time.Second)
+	snk := openModeSink(t, b, "relayed", mq.MetadataNativeStrict)
+	if err := snk.Publish(ctx, d.Message, nil); err != nil {
+		t.Fatalf("relaying the delivery's message: %v", err)
+	}
+	if err := snk.Publish(ctx, &mq.Message{Body: []byte("behind")}, nil); err != nil {
+		t.Fatalf("publishing the message behind it: %v", err)
+	}
+	_, queue := addresses(t, cfg, "relayed", "workers")
+	if got := readSTOMP(t, stomp, cfg, queue, 2); !slices.Equal(got, []string{"relayed", "behind"}) {
+		t.Errorf("a STOMP consumer of the copy read %q, want the copy and the message behind it", got)
+	}
+}
+
+// sendRaw publishes one message with go-amqp alone, as a client that is not
+// iqmq would.
+func sendRaw(ctx context.Context, t *testing.T, cfg amq.Config, address string, m *amqp.Message) {
+	t.Helper()
+	conn, err := amqp.Dial(ctx, "amqp://"+cfg.Addrs[0], &amqp.ConnOptions{
+		SASLType: amqp.SASLTypePlain(cfg.Username, string(cfg.Password)),
+	})
+	if err != nil {
+		t.Fatalf("dialling the broker: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	sess, err := conn.NewSession(ctx, nil)
+	if err != nil {
+		t.Fatalf("opening a session: %v", err)
+	}
+	snd, err := sess.NewSender(ctx, address, nil)
+	if err != nil {
+		t.Fatalf("attaching a sender to %s: %v", address, err)
+	}
+	if err := snd.Send(ctx, m, nil); err != nil {
+		t.Fatalf("sending: %v", err)
+	}
+}
+
+// readSTOMP reads up to want messages of one queue with a bare STOMP 1.2
+// client, and stops at an ERROR frame, a closed connection or five seconds of
+// silence, which it logs.
+func readSTOMP(t *testing.T, addr string, cfg amq.Config, queue string, want int) []string {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		t.Fatalf("dialling STOMP: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	write := func(frame string) {
+		if _, err := conn.Write([]byte(frame + "\x00")); err != nil {
+			t.Logf("writing a STOMP frame: %v", err)
+		}
+	}
+	write("CONNECT\naccept-version:1.2\nhost:localhost\nlogin:" + cfg.Username + "\npasscode:" + string(cfg.Password) + "\n\n")
+	write("SUBSCRIBE\nid:1\ndestination:" + strings.ReplaceAll(queue, ":", "\\c") + "\nack:auto\n\n")
+	var got []string
+	rd := bufio.NewReader(conn)
+	for len(got) < want {
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		frame, err := rd.ReadString(0)
+		if err != nil {
+			t.Logf("the STOMP connection ended: %v", err)
+			return got
+		}
+		head, body, _ := strings.Cut(strings.TrimLeft(strings.TrimSuffix(frame, "\x00"), "\n"), "\n\n")
+		switch command, _, _ := strings.Cut(head, "\n"); command {
+		case "MESSAGE":
+			got = append(got, body)
+		case "ERROR":
+			t.Logf("the broker answered with a STOMP ERROR: %s", head)
+			return got
+		}
+	}
+	return got
+}
+
 // brokerAt is the configuration for the broker IQMQ_ARTEMIS_ADDR, or else
 // IQMQ_ACTIVEMQ_CLASSIC_ADDR, names, with the credentials TestConformance
 // reads, or a skip.
@@ -368,6 +568,11 @@ func TestBrokerReadHeadersOnABroker(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	for i, h := range brokerReadHeaders {
+		if h.since != "" {
+			if _, old := rootModuleBefore(t, h.since); old {
+				continue
+			}
+		}
 		for _, mode := range []mq.MetadataMode{mq.MetadataNativeStrict, mq.MetadataAdaptive} {
 			c := cfg
 			c.Prefix += strconv.Itoa(i) + mode.String() + "."

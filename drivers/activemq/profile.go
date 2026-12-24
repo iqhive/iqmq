@@ -198,8 +198,12 @@ func (c Config) dedup() core.SlotRule {
 // `_AMQ_DUPL_ID` of one it had de-duplicated, the caller's `JMSXDeliveryCount`,
 // and a JMS producer's `x-opt-jms-dest` and `x-opt-jms-msg-type`. Artemis
 // refused a forwarded copy of that last message, whose `x-opt-jms-dest` was
-// then text. Every other name is carried both ways, as before: none of them
-// changed what either product delivered, or whether it survived a restart.
+// then text. Up to v1.1.6 five more annotations were carried as text, and did
+// their harm after the broker had accepted them: `x-opt-ingress-time` and
+// `x-opt-amq-fed-hops` on Artemis, and `x-opt-delivery-repeat`,
+// `x-opt-delivery-period` and `x-opt-delivery-cron` on Classic. Every other name
+// is carried both ways, as before: none of them changed what either product
+// delivered, or whether it survived a restart.
 func brokerHeader(key string) bool {
 	return protocol.ReservedOverAMQP(key)
 }
