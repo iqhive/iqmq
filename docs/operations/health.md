@@ -66,7 +66,10 @@ operation failed with a connection error, closed after shutdown.
 `client.Shutdown(ctx)` flushes publishers, drains consumers and then closes the
 backend, bounded by `ctx`. The runner's own wait for handlers already in flight
 is `mq.DefaultDrainTimeout` — 30 seconds — or whatever
-`mq.WithDrainTimeout(d)` says; past it their contexts are cancelled.
+`mq.WithDrainTimeout(d)` says; past it their contexts are cancelled. A driver
+that is slow to close gets up to a second past the bound for the consumers'
+sources, another for the publishers' sinks and another for the connection. Then
+`Shutdown` returns an error that says `the close has not finished`.
 
 A drain that exceeds its timeout is the production event this library currently
 cannot report as a metric, because the specification has no shutdown hook. It is recorded

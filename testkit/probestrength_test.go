@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,6 +325,22 @@ type deleteIgnored struct{ mq.Admin }
 // DeleteTopic does nothing.
 func (deleteIgnored) DeleteTopic(context.Context, string) error { return nil }
 
+// oneCloseAtATime is a sink of a backend that cannot close two at once.
+type oneCloseAtATime struct {
+	mq.Sink
+	closing *atomic.Int32
+}
+
+// Close fails when it meets another.
+func (s oneCloseAtATime) Close() error {
+	defer s.closing.Add(-1)
+	if s.closing.Add(1) > 1 {
+		return errors.Join(errors.New("another sink is closing"), s.Sink.Close())
+	}
+	time.Sleep(50 * time.Millisecond)
+	return s.Sink.Close()
+}
+
 // TestADeadLetterRouteNoProbeSawIsNotVerified is the end-to-end case the
 // T1 finding of the second 2026-10-29 bug hunt reproduced: a memory wrapper
 // whose Reject destroys the message was published DeadLetter VERIFIED.
@@ -622,6 +639,16 @@ func TestAProbeFailsTheDefectItIsNamedFor(t *testing.T) {
 				return scaledDelays(b, 0.2), err
 			},
 			wants: "before half its delay had passed",
+		},
+		{
+			name:     "a connection that cannot close two sinks at once",
+			scenario: "lifecycle/graceful-shutdown-drains",
+			open: func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				closing := new(atomic.Int32)
+				return &rewired{Backend: b, sink: func(s mq.Sink) mq.Sink { return oneCloseAtATime{s, closing} }}, err
+			},
+			wants: "another sink is closing",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

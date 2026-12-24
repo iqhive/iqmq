@@ -1,6 +1,7 @@
 package iqmq
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"iter"
@@ -68,7 +69,7 @@ type Client struct {
 	// for closeNative to wait for before the backend closes. Only the run's
 	// goroutine touches it: drainChildren writes it and closeNative reads
 	// it, both steps of the run.
-	unfinished []childHandle
+	unfinished []leftChild
 }
 
 // childHandle is a publisher or a consumer, from the client's point of view:
@@ -86,6 +87,21 @@ type childHandle interface {
 	// with an operation still parked, which may end only when the backend
 	// closes (lifecycle.Lifecycle.Stuck).
 	stuck() <-chan struct{}
+	// overdue is closed when stuck is, and when the driver's own close of the
+	// handle's source or sink has outlived the bound
+	// (lifecycle.Lifecycle.Overdue).
+	overdue() <-chan struct{}
+	// closeErr is what the driver's close came to, once finished is closed.
+	closeErr() error
+}
+
+// leftChild is a handle whose Shutdown returned to the client's own with the
+// handle's close still going.
+type leftChild struct {
+	childHandle
+	// closing says that only the driver's close of its source or sink was
+	// left (lifecycle.UnfinishedError.Closing).
+	closing bool
 }
 
 // clientField names the setting a ClientOption carries. The zero value names
@@ -416,10 +432,19 @@ func (c *Client) Health() HealthSnapshot {
 // begins, and they drain side by side, each also within its own run's drain
 // timeout, as ConsumerHandle.Shutdown describes.
 //
+// The publishers are flushed side by side while they all still accept, so a
+// PublishAsync callback that runs meanwhile may publish on another of them, and
+// that is sent too. They are flushed again while that has left something, once
+// for each publisher at most. Then they stop accepting one after another, in the
+// order they were opened, each with a last flush, so the callbacks of what a
+// goroutine publishes until it is refused find the publishers opened later
+// still accepting. Their sinks close side by side.
+//
 // A publisher whose own Close or Shutdown is already under way is left to
-// it: Shutdown does not flush it again. It waits for that close when it is
-// still under way as the publishers are drained, and reports its outcome
-// then. A consumer or publisher whose shutdown another caller began, with a
+// it: Shutdown does not flush it again, and the other publishers do not wait
+// for its callbacks. Shutdown waits for that close when it is still under way
+// as the publishers are drained, and reports its outcome then. A consumer or
+// publisher whose shutdown another caller began, with a
 // bound longer than this one's, is waited for only until this bound, and so
 // is a publisher's send that the driver keeps past it, a batch parked in a
 // connection the broker has stopped reading say. Shutdown returns at the
@@ -439,15 +464,28 @@ func (c *Client) Health() HealthSnapshot {
 // is held by ends only when the broker reads again. The other exception is a
 // drain another caller began, below.
 //
+// The driver's own close of a source, a sink or the backend takes no context,
+// and some client libraries wait half a minute or more in theirs. Shutdown
+// gives each of the three up to a second past its bound, or from when it began
+// if that is later, because a drain that used up the bound has left them no
+// time. Then it returns an error that says the close has not finished. The
+// close goes on behind it: the backend still closes only after the sources
+// and sinks, except under a handle whose own bound passed with an operation
+// still in flight, as above. A Close, or a Shutdown with the time for it, waits
+// for the end and reports what the driver's close came to. The extra second is
+// measured on the client's clock (WithClock).
+//
 // The publishers stay open until each consumer left draining that way has
 // finished, is stuck past its own bound, or has had its drain cut short by a
 // Close, because until then its handlers may still publish or dead-letter,
 // and they shut down after it. When Shutdown waited out such a drain past its
 // bound, the publishers it shuts down then do so side by side under one bound
 // of their own, DefaultDrainTimeout, so that what those handlers published is
-// still flushed. Shutdown has returned by then, but a Close joined behind it
-// can take up to that much longer, however many publishers there are, and
-// up to a second more for a publisher still stuck past that bound (Close).
+// still flushed. They do so without the flushes above, so one may refuse what
+// the callback of another publishes. Shutdown has returned by then, but a Close
+// joined behind it can take up to that much longer, however many publishers
+// there are, and up to a second more for a publisher still stuck past that
+// bound (Close).
 // A drain this Shutdown used its own bound up on keeps that bound for the
 // publishers, because its handlers were cut there.
 //
@@ -492,11 +530,12 @@ func (c *Client) Shutdown(ctx context.Context) error {
 //
 // Every call returns the outcome of the client's one close, and after a
 // Shutdown that close is the Shutdown's, so every caller gets the same
-// answer. The Shutdown's bound is part of that outcome when it cut a wait
-// short. Given a context that has already ended, that can be one of the short
-// waits every shutdown makes, such as a driver's flush, a batching
-// publisher's last batch or a runner's stop, so the error alone does not mean
-// anything was lost.
+// answer. A Shutdown that returned before the close had finished, as its error
+// says, had no outcome to give, and Close waits for it. The Shutdown's bound
+// is part of the outcome when it cut a wait short. Given a context that has
+// already ended, that can be one of the short waits every shutdown makes,
+// such as a driver's flush, a batching publisher's last batch or a runner's
+// stop, so the error alone does not mean anything was lost.
 //
 // A Close called while a Shutdown is under way joins it and waits for all of
 // it. Behind a drain another caller began under a longer bound, that is the
@@ -591,12 +630,13 @@ func (c *Client) forget(h childHandle) {
 
 // forgetIfFinished is forget for a Shutdown that has returned: it drops h only
 // once h's own close has run to its end. A Shutdown that returns at its own
-// bound, with a shutdown another caller began still going, leaves h listed,
-// so that Client.Close still closes it, and waits for it unless it is stuck
-// (closeNative), before the backend closes; the close step forgets it at its
-// end (ConsumerHandle.closeNative, PublisherHandle.closeStep). Forgotten as
-// that Shutdown returned, it was a close nobody waited for, and Client.Close
-// closed the backend under its open source or sink.
+// bound, with a shutdown another caller began still going or the driver still
+// closing h's source or sink, leaves h listed, so that Client.Close still
+// closes it, and waits for it unless it is stuck (closeNative), before the
+// backend closes; the close step forgets it at its end
+// (ConsumerHandle.closeNative, PublisherHandle.closeStep). Forgotten as that
+// Shutdown returned, it was a close nobody waited for, and Client.Close closed
+// the backend under its open source or sink.
 func (c *Client) forgetIfFinished(h childHandle) {
 	select {
 	case <-h.finished():
@@ -709,7 +749,7 @@ func (c *Client) drainChildren(ctx context.Context) error {
 		if _, ok := h.(*ConsumerHandle); !ok {
 			continue
 		}
-		if err := h.Shutdown(ctx); err != nil && first == nil {
+		if err := c.shutdownChild(ctx, h); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -724,8 +764,9 @@ func (c *Client) drainChildren(ctx context.Context) error {
 	// and their deliveries into redeliveries.
 	//
 	// A consumer this shutdown began is finished or stuck by the time its
-	// Shutdown above returns, so only a drain another caller began is waited
-	// for here.
+	// Shutdown above returns, or its driver is still closing its source, with
+	// no handler left that the publishers have to stay open for. So only a
+	// drain another caller began is waited for here.
 	//
 	// A consumer whose own close is prompt, a Close under way or one that
 	// cut short the drain, is not waited for, and the wait for one ends when
@@ -738,15 +779,15 @@ func (c *Client) drainChildren(ctx context.Context) error {
 	// it, until the broker answered. closeNative waits for it after
 	// BeginClose (unfinished).
 	waited := false
-	for _, h := range children {
-		cons, ok := h.(*ConsumerHandle)
-		if !ok {
+	for _, left := range c.unfinished {
+		cons, ok := left.childHandle.(*ConsumerHandle)
+		if !ok || left.closing {
 			continue
 		}
 		select {
-		case <-h.finished():
+		case <-cons.finished():
 			continue
-		case <-h.stuck():
+		case <-cons.stuck():
 			continue
 		case <-cons.interrupted():
 			continue
@@ -754,7 +795,7 @@ func (c *Client) drainChildren(ctx context.Context) error {
 		}
 		// interrupted closes right after stuck does, so it ends this wait
 		// for a stuck consumer too.
-		c.life.Await(h.finished(), cons.interrupted())
+		c.life.Await(cons.finished(), cons.interrupted())
 		waited = true
 	}
 	// The publishers then flush what those handlers published, which they
@@ -784,28 +825,114 @@ func (c *Client) drainChildren(ctx context.Context) error {
 		if err := c.shutdownPublishersAfresh(ctx, children); err != nil && first == nil {
 			first = err
 		}
-	} else {
-		for _, h := range children {
-			if _, ok := h.(*PublisherHandle); !ok {
-				continue
-			}
-			if err := h.Shutdown(ctx); err != nil && first == nil {
-				first = err
-			}
+		return first
+	}
+	if err := c.flushTogether(ctx, children); err != nil && first == nil {
+		first = err
+	}
+	// In the order they were opened, each stops accepting and is flushed once
+	// more before the next one stops, so that a caller who publishes until it is
+	// refused has the callbacks of one publisher find those opened after it open.
+	// One that is stuck has used up its bound, and the rest then stop at once.
+	// One whose own Close or Shutdown was already under way is left to it, and
+	// holds nobody. The sinks close side by side, so that however many a driver
+	// is slow to close, they hold Shutdown past its bound for no longer than one
+	// does.
+	inTurn := true
+	for _, h := range children {
+		p, ok := h.(*PublisherHandle)
+		if !ok || !p.startShutdown(ctx) || !inTurn {
+			continue
+		}
+		select {
+		case <-p.closing:
+		case <-p.stuck():
+			inTurn = false
+		case <-ctx.Done():
+			inTurn = false
 		}
 	}
-	// A Shutdown above that returned at the bound may have left its handle
-	// still closing: a publisher's shutdown another caller began under a
-	// longer bound, or a handle stuck on a send or an acknowledgement parked
-	// in the connection. closeNative waits for those.
 	for _, h := range children {
-		select {
-		case <-h.finished():
-		default:
-			c.unfinished = append(c.unfinished, h)
+		if _, ok := h.(*PublisherHandle); !ok {
+			continue
+		}
+		if err := c.shutdownChild(ctx, h); err != nil && first == nil {
+			first = err
 		}
 	}
 	return first
+}
+
+// flushTogether flushes the publishers among children side by side while all of
+// them still accept. The callback of a publication may publish on another
+// publisher, which refuses that once its own shutdown has begun, and that one
+// may be the first to stop.
+//
+// It goes round again while the callbacks publish more, once for each publisher
+// at most. A chain of callbacks that leads through all of them is sent, and a
+// callback that always publishes again does not hold the shutdown.
+//
+// What tells it that it is done is the number of publications that have been
+// counted in a flush generation, which only grows. A Flush waits for the
+// callbacks of everything counted before it, so when none has been counted
+// since a round began, no callback is left that could publish. The number the
+// buffer has admitted would not do: a publication is admitted before it is
+// counted, and the publisher's ID generator runs in between. Nor would the
+// publishers' pending counts: read one after another, they can all be zero
+// with a callback still running, or one that has just published on a publisher
+// already looked at.
+func (c *Client) flushTogether(ctx context.Context, children []childHandle) error {
+	var pubs []*PublisherHandle
+	for _, h := range children {
+		if p, ok := h.(*PublisherHandle); ok {
+			pubs = append(pubs, p)
+		}
+	}
+	errs := make([]error, len(pubs))
+	flushed := uint64(0)
+	for range pubs {
+		admitted := uint64(0)
+		for _, p := range pubs {
+			admitted += p.genAdmitted.Load()
+		}
+		if admitted == flushed || ctx.Err() != nil {
+			break
+		}
+		var wg sync.WaitGroup
+		for i, p := range pubs {
+			wg.Go(func() {
+				if err := p.Flush(ctx); err != nil && !closingOnItsOwn(p, err) {
+					errs[i] = cmp.Or(errs[i], err)
+				}
+			})
+		}
+		wg.Wait()
+		flushed = admitted
+	}
+	return cmp.Or(errs...)
+}
+
+// shutdownChild waits for h through its Shutdown and returns what this
+// client's outcome says of it.
+//
+// A Shutdown that returned at the bound may have left h still closing: a
+// shutdown another caller began under a longer bound, a send or an
+// acknowledgement parked in the connection, or a driver that is slow to close
+// h's source or sink. closeNative waits for those (unfinished). The bound cut
+// the first two short, which the outcome says. It cut nothing of the third, so
+// the outcome says what came before the driver's close here, and what the
+// driver's close came to once closeNative has waited for it.
+func (c *Client) shutdownChild(ctx context.Context, h childHandle) error {
+	err := h.Shutdown(ctx)
+	left, ok := err.(*lifecycle.UnfinishedError) //nolint:errorlint // the handle's own answer, not one its outcome wraps
+	if !ok {
+		return err
+	}
+	c.unfinished = append(c.unfinished, leftChild{h, left.Closing})
+	if left.Closing {
+		return left.Before
+	}
+	return left.Bound
 }
 
 // shutdownPublishersAfresh shuts the publishers down behind a drain the
@@ -815,11 +942,12 @@ func (c *Client) drainChildren(ctx context.Context) error {
 // for, so that their bounds run side by side and a write parked in one flush
 // holds the others' for no longer than its own.
 //
-// Each is waited for as the consumers are, until it finishes or reports
-// itself stuck, and not through its Shutdown: a Shutdown that comes to a
-// shutdown already stuck waits a bound of its own from then on. Shut down one
-// after another, each publisher with a write parked held the close for that
-// bound again, and a Close joined behind it waited 30 seconds for each.
+// Each is waited for as the consumers are, until it finishes, reports itself
+// stuck or has its driver slow to close its sink, and not through a Shutdown
+// under a bound of its own: one that comes to a shutdown already stuck waits
+// that bound from then on. Shut down one after another, each publisher with a
+// write parked held the close for that bound again, and a Close joined behind
+// it waited 30 seconds for each.
 //
 // Only the publishers whose shutdown this begins are waited for here. One
 // whose own Close or Shutdown was already under way is left to it, as
@@ -841,25 +969,12 @@ func (c *Client) shutdownPublishersAfresh(ctx context.Context, children []childH
 		if _, ok := h.(*PublisherHandle); !ok {
 			continue
 		}
-		var err error
-		switch {
-		case !began[i]:
-			err = h.Shutdown(ctx)
-		default:
-			c.life.Await(h.finished(), h.stuck())
-			select {
-			case <-h.finished():
-				// Its Shutdown reports the outcome of the shutdown that has
-				// finished, at once.
-				err = h.Shutdown(pctx)
-			default:
-				// Stuck past its bound with a send parked: what a Shutdown
-				// waiting for it answers there, pctx having no end of its
-				// own.
-				err = lifecycle.ErrDrainTimeout
-			}
+		if began[i] {
+			c.life.Await(h.finished(), h.overdue())
 		}
-		if err != nil && first == nil {
+		// ctx has ended, so this does not wait: it reports the outcome of a
+		// shutdown that has finished, and leaves any other to closeNative.
+		if err := c.shutdownChild(ctx, h); err != nil && first == nil {
 			first = err
 		}
 	}
@@ -877,11 +992,17 @@ func (c *Client) shutdownPublishersAfresh(ctx context.Context, children []childH
 // waited for after BeginClose, which ends a write parked in the connection,
 // and before the backend closes, which the handle's source or sink still
 // needs: a requeue, a settlement or a source close after the backend's close
-// fails, and the message is redelivered. The wait is the lifecycle's Await,
-// so a Shutdown whose bound has passed still returns at it, and the backend
-// closes behind it once the handle has finished. Without the wait, the
-// backend closed at once under a consumer still draining under another
+// fails, and the message is redelivered. The wait is the lifecycle's
+// AwaitClose, so a Shutdown whose bound has passed still returns at it, and
+// the backend closes behind it once the handle has finished. Without the wait,
+// the backend closed at once under a consumer still draining under another
 // caller's longer bound.
+//
+// A handle whose driver is closing its source or sink under a prompt Close,
+// as a run closes its dead-letter publisher, is waited for a second past the
+// bound first (AwaitQuietly). A Shutdown of the handle's own gives the driver
+// that second, and nobody has here. The client's Shutdown used to leave at its
+// bound, and called a close of 50 milliseconds unfinished.
 //
 // The wait also ends when the handle reports itself stuck: its own shutdown
 // has outlived its bound with an operation parked, an acknowledgement or a
@@ -918,13 +1039,27 @@ func (c *Client) closeNative() error {
 	}
 	// behind is every handle the backend closes under, still closing.
 	var behind []childHandle
-	for _, h := range c.unfinished {
-		c.life.Await(h.finished(), h.stuck())
-		if !isFinished(h) {
-			behind = append(behind, h)
+	var first error
+	for _, left := range c.unfinished {
+		wait := c.life.AwaitClose
+		if left.closing && !isClosed(left.overdue()) {
+			wait = c.life.AwaitQuietly
+		}
+		wait(left.finished(), left.stuck())
+		// The outcome names the bound for one that was not only closing
+		// (shutdownChild).
+		switch {
+		case !isFinished(left):
+			behind = append(behind, left.childHandle)
+			if left.closing {
+				// Its sink has closed and left a send parked, which the
+				// backend's close now cuts.
+				c.life.Cut()
+			}
+		case left.closing && first == nil:
+			first = left.closeErr()
 		}
 	}
-	var first error
 	for _, h := range c.takeChildren() {
 		h.beginClose()
 		c.life.Await(h.finished(), h.stuck())
@@ -941,9 +1076,9 @@ func (c *Client) closeNative() error {
 		}
 	}
 	if c.backend != nil {
-		if err := c.backend.Close(); err != nil && first == nil {
-			first = err
-		}
+		// Beside the handles', whose drivers' closes may have failed after the
+		// bound: nothing else reports the connection's.
+		first = errors.Join(first, c.backend.Close())
 	}
 	c.awaitBehind(behind)
 	return first
@@ -988,9 +1123,12 @@ func (c *Client) awaitBehind(hs []childHandle) {
 }
 
 // isFinished reports whether h's close has run to its end.
-func isFinished(h childHandle) bool {
+func isFinished(h childHandle) bool { return isClosed(h.finished()) }
+
+// isClosed reports whether ch is closed.
+func isClosed(ch <-chan struct{}) bool {
 	select {
-	case <-h.finished():
+	case <-ch:
 		return true
 	default:
 		return false

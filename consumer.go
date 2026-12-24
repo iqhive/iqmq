@@ -404,7 +404,11 @@ func (c *ConsumerHandle) Subscription() string { return c.cfg.Subscription }
 // handler still running, so its delivery comes back. A driver call that
 // ignores its context does not hold Shutdown past the bound either: Shutdown
 // returns and reports the bound, and the close finishes behind it once the
-// call has returned.
+// call has returned. Nor does a driver that is slow to close the source: it
+// is given up to a second past the bound, or from when the close began if that
+// is later, and then Shutdown returns an error that says the close has not
+// finished. A Close, or a Shutdown with the time for it, waits for the driver
+// and reports what its close came to.
 //
 // It is idempotent: a second call, and a concurrent one, observe the first
 // one's outcome rather than a half-closed handle. Each is still bounded by
@@ -457,6 +461,13 @@ func (c *ConsumerHandle) finished() <-chan struct{} { return c.life.Done() }
 // stuck is closed once the consumer's shutdown has outlived its bound with an
 // operation still parked.
 func (c *ConsumerHandle) stuck() <-chan struct{} { return c.life.Stuck() }
+
+// overdue is closed once a Shutdown at the consumer's own bound would have
+// returned with the close still going.
+func (c *ConsumerHandle) overdue() <-chan struct{} { return c.life.Overdue() }
+
+// closeErr is what closing the source came to, once finished is closed.
+func (c *ConsumerHandle) closeErr() error { return c.life.CloseErr() }
 
 // interrupted is closed once the consumer's settlements in flight have been
 // cancelled: by a prompt Close, or a Close that cut short the shutdown under

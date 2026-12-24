@@ -279,9 +279,11 @@ TypeOK ==
   \* A publication is in flight only for a record that is waiting for it.
   /\ \A r \in dlqOpen : rstate[r] = "dlqpending"
 
-\* However many goroutines ask, the sequence runs at most once, and a caller
-\* returns only once the handle is closed. That is the idempotent,
-\* concurrency-safe Close.
+\* However many goroutines call Close or Shutdown, the sequence runs at most
+\* once, and no caller is told its outcome before the handle is closed. That is
+\* the idempotent, concurrency-safe Close. A graceful caller may stop waiting at
+\* its own bound first. It is told that the close has not finished, and the run
+\* goes on. The model has no such caller (TRACE.md).
 CloseIdempotent ==
   /\ runs <= 1
   /\ done \subseteq asked

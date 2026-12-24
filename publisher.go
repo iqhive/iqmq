@@ -195,12 +195,19 @@ type PublisherHandle struct {
 	// admitted before it and not for what other goroutines go on admitting.
 	gen        atomic.Uint64
 	genPending [2]atomic.Int64
+	// genAdmitted counts every publication ever counted in genPending, which a
+	// client's Shutdown reads to learn that no callback publishes any more
+	// (Client.flushTogether).
+	genAdmitted atomic.Uint64
 	// genWake is closed to wake the Flush waiting for parity genWaitOn to
 	// drain; genWaiting says one is registered. genMu guards the two.
 	genMu      sync.Mutex
 	genWake    chan struct{}
 	genWaitOn  uint64
 	genWaiting atomic.Bool
+	// closing is closed as closeStep begins: the publisher has stopped
+	// accepting, and what it had accepted has been flushed, or cut.
+	closing chan struct{}
 	// flushTurn lets one Flush at a time move gen, and is a channel so that
 	// the wait for it honours the caller's context.
 	flushTurn chan struct{}
@@ -1243,7 +1250,12 @@ func (p *PublisherHandle) Topic() string { return p.cfg.Topic }
 // A Publish or a batching flusher's send that the driver holds past the
 // bound, one parked in a connection the broker has stopped reading say, does
 // not hold Shutdown with it: Shutdown returns at the bound and reports it, and
-// the close finishes behind it once the send has returned. A second call, or
+// the close finishes behind it once the send has returned. Nor does a driver
+// that is slow to close the sink: it is given up to a second past the bound,
+// or from when the close began if that is later, and then Shutdown returns an
+// error that says the close has not finished. A Close, or a Shutdown with the
+// time for it, waits for the driver and reports what its close came to. A
+// second call, or
 // a concurrent one, waits for the first within its own bound and returns that
 // bound's error when it passes first. Either way the client's Close and
 // Shutdown still wait for the close before they close the backend, unless a
@@ -1271,6 +1283,13 @@ func (p *PublisherHandle) finished() <-chan struct{} { return p.life.Done() }
 // stuck is closed once the publisher's shutdown has outlived its bound with
 // an operation still parked.
 func (p *PublisherHandle) stuck() <-chan struct{} { return p.life.Stuck() }
+
+// overdue is closed once a Shutdown at the publisher's own bound would have
+// returned with the close still going.
+func (p *PublisherHandle) overdue() <-chan struct{} { return p.life.Overdue() }
+
+// closeErr is what closing the sink came to, once finished is closed.
+func (p *PublisherHandle) closeErr() error { return p.life.CloseErr() }
 
 // Close closes the publisher promptly: it stops accepting
 // publications and closes the sink without flushing. It is idempotent and
@@ -1372,6 +1391,7 @@ func (p *PublisherHandle) flushStep(ctx context.Context) error {
 // (forgetIfFinished); it used to drop it there, and a Client.Close after it
 // closed the backend under the open sink in the same way.
 func (p *PublisherHandle) closeStep() error {
+	close(p.closing)
 	if p.flusher != nil {
 		p.flusher.halt()
 	}
@@ -1476,6 +1496,7 @@ func newPublisher(ctx context.Context, cl *Client, cfg PublisherConfig) (*Publis
 		counters:  counters,
 		flushTurn: make(chan struct{}, 1),
 		flushDone: make(chan struct{}),
+		closing:   make(chan struct{}),
 	}
 	if limits.MaxMessageBytes.Known {
 		p.maxBytes = limits.MaxMessageBytes.Value

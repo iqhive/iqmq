@@ -39,7 +39,11 @@
 // placement is a broker round trip is bounded only by the native client, and
 // the Interrupt step is how a barrier waiting for one releases it. A step
 // that has to wait for something the native client holds waits through Await,
-// which reports the bound as a barrier does.
+// which reports the bound as a barrier does. The native client's own close is
+// one more wait nothing here can end: it takes no context, and a client
+// library may wait half a minute in it. A graceful caller gives it a moment
+// past its bound (CloseGrace) and then returns too, told that the close has
+// not finished (UnfinishedError).
 //
 // # Dead-letter ordering
 //
@@ -52,6 +56,7 @@
 package lifecycle
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"runtime"
@@ -72,6 +77,45 @@ const DefaultDrainTimeout = 30 * time.Second
 // on through every remaining phase, so the handle still closes and still
 // drains what it holds — Done is what says it has.
 var ErrDrainTimeout = errcode.New(errcode.DeadlineExceeded, "iqmq/lifecycle: drain deadline exceeded")
+
+// CloseGrace is how long a graceful caller waits past its bound for the
+// CloseNative step, counted from when the step began if that was later. The
+// step is what Shutdown is for, and it takes a few milliseconds as a rule: a
+// drain that used up the bound leaves it none, and a Shutdown that returned at
+// once would report every such close as unfinished.
+const CloseGrace = time.Second
+
+// UnfinishedError is what Shutdown returns to a caller whose bound ended its
+// wait before the run had finished. The run goes on, and a later Close, or a
+// Shutdown with the time for it, waits for the end and returns the outcome.
+type UnfinishedError struct {
+	// Bound is the bound that ended the wait: ErrDrainTimeout, or the
+	// caller's context's error.
+	Bound error
+	// Closing reports that only the CloseNative step was left, which is
+	// never cut short. Before then holds what the earlier steps came to, as
+	// the outcome will: nil, unless one failed or a bound cut one short.
+	Closing bool
+	Before  error
+}
+
+// Error says that the close has not finished, why the wait for it ended and,
+// when only the native close is left, what failed before it.
+func (e *UnfinishedError) Error() string {
+	return "iqmq: the close has not finished: " + e.Unwrap().Error()
+}
+
+// Unwrap returns the bound, joined with Before unless Before names it.
+func (e *UnfinishedError) Unwrap() error {
+	switch {
+	case e.Before == nil:
+		return e.Bound
+	case errors.Is(e.Before, e.Bound):
+		return e.Before
+	default:
+		return errors.Join(e.Bound, e.Before)
+	}
+}
 
 // Phase is a step of the shutdown order. Phases are totally ordered and
 // a Lifecycle only ever moves forward through them.
@@ -253,7 +297,8 @@ type Steps struct {
 	// Commit commits the safe boundaries.
 	Commit func() error
 	// CloseNative releases the native resources. It runs last and always
-	// runs, whatever the earlier steps returned.
+	// runs, whatever the earlier steps returned. Nothing cuts it short, so a
+	// graceful Shutdown may return before it has (Lifecycle.Shutdown).
 	CloseNative func() error
 	// Interrupt releases the admitted operations parked in the native
 	// resources, for a handle whose placement is a round trip a broker may
@@ -323,6 +368,13 @@ type Lifecycle struct {
 	stuck     chan struct{}
 	stuckOnce sync.Once
 
+	// overdue is closed when the graceful callers whose bound has passed
+	// along with the run's may stop waiting for the run: with stuck, when the
+	// CloseNative step has outlived that bound by CloseGrace, or when a step
+	// says so (AwaitClose). It is closed at most once.
+	overdue     chan struct{}
+	overdueOnce sync.Once
+
 	// interruptOnce runs Steps.Interrupt at most once.
 	interruptOnce sync.Once
 
@@ -345,13 +397,22 @@ type Lifecycle struct {
 
 	once sync.Once
 	done chan struct{}
-	// err is the run's outcome: every step's error joined with the bound
-	// that cut a barrier short (phases). joined is the same outcome without
-	// the errors the beginning caller's context caused, a step that stopped
-	// because that context ended or a barrier it cut, and byBeginner says
-	// whether there were any: a caller that joined the run is told joined
-	// and its own context's error in their place (outcome). All three are
-	// written before done is closed.
+	// out is the run's outcome, written before done is closed. before is
+	// what the run had come to when only CloseNative was left, written before
+	// the phase becomes Closed.
+	out, before outcome
+	// closeErr is what CloseNative returned, written before done is closed.
+	closeErr error
+}
+
+// outcome is what a run came to.
+type outcome struct {
+	// err is every step's error joined with the bound that cut a barrier
+	// short (phases). joined is the same without the errors the beginning
+	// caller's context caused, a step that stopped because that context ended
+	// or a barrier it cut, and byBeginner says whether there were any: a
+	// caller that joined the run is told joined and its own context's error
+	// in their place (told).
 	err        error
 	joined     error
 	byBeginner bool
@@ -379,6 +440,7 @@ func New(cfg Config) *Lifecycle {
 		steps:   cfg.Steps,
 		done:    make(chan struct{}),
 		stuck:   make(chan struct{}),
+		overdue: make(chan struct{}),
 		dlqWake: make(chan struct{}, 1),
 	}
 	for i := range l.gates {
@@ -460,10 +522,16 @@ func (l *Lifecycle) Close() error { return l.run(context.Background(), false) }
 // returns its error.
 //
 // A caller whose bound expires while a phase barrier is still waiting for an
-// admitted operation, or a step is still in Await, returns ErrDrainTimeout,
-// or ctx's error when ctx is what ended the wait, rather than the run's
-// outcome; the run itself continues and still drains everything it holds.
-// The run's outcome reports the bound that cut the wait short as well, named
+// admitted operation, or a step is still in Await, returns an UnfinishedError
+// around ErrDrainTimeout, or around ctx's error when ctx is what ended the
+// wait, rather than the run's outcome; the run itself continues and still
+// drains everything it holds. So does one whose bound has passed while the
+// CloseNative step runs on, once the step has had CloseGrace past the bound,
+// or since it began when that was later: a native client's close takes no
+// context, and one that waited half a minute held Shutdown for it. Nothing cut
+// that step short, so the run's outcome names no bound for it.
+//
+// The run's outcome reports the bound that cut a wait short as well, named
 // as the wait was cut, so a caller told the outcome instead, because the run
 // finished as the bound passed, hears the same answer, and a context its
 // caller cancels afterwards changes nothing. A Shutdown that joined a run
@@ -473,10 +541,10 @@ func (l *Lifecycle) Close() error { return l.run(context.Background(), false) }
 //
 // A Shutdown that joined a run is bounded by its own ctx and drain deadline,
 // measured from its own arrival, and not by the run's: when its bound passes
-// first it returns that bound's error, ErrDrainTimeout or ctx's, and the run
-// goes on. So does one that joined a prompt Close. When the run's bound has
-// passed with its own, the run's waits are ending as well, and it waits for
-// the rest of the run as the caller that began it does.
+// first it returns that bound's error in an UnfinishedError, and the run goes
+// on. So does one that joined a prompt Close. When the run's bound has passed
+// with its own, the run's waits are ending as well, and it waits for the rest
+// of the run as the caller that began it does.
 func (l *Lifecycle) Shutdown(ctx context.Context) error { return l.run(ctx, true) }
 
 // StartClose begins the prompt run Close performs, unless a run has already
@@ -533,7 +601,7 @@ func (l *Lifecycle) begin(ctx context.Context, graceful bool, began func()) erro
 	}
 	select {
 	case <-l.done:
-		return l.err
+		return l.out.err
 	default:
 		return nil
 	}
@@ -562,7 +630,7 @@ func (l *Lifecycle) start(ctx context.Context, graceful bool, began func()) bool
 			}
 		}
 		go func() {
-			l.byBeginner, l.err, l.joined = l.phases(ctx, graceful, drain)
+			l.out = l.phases(ctx, graceful, drain)
 			close(l.done)
 		}()
 	})
@@ -585,64 +653,65 @@ func (l *Lifecycle) run(ctx context.Context, graceful bool) error {
 		// run waits for them too: see Steps for the one call they must not
 		// make, and StartClose for the caller that cannot wait.
 		<-l.done
-		return l.err
+		return l.out.err
 	}
-	// The report says a barrier is waiting past the *run's* bound. This
-	// caller has a bound of its own — its context, cut short by the drain
-	// deadline measured from its own arrival — and it is that one that ends
-	// its wait. The two are the same instant for the caller that started the
-	// run, and they are not for any later one: the report is a one-shot for
-	// the life of the handle, so a second Shutdown carrying a context of its
-	// own and no deadline used to be told the drain deadline had been
-	// exceeded without having waited at all.
+	// A caller has a bound of its own, its context cut short by the drain
+	// deadline measured from its own arrival, and that one ends its wait. It
+	// is the run's bound for the caller that started the run, and it is not
+	// for any later one: overdue is closed once for the life of the handle,
+	// so a second Shutdown that went by it alone, carrying a context of its
+	// own and no deadline, was told the drain deadline had been exceeded
+	// without having waited at all.
 	bctx, release := l.bounded(ctx, l.drainTimeout())
 	defer release()
-	// The caller that began the run waits for it until a wait reports itself
-	// stuck: its steps end at its bound, and what follows them, the
-	// settling, the commits and the close of the natives, is what Shutdown
-	// has done by the time it returns. A caller that joined the run is
-	// released by its own bound as well, unless the run's bound has passed
-	// with it: the run's waits are ending then too, and it waits for the
-	// rest as the beginner does. It used to wait for the run whatever its
-	// own bound said, so a Shutdown with a second to spare that joined one
-	// with an hour waited the hour, and a client's Shutdown with it.
-	own := bctx.Done()
-	if began {
-		own = nil
+	select {
+	case <-l.done:
+		return l.out.told(ctx, began)
+	case <-bctx.Done():
 	}
-	stuck := l.stuck
-	for {
+	// The run's bound has passed with this caller's, unless it joined a run
+	// with a longer one, which it leaves here. The run's waits are ending
+	// then, and what follows them, the settling, the commits and the close of
+	// the natives, is what Shutdown has done by the time it returns, unless
+	// the run says that one of them is taking too long.
+	if began || l.runBoundPassed() {
 		select {
 		case <-l.done:
-			return l.outcome(ctx, began)
-		case <-stuck:
-			stuck, own = nil, bctx.Done()
-		case <-own:
-			// Both can be ready at once, for a run that finished as the
-			// bound passed, and select picks at random between them. A
-			// finished run wins: there is nothing left for this caller to
-			// wait for, so it is told the outcome rather than a deadline
-			// that no longer bounds anything.
-			select {
-			case <-l.done:
-				return l.outcome(ctx, began)
-			default:
-			}
-			if stuck != nil && l.runBoundPassed() {
-				own = nil
-				continue
-			}
-			// A wait outlived this shutdown's bound, or the run is waiting
-			// under a longer one. The run goes on: it still waits for the
-			// operation and still drains what the operation places, so
-			// nothing is lost. The caller is told which of its own bounds
-			// ended its wait, exactly as a drain that timed out is.
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return ErrDrainTimeout
+		case <-l.overdue:
 		}
 	}
+	// The run may have finished as the bound passed. There is nothing left
+	// for this caller to wait for then, so it is told the outcome rather than
+	// a deadline that no longer bounds anything.
+	select {
+	case <-l.done:
+		return l.out.told(ctx, began)
+	default:
+	}
+	// The run goes on: it still waits for the operation or the close that
+	// outlived the bound, and still drains what the operation places, so
+	// nothing is lost. The caller is told which of its own bounds ended its
+	// wait, exactly as a drain that timed out is.
+	return l.unfinished(ctx, began)
+}
+
+// unfinished is what a graceful caller is told when its bound has passed
+// before the run finished.
+func (l *Lifecycle) unfinished(ctx context.Context, began bool) error {
+	e := &UnfinishedError{Bound: ctx.Err()}
+	if e.Bound == nil {
+		e.Bound = ErrDrainTimeout
+	}
+	select {
+	case <-l.stuck:
+		// Something was cut short, and may still be parked behind the phase
+		// the run has come to.
+	default:
+		if l.Phase() == Closed {
+			e.Closing, e.Before = true, l.before.told(ctx, began)
+		}
+	}
+	return e
 }
 
 // runBoundPassed reports whether the bound of the graceful run under way has
@@ -687,14 +756,39 @@ func (l *Lifecycle) runBoundPassed() bool {
 // It spins first, because what a step waits for has most often just been
 // told to stop and ends within a few yields. It must be called only from a
 // step, on the run's goroutine.
-func (l *Lifecycle) Await(done, enough <-chan struct{}) { l.await(done, enough, nil) }
+func (l *Lifecycle) Await(done, enough <-chan struct{}) { l.await(done, enough, nil, l.awaitCut) }
+
+// AwaitClose is Await for a close that nothing cuts short, such as the one a
+// client's child handle still has going when the client comes to its own. A
+// graceful Shutdown's caller returns at its bound as it does under Await, but
+// the run does not report itself stuck, the Interrupt step does not run, and
+// the outcome names no bound. The caller is not kept for CloseGrace more: it is
+// for a close that has been given that, by the child's own Shutdown
+// (AwaitQuietly).
+func (l *Lifecycle) AwaitClose(done, enough <-chan struct{}) {
+	l.await(done, enough, nil, l.reportOverdue)
+}
+
+// AwaitQuietly is AwaitClose for a close that nobody has given its CloseGrace
+// yet. It reports nothing, so the caller stays until the CloseNative step it is
+// called from has outlived the bound by that much.
+func (l *Lifecycle) AwaitQuietly(done, enough <-chan struct{}) { l.await(done, enough, nil, nil) }
+
+// Cut reports that a bound cut short an operation the calling step will wait
+// for no longer, as Await reports one it goes on waiting for. A client's close
+// calls it for a handle that was only closing when its Shutdown returned and
+// has since reported itself stuck. The outcome names the run's bound, the
+// caller's context's error or ErrDrainTimeout. While that has not passed, the
+// bound was the handle's own, and the outcome names ErrDrainTimeout. It must be
+// called only from a step, on the run's goroutine.
+func (l *Lifecycle) Cut() { l.awaitCut() }
 
 // AwaitWithin is Await with a limit of its own and no enough: it also stops
 // waiting once limit delivers, and reports whether done was closed by then.
 // It is for a step that has already done everything that could end what it
 // waits for, and only gives that a moment to finish.
 func (l *Lifecycle) AwaitWithin(done <-chan struct{}, limit <-chan time.Time) bool {
-	l.await(done, nil, limit)
+	l.await(done, nil, limit, l.awaitCut)
 	select {
 	case <-done:
 		return true
@@ -703,8 +797,9 @@ func (l *Lifecycle) AwaitWithin(done <-chan struct{}, limit <-chan time.Time) bo
 	}
 }
 
-// await is Await and AwaitWithin. A nil enough or limit never ends the wait.
-func (l *Lifecycle) await(done, enough <-chan struct{}, limit <-chan time.Time) {
+// await is Await, AwaitClose and AwaitWithin. A nil enough or limit never ends
+// the wait, and cut is called once if the bound passes first.
+func (l *Lifecycle) await(done, enough <-chan struct{}, limit <-chan time.Time, cut func()) {
 	for range spinRounds {
 		select {
 		case <-done:
@@ -717,7 +812,7 @@ func (l *Lifecycle) await(done, enough <-chan struct{}, limit <-chan time.Time) 
 		}
 		runtime.Gosched()
 	}
-	if l.awaitCut != nil {
+	if cut != nil {
 		select {
 		case <-done:
 			return
@@ -735,7 +830,7 @@ func (l *Lifecycle) await(done, enough <-chan struct{}, limit <-chan time.Time) 
 				return
 			default:
 			}
-			l.awaitCut()
+			cut()
 		}
 	}
 	select {
@@ -751,8 +846,20 @@ func (l *Lifecycle) await(done, enough <-chan struct{}, limit <-chan time.Time) 
 // drain under a long bound another caller gave it.
 func (l *Lifecycle) Stuck() <-chan struct{} { return l.stuck }
 
-// outcome is the run's outcome as a graceful caller is told it, once the run
-// has finished. The caller that began the run is told the run's own. One that
+// Overdue is closed once a caller of Shutdown that began the run would have
+// returned without waiting for the end of it: when the run is stuck (Stuck),
+// or when its CloseNative step has outlived the bound by CloseGrace. It is for
+// a client that waits for a child without a Shutdown of its own. Only Stuck
+// says that the backend may be closed under the handle.
+func (l *Lifecycle) Overdue() <-chan struct{} { return l.overdue }
+
+// CloseErr returns what the CloseNative step returned, for a client that has
+// already counted what the steps before it came to (UnfinishedError.Before).
+// It must be called only once Done is closed.
+func (l *Lifecycle) CloseErr() error { return l.closeErr }
+
+// told is the outcome as a graceful caller is told it, once the run has
+// finished. The caller that began the run is told the run's own. One that
 // joined it is told the drain deadline that cut the run short, which bounds
 // every caller alike, and every step error, but not the cancellation of the
 // beginner's context: in its place it hears its own context's error, or
@@ -762,20 +869,17 @@ func (l *Lifecycle) Stuck() <-chan struct{} { return l.stuck }
 // still running, as well as for a barrier that context cut short: only the
 // barrier's cut used to be kept from a joiner, and the drain is the usual way
 // a beginner's context ends a graceful run.
-func (l *Lifecycle) outcome(ctx context.Context, began bool) error {
-	if began || !l.byBeginner {
-		return l.err
+func (o outcome) told(ctx context.Context, began bool) error {
+	if began || !o.byBeginner {
+		return o.err
 	}
-	return errors.Join(l.joined, ctx.Err())
+	return errors.Join(o.joined, ctx.Err())
 }
 
 // phases walks the order. Every step runs, whatever the previous one
 // returned: a handle that failed to flush must still close its natives. It
-// returns whether the beginning caller's context caused any of the errors;
-// the run's outcome, every step's error joined with the bound that cut a
-// barrier short; and the same outcome without the errors that context caused
-// (outcome).
-func (l *Lifecycle) phases(ctx context.Context, graceful bool, drain time.Duration) (byBeginner bool, err, joined error) {
+// returns the run's outcome.
+func (l *Lifecycle) phases(ctx context.Context, graceful bool, drain time.Duration) outcome {
 	var errs [4]error
 	// kept is each waiting step's error without the branches that are ctx's
 	// own, ctx being the beginning caller's context, and dropped says
@@ -815,7 +919,8 @@ func (l *Lifecycle) phases(ctx context.Context, graceful bool, drain time.Durati
 		// behind the operation it interrupts (Steps.Interrupt).
 		cut = func() {
 			if cutErr == nil {
-				cutErr = l.timeout(ctx, bctx, bctx.Err())
+				// The bound is still ahead only for a step's own Cut.
+				cutErr = l.timeout(ctx, bctx, cmp.Or[error](bctx.Err(), ErrDrainTimeout))
 			}
 			l.reportStuck()
 			l.interrupt()
@@ -870,35 +975,74 @@ func (l *Lifecycle) phases(ctx context.Context, graceful bool, drain time.Durati
 		errs[3] = l.steps.Commit()
 	}
 
-	l.enter(Closed, bound, cut)
-	var closeErr error
-	if l.steps.CloseNative != nil {
-		closeErr = l.steps.CloseNative()
-	}
-	// A barrier the bound cut short interrupted an operation the shutdown
-	// had admitted, so the shutdown did not finish within its bound however
-	// soon the interrupted operation then left. The run says so. It used to
-	// say nothing, and a Shutdown that stopped waiting at its bound and a
-	// run that finished at the same moment raced to answer: its caller was
-	// told nil or the bound at random, and a later Close nil.
-	if cutErr != nil && reported(errs[:], cutErr) {
-		cutErr = nil
-	}
-	err = errors.Join(errs[0], errs[1], errs[2], errs[3], closeErr, cutErr)
-	// A cut that is not the drain deadline is the beginning caller's
-	// context, which bounds no other caller.
-	if cutErr != nil && !errors.Is(cutErr, ErrDrainTimeout) {
-		byBeginner, cutErr = true, nil
-	}
-	for i := range kept {
-		if dropped[i] {
-			byBeginner, errs[i] = true, kept[i]
+	// come is what the run has come to, with closeErr from the CloseNative
+	// step.
+	come := func(closeErr error) outcome {
+		errs, cutErr := errs, cutErr
+		// A barrier the bound cut short interrupted an operation the shutdown
+		// had admitted, so the shutdown did not finish within its bound
+		// however soon the interrupted operation then left. The run says so.
+		// It used to say nothing, and a Shutdown that stopped waiting at its
+		// bound and a run that finished at the same moment raced to answer:
+		// its caller was told nil or the bound at random, and a later Close
+		// nil.
+		if cutErr != nil && reported(errs[:], cutErr) {
+			cutErr = nil
+		}
+		err := errors.Join(errs[0], errs[1], errs[2], errs[3], closeErr, cutErr)
+		byBeginner := false
+		// A cut that is not the drain deadline is the beginning caller's
+		// context, which bounds no other caller.
+		if cutErr != nil && !errors.Is(cutErr, ErrDrainTimeout) {
+			byBeginner, cutErr = true, nil
+		}
+		for i := range kept {
+			if dropped[i] {
+				byBeginner, errs[i] = true, kept[i]
+			}
+		}
+		if !byBeginner {
+			return outcome{err: err, joined: err}
+		}
+		return outcome{
+			err: err, joined: errors.Join(errs[0], errs[1], errs[2], errs[3], closeErr, cutErr), byBeginner: true,
 		}
 	}
-	if !byBeginner {
-		return false, err, err
+	l.before = come(nil)
+	l.enter(Closed, bound, cut)
+	if l.steps.CloseNative != nil {
+		l.closeErr = l.closeNative(graceful, bound)
 	}
-	return true, err, errors.Join(errs[0], errs[1], errs[2], errs[3], closeErr, cutErr)
+	return come(l.closeErr)
+}
+
+// closeNative runs the CloseNative step, and beside a graceful run's watches
+// for one still going CloseGrace after the bound, or after it began when that
+// was later, which no graceful caller waits for any longer (overdue).
+func (l *Lifecycle) closeNative(graceful bool, bound <-chan struct{}) error {
+	if !graceful || bound == nil {
+		return l.steps.CloseNative()
+	}
+	closed, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-closed:
+			return
+		case <-bound:
+		}
+		t := l.clock.NewTimer(CloseGrace)
+		defer t.Stop()
+		select {
+		case <-closed:
+		case <-t.C():
+			l.reportOverdue()
+		}
+	}()
+	err := l.steps.CloseNative()
+	close(closed)
+	<-watched
+	return err
 }
 
 // withoutContext returns a waiting step's error, as timeout named it, without
@@ -998,8 +1142,16 @@ func (l *Lifecycle) enter(p Phase, bound <-chan struct{}, cut func()) {
 }
 
 // reportStuck releases whoever is waiting on a graceful Shutdown when a
-// barrier is still waiting past that shutdown's bound.
-func (l *Lifecycle) reportStuck() { l.stuckOnce.Do(func() { close(l.stuck) }) }
+// barrier is still waiting past that shutdown's bound. Stuck closes first, so
+// that a caller released by overdue can tell the two apart (unfinished).
+func (l *Lifecycle) reportStuck() {
+	l.stuckOnce.Do(func() { close(l.stuck) })
+	l.reportOverdue()
+}
+
+// reportOverdue releases the graceful callers whose bound has passed along
+// with the run's.
+func (l *Lifecycle) reportOverdue() { l.overdueOnce.Do(func() { close(l.overdue) }) }
 
 // interrupt runs the Interrupt step, once.
 func (l *Lifecycle) interrupt() {

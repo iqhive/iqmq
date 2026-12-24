@@ -81,10 +81,12 @@ func (m *Model) Snapshot() Snapshot {
 //     already barred, so every guarantee below would be read off a phase the
 //     handle had left.
 //   - CloseIdempotent: however many goroutines call Close or Shutdown, the
-//     sequence runs at most once, and a caller returns only once the handle
-//     is Closed. That is the specification's "idempotent, concurrency-safe Close": a
-//     second Close observes the first one's outcome rather than a half-closed
-//     handle.
+//     sequence runs at most once, and no caller is told its outcome before the
+//     handle is Closed. That is the specification's "idempotent,
+//     concurrency-safe Close": a second Close observes the first one's outcome
+//     rather than a half-closed handle. A graceful caller may stop waiting at
+//     its own bound first. It is told that the close has not finished, and the
+//     run goes on. The model has no such caller (models/tla/TRACE.md).
 //   - NoPublishAfterStopAccept: no publication is placed once the phase has
 //     passed StopAccept. This is the engine's recurring close-race defect
 //     class stated as a property: a record placed into a lane the settling

@@ -553,7 +553,7 @@ func generalScenarios() []Scenario {
 				if st := c.Stats(); st.InFlight != 0 {
 					return failf("a shut-down consumer holds %d deliveries in flight, want 0", st.InFlight)
 				}
-				return nil
+				return shutdownOutstanding(ctx, e)
 			},
 		},
 

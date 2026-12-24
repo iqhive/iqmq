@@ -997,38 +997,38 @@ func TestAJoiningShutdownReturnsAtItsOwnBound(t *testing.T) {
 	})
 }
 
+// sharedBounds are the two ways a run's bound and its joiner's fall at the
+// same instant, a second after both began.
+var sharedBounds = []struct {
+	name  string
+	drain time.Duration
+	ctx   func() (context.Context, context.CancelFunc)
+	want  error
+}{
+	{"context", time.Hour, func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), time.Second)
+	}, context.DeadlineExceeded},
+	{"drain deadline", time.Second, func() (context.Context, context.CancelFunc) {
+		return context.WithCancel(context.Background())
+	}, ErrDrainTimeout},
+}
+
 // TestAJoinerSharingTheRunsBoundWaitsForTheClose is the other side of
 // TestAJoiningShutdownReturnsAtItsOwnBound: a joiner whose bound passes with
 // the run's waits for the rest of the run, the settling, the commits and the
 // close of the natives, as the caller that began it does. A client begins
 // each consumer's shutdown under its own context and then joins it, so its
 // bound and the consumer run's fall at the same instant; one released there
-// would close the backend under a source still closing.
+// would report every drain that used up its bound as a close that had not
+// finished.
 func TestAJoinerSharingTheRunsBoundWaitsForTheClose(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		drain time.Duration
-		ctx   func() (context.Context, context.CancelFunc)
-		want  error
-	}{
-		{"context", time.Hour, func() (context.Context, context.CancelFunc) {
-			return context.WithTimeout(context.Background(), time.Second)
-		}, context.DeadlineExceeded},
-		{"drain deadline", time.Second, func() (context.Context, context.CancelFunc) {
-			return context.WithCancel(context.Background())
-		}, ErrDrainTimeout},
-	} {
+	for _, tc := range sharedBounds {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				closedAt := make(chan time.Duration, 1)
 				var start time.Time
 				l := New(Config{DrainTimeout: tc.drain, Steps: Steps{
-					Drain: waitForCtx,
-					CloseNative: func() error {
-						time.Sleep(time.Minute)
-						closedAt <- time.Since(start)
-						return nil
-					},
+					Drain:       waitForCtx,
+					CloseNative: func() error { time.Sleep(CloseGrace / 2); return errNative },
 				}})
 				ctx, cancel := tc.ctx()
 				defer cancel()
@@ -1037,15 +1037,290 @@ func TestAJoinerSharingTheRunsBoundWaitsForTheClose(t *testing.T) {
 					t.Fatalf("StartShutdown = %v", err)
 				}
 				err := l.Shutdown(ctx)
-				took := time.Since(start)
-				if !errors.Is(err, tc.want) {
-					t.Errorf("the joining Shutdown = %v, want %v", err, tc.want)
+				if took, want := time.Since(start), time.Second+CloseGrace/2; took != want {
+					t.Errorf("the joining Shutdown returned after %v, want %v, as the natives closed", took, want)
 				}
-				if at := <-closedAt; took < at {
-					t.Errorf("the joining Shutdown returned after %v, before the natives closed at %v", took, at)
+				if !errors.Is(err, tc.want) || !errors.Is(err, errNative) || unfinished(err) {
+					t.Errorf("the joining Shutdown = %v, want the run's outcome, %v and %v", err, tc.want, errNative)
 				}
 			})
 		})
+	}
+}
+
+// errNative is what a native client's close fails with here.
+var errNative = errors.New("the native close failed")
+
+// unfinished reports whether err says that the close has not finished.
+func unfinished(err error) bool {
+	_, ok := errors.AsType[*UnfinishedError](err)
+	return ok
+}
+
+// TestShutdownReturnsWhileTheNativesStillClose: a driver's close of a source,
+// a sink or a backend takes no context, and some take half a minute. Shutdown
+// waited for it whatever its bound said, so a caller with a second to spare
+// waited the minute. It gives the close a moment past the bound and then says
+// that it has not finished, and the close goes on: a Close, or a Shutdown
+// with the time for it, waits for the end of it and hears what it came to.
+func TestShutdownReturnsWhileTheNativesStillClose(t *testing.T) {
+	for _, tc := range sharedBounds {
+		for _, joins := range []bool{false, true} {
+			name := tc.name + "/began it"
+			if joins {
+				name = tc.name + "/joined it"
+			}
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					l := New(Config{DrainTimeout: tc.drain, Steps: Steps{
+						CloseNative: func() error { time.Sleep(time.Minute); return errNative },
+					}})
+					ctx, cancel := tc.ctx()
+					defer cancel()
+					start := time.Now()
+					if joins {
+						if err := l.StartShutdown(ctx); err != nil {
+							t.Fatalf("StartShutdown = %v", err)
+						}
+					}
+					err := l.Shutdown(ctx)
+					if took, want := time.Since(start), time.Second+CloseGrace; took != want {
+						t.Errorf("Shutdown returned after %v, want %v", took, want)
+					}
+					if !unfinished(err) || !errors.Is(err, tc.want) || errors.Is(err, errNative) {
+						t.Errorf("Shutdown = %v, want an unfinished close and %v", err, tc.want)
+					}
+					if !strings.Contains(err.Error(), "the close has not finished") {
+						t.Errorf("Shutdown's error reads %q, which does not say that the close has not finished", err)
+					}
+					select {
+					case <-l.Stuck():
+						t.Error("the run reports itself stuck, which lets a client close the backend under the native close")
+					default:
+					}
+					// One whose own bound passes meanwhile is told the same
+					// at that bound, with no moment more.
+					again, cancelAgain := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancelAgain()
+					from := time.Now()
+					err = l.Shutdown(again)
+					if took := time.Since(from); took != min(10*time.Second, tc.drain) || !unfinished(err) {
+						t.Errorf("a second Shutdown = %v after %v, want an unfinished close at its own bound", err, took)
+					}
+					if err := l.Close(); !errors.Is(err, errNative) || errors.Is(err, tc.want) || unfinished(err) {
+						t.Errorf("Close = %v, want what the native close came to, %v, and no bound: it cut nothing short", err, errNative)
+					}
+					if took := time.Since(start); took != time.Minute {
+						t.Errorf("Close returned after %v, want a minute, as the native close ended", took)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestShutdownGivesTheNativeCloseItsMoment: the moment a native close is given
+// is counted from the bound, or from when the close began when the drain had
+// used the bound up. A close that ends within it is waited for, and Shutdown
+// returns the run's outcome.
+func TestShutdownGivesTheNativeCloseItsMoment(t *testing.T) {
+	const bound = time.Second
+	for _, tc := range []struct {
+		name         string
+		drain, close time.Duration
+		want         time.Duration
+		finished     bool
+	}{
+		{"a close within the bound", 0, bound / 2, bound / 2, true},
+		{"a close across the bound", 0, bound + CloseGrace/2, bound + CloseGrace/2, true},
+		{"a close across the bound and the moment", 0, time.Minute, bound + CloseGrace, false},
+		{"a close behind a drain that used up the bound", time.Hour, CloseGrace / 2, bound + CloseGrace/2, true},
+		{"a long close behind such a drain", time.Hour, time.Minute, bound + CloseGrace, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := New(Config{DrainTimeout: bound, Steps: Steps{
+					Drain: func(ctx context.Context) error {
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-time.After(tc.drain):
+							return nil
+						}
+					},
+					CloseNative: func() error { time.Sleep(tc.close); return nil },
+				}})
+				start := time.Now()
+				err := l.Shutdown(context.Background())
+				if took := time.Since(start); took != tc.want || unfinished(err) == tc.finished {
+					t.Errorf("Shutdown = %v after %v, want finished=%v at %v", err, took, tc.finished, tc.want)
+				}
+				cut := tc.drain > bound
+				if tc.finished && cut != errors.Is(err, ErrDrainTimeout) {
+					t.Errorf("Shutdown = %v, want the drain deadline only when it cut the drain (%v)", err, cut)
+				}
+				if err := l.Close(); cut != errors.Is(err, ErrDrainTimeout) || unfinished(err) {
+					t.Errorf("Close = %v, want the drain deadline only when it cut the drain (%v)", err, cut)
+				}
+			})
+		})
+	}
+}
+
+// TestAnUnfinishedCloseIsReportedWithWhatFailedBeforeIt: a caller released
+// before the native close has ended hears what the steps before it failed
+// with, which it used to hear once the close had. A joiner is still not told
+// the beginner's cancellation there.
+func TestAnUnfinishedCloseIsReportedWithWhatFailedBeforeIt(t *testing.T) {
+	errFlush := errors.New("the flush failed")
+	synctest.Test(t, func(t *testing.T) {
+		l := New(Config{DrainTimeout: time.Hour, Steps: Steps{
+			Flush:       func(context.Context) error { return errFlush },
+			Drain:       waitForCtx,
+			CloseNative: func() error { time.Sleep(time.Minute); return errNative },
+		}})
+		ctx, cancel := context.WithCancel(context.Background())
+		began := make(chan error, 1)
+		go func() { began <- l.Shutdown(ctx) }()
+		synctest.Wait()
+		cancel()
+		joined := make(chan error, 1)
+		go func() {
+			jctx, jcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer jcancel()
+			joined <- l.Shutdown(jctx)
+		}()
+		if err := <-began; !unfinished(err) || !errors.Is(err, errFlush) || !errors.Is(err, context.Canceled) {
+			t.Errorf("the beginning Shutdown = %v, want an unfinished close, its cancellation and %v", err, errFlush)
+		}
+		err := <-joined
+		if !unfinished(err) || !errors.Is(err, errFlush) || !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Errorf("the joining Shutdown = %v, want an unfinished close, its own deadline and %v, not the beginner's cancellation", err, errFlush)
+		}
+		if err := l.Close(); !errors.Is(err, errFlush) || !errors.Is(err, errNative) || unfinished(err) {
+			t.Errorf("Close = %v, want %v and %v", err, errFlush, errNative)
+		}
+	})
+}
+
+// TestAwaitCloseReleasesShutdownAndCutsNothing: a step waiting for another
+// handle's close, as a client's does for a child whose driver is still closing
+// it, releases Shutdown at the bound as Await does, without a moment more:
+// the child's own Shutdown has given its close one. The wait cuts nothing, so
+// the run neither reports itself stuck nor interrupts anything, and its
+// outcome does not name the bound.
+func TestAwaitCloseReleasesShutdownAndCutsNothing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		held := make(chan struct{})
+		var interrupts atomic.Int32
+		l := New(Config{DrainTimeout: time.Second, Steps: Steps{Interrupt: func() { interrupts.Add(1) }}})
+		l.steps.CloseNative = func() error { l.AwaitClose(held, nil); return errNative }
+		start := time.Now()
+		err := l.Shutdown(context.Background())
+		if took := time.Since(start); took != time.Second || !unfinished(err) || !errors.Is(err, ErrDrainTimeout) {
+			t.Errorf("Shutdown = %v after %v, want an unfinished close at the drain deadline, 1s", err, took)
+		}
+		synctest.Wait()
+		select {
+		case <-l.Stuck():
+			t.Error("the run reports itself stuck")
+		default:
+		}
+		close(held)
+		if err := l.Close(); !errors.Is(err, errNative) || errors.Is(err, ErrDrainTimeout) {
+			t.Errorf("Close = %v, want %v and no bound", err, errNative)
+		}
+		if n := interrupts.Load(); n != 0 {
+			t.Errorf("the Interrupt step ran %d times for a wait that cut nothing", n)
+		}
+	})
+}
+
+// TestAwaitQuietlyLeavesTheCloseItsMoment: a step waiting for a close that
+// nobody has given its moment yet keeps Shutdown for it. One that ends in the
+// moment is reported as the run's outcome, and one that goes on as unfinished.
+// Neither is cut short, so nothing names the bound.
+func TestAwaitQuietlyLeavesTheCloseItsMoment(t *testing.T) {
+	const bound = time.Second
+	for _, tc := range []struct {
+		takes, want time.Duration
+	}{
+		{bound + CloseGrace/2, bound + CloseGrace/2},
+		{time.Minute, bound + CloseGrace},
+	} {
+		t.Run(tc.takes.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				held := make(chan struct{})
+				time.AfterFunc(tc.takes, func() { close(held) })
+				l := New(Config{DrainTimeout: bound})
+				l.steps.CloseNative = func() error { l.AwaitQuietly(held, nil); return errNative }
+				start := time.Now()
+				err := l.Shutdown(context.Background())
+				if took := time.Since(start); took != tc.want || unfinished(err) != (tc.takes > tc.want) {
+					t.Errorf("Shutdown = %v after %v, want it back at %v", err, took, tc.want)
+				}
+				if err := l.Close(); !errors.Is(err, errNative) || errors.Is(err, ErrDrainTimeout) {
+					t.Errorf("Close = %v, want %v and no bound", err, errNative)
+				}
+			})
+		})
+	}
+}
+
+// TestCutBeforeTheBoundNamesTheDrainDeadline: what a step gives up on may have
+// been cut by a bound that is not the run's, a handle's own. The outcome says
+// that something was cut, and Shutdown's caller, whose bound is still ahead,
+// waits for it.
+func TestCutBeforeTheBoundNamesTheDrainDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := New(Config{DrainTimeout: time.Minute})
+		l.steps.CloseNative = func() error { l.Cut(); time.Sleep(time.Second); return nil }
+		start := time.Now()
+		if err := l.Shutdown(t.Context()); time.Since(start) != time.Second || !errors.Is(err, ErrDrainTimeout) || unfinished(err) {
+			t.Errorf("Shutdown = %v after %v, want the drain deadline once the step had ended at 1s", err, time.Since(start))
+		}
+	})
+}
+
+// TestCutNamesTheBoundThatPassed: a step that gives up on an operation still
+// parked when a close ended says so with Cut. The outcome names the bound that
+// had passed, and a caller that joined the run is not told of a context that is
+// not its own.
+func TestCutNamesTheBoundThatPassed(t *testing.T) {
+	for _, tc := range sharedBounds {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := New(Config{DrainTimeout: tc.drain})
+				l.steps.CloseNative = func() error { time.Sleep(time.Minute); l.Cut(); return nil }
+				ctx, cancel := tc.ctx()
+				defer cancel()
+				if err := l.Shutdown(ctx); !unfinished(err) {
+					t.Errorf("Shutdown = %v, want an unfinished close", err)
+				}
+				joined := l.Shutdown(context.Background())
+				drain := tc.want == ErrDrainTimeout //nolint:errorlint // which of the two the case is about
+				if (joined != nil) != drain {
+					t.Errorf("a later Shutdown = %v, want the bound only when it is the drain deadline", joined)
+				}
+				err := l.Close()
+				if named := err != nil && strings.Contains(err.Error(), "drain deadline"); !errors.Is(err, tc.want) || named != drain {
+					t.Errorf("Close = %v, want %v", err, tc.want)
+				}
+				if !isClosed(l.Stuck()) {
+					t.Error("the run does not report itself stuck")
+				}
+			})
+		})
+	}
+}
+
+// isClosed reports whether ch is closed.
+func isClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
 	}
 }
 

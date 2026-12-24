@@ -401,6 +401,10 @@ action of this specification is skipped or reordered by that — the barrier
 never abandons the placement it is waiting for, which is what
 `NoPublishAfterStopAccept` and `NoLostInFlight` depend on — so what the model
 does not describe is when a caller stops looking, not what the handle does.
+Such a caller can also leave while the driver's own close of its natives runs,
+up to a second past its bound, and the error it gets says that the close has not
+finished. Phase `closed` is entered before that close begins, so a handle in it
+may still have a native closing: the model spends no time in that step.
 `TestShutdownBarrierHonoursTheDrainDeadline` and
 `TestShutdownBarrierHonoursTheCallerContext` check both halves: the caller
 returns on its bound, and the run still reaches `Closed`.

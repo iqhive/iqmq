@@ -347,7 +347,8 @@ type ClosingBackend interface {
 	// consumer, and their closes and Backend.Close follow it. Client.Shutdown
 	// calls it once every handle's own shutdown has returned, and only
 	// Backend.Close follows it there. Each handle has closed by then, or the
-	// shutdown's bound cut its wait short, with an operation still parked or
+	// shutdown's bound ended its wait, with an operation still parked, with
+	// the driver's own Close of the handle's sink or source still running, or
 	// with a close another caller began still going, a prompt Close or a
 	// publisher's Shutdown under a longer bound. Such a handle's close goes
 	// on and may reach its sink or source after BeginClose. A consumer still

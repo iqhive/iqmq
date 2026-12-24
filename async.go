@@ -576,6 +576,7 @@ func (p *PublisherHandle) PublishAsync(ctx context.Context, m *Message, done fun
 	// complete it; deliverResult counts it out (flushAdmitted).
 	ap.gen = p.gen.Load()
 	p.genPending[ap.gen&1].Add(1)
+	p.genAdmitted.Add(1) // after genPending, so that a Flush begun once this is read waits for it
 	ap.tbl = tbl
 	ap.tok.Store(uint64(tok))
 	if p.hooks.OnPublishStart != nil || p.hooks.OnPublishDone != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/iqhive/iqmq/internal/clock"
 	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/internal/leasectx"
+	"github.com/iqhive/iqmq/internal/lifecycle"
 )
 
 // DefaultDrainTimeout is how long a shutting-down runner waits for the
@@ -401,6 +402,11 @@ func WithLeaseExtension(lead time.Duration) RunOption {
 // waits for them, because an abandoned handler is an unsettled delivery the
 // caller was told nothing about. A handler that ignores its context therefore
 // still delays Run's return; one that reads it stops.
+//
+// A run with WithDeadLetter closes its dead-letter publisher once the handlers
+// have returned. It waits for a driver that is slow to do that until d has
+// passed, and up to a second more. The close then goes on behind Run, and the
+// client's Close and Shutdown wait for it.
 //
 // It is also the bound of a graceful Shutdown of the consumer, measured from
 // when the Shutdown began, or from when Run began draining if that was
@@ -1922,6 +1928,7 @@ func (r *runner) halt(err error) {
 // the deadline source go after it for the same reason: a dead-letter
 // publication is made while the delivery it is about is still unsettled.
 func (r *runner) shutdown() {
+	until := r.c.clock.Now().Add(r.cfg.drainTimeout)
 	if r.stopFetch != nil {
 		r.stopFetch()
 	}
@@ -1945,13 +1952,7 @@ func (r *runner) shutdown() {
 		// dead-letter anything; the publications that were in flight have
 		// returned, and the context that bounded them ends here.
 		r.stopDLQ()
-		// Close and not Shutdown(ctx), deliberately: every dead-letter
-		// publication this runner makes is synchronous and has returned
-		// before the lane that made it finished draining, so there is
-		// nothing admitted left to flush — and Run's own context may be the
-		// cancelled one that ended the run, which would make a graceful
-		// shutdown a prompt close with extra steps.
-		_ = r.dlq.Close()
+		r.closeDLQ(until)
 	}
 	if r.leases != nil {
 		r.leases.close()
@@ -1962,6 +1963,36 @@ func (r *runner) shutdown() {
 	// Last: the handlers are gone, so nothing is using the context any more,
 	// and vet's lostcancel is satisfied on every path out of newRunner too.
 	r.stopHandlers()
+}
+
+// closeDLQ closes the dead-letter publisher. It waits for a driver that is slow
+// to close the sink until the drain's patience ends, at until or when it is cut
+// short (cutHandlers), and then for a second more, as a Shutdown does
+// (lifecycle.CloseGrace). After that the close goes on behind Run, and the
+// client, which lists the publisher until it has closed, waits for it before it
+// closes the backend. The driver's close takes no context, and one of a minute
+// used to hold Run for all of it.
+//
+// It begins the prompt close and not a graceful one, deliberately: every
+// dead-letter publication this runner makes is synchronous and has returned
+// before the lane that made it finished draining, so there is nothing admitted
+// left to flush.
+func (r *runner) closeDLQ(until time.Time) {
+	r.dlq.beginClose()
+	patience := r.c.clock.NewTimer(until.Sub(r.c.clock.Now()))
+	defer patience.Stop()
+	select {
+	case <-r.dlq.finished():
+		return
+	case <-patience.C():
+	case <-r.runCtx.Done():
+	}
+	grace := r.c.clock.NewTimer(lifecycle.CloseGrace)
+	defer grace.Stop()
+	select {
+	case <-r.dlq.finished():
+	case <-grace.C():
+	}
 }
 
 // drain waits for the handlers already in flight, bounded by the drain

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	mq "github.com/iqhive/iqmq"
@@ -121,6 +122,51 @@ func publishN(ctx context.Context, p *mq.PublisherHandle, n int, prefix string) 
 		m := &mq.Message{Body: []byte(prefix + strconv.Itoa(i))}
 		if err := p.Publish(ctx, m); err != nil {
 			return failf("publishing %s%d: %v", prefix, i, err)
+		}
+	}
+	return nil
+}
+
+// shutdownOutstanding shuts the scenario's client down while several publishers
+// have asynchronous publications outstanding, and checks that each of those was
+// confirmed, once, by the time Shutdown returned. The client flushes and closes
+// its publishers side by side, so the driver closes several sinks of one
+// connection at the same moment.
+func shutdownOutstanding(ctx context.Context, e *Env) error {
+	const publishers, each = 8, 8
+	var pubs [publishers]*mq.PublisherHandle
+	for i := range pubs {
+		p, err := e.Publisher(ctx, mq.PublisherConfig{})
+		if err != nil {
+			return failf("opening publisher %d of %d: %v", i+1, publishers, err)
+		}
+		pubs[i] = p
+	}
+	var mu sync.Mutex
+	var calls [publishers * each]int
+	var failed error
+	for n := range calls {
+		m := &mq.Message{Body: []byte("outstanding-" + strconv.Itoa(n))}
+		if err := pubs[n%publishers].PublishAsync(ctx, m, func(res mq.PublishResult) {
+			mu.Lock()
+			defer mu.Unlock()
+			calls[n]++
+			failed = errors.Join(failed, res.Err)
+		}); err != nil {
+			return failf("PublishAsync %d: %v", n, err)
+		}
+	}
+	if err := e.Client.Shutdown(ctx); err != nil {
+		return failf("shutting the client down with publications outstanding on %d publishers: %v", publishers, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if failed != nil {
+		return failf("publications outstanding as the client was shut down failed: %v", failed)
+	}
+	for n := range calls {
+		if calls[n] != 1 {
+			return failf("the callback of publication %d had run %d times once the client was shut down, want once", n, calls[n])
 		}
 	}
 	return nil

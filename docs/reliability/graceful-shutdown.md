@@ -18,11 +18,16 @@ which matters, because a `defer consumer.Close()` inside a function whose
 caller already called `Shutdown` is the normal shape of Go code and must not be
 an error.
 
-`Close` is the prompt version, for when the deadline has passed and you would
-rather lose the in-flight work than the process.
+`Close` is the prompt version, for when you would rather lose the in-flight
+work than wait for it. It has no deadline. After a `Shutdown` that returned at
+its deadline with the close unfinished, as its error then says, a `Close` waits
+for the end of that close, however long the driver takes. When the process
+cannot wait for that, exit, or call `Shutdown` again with a new deadline.
 
 A `Close` after `Shutdown` returns what that shutdown came to, every time you
-call it, so every caller gets the same answer. `Shutdown` reports its bound
+call it, so every caller gets the same answer. If `Shutdown` returned before
+the close had finished, as its error then says, `Close` waits for the end of
+it. `Shutdown` reports its bound
 when the bound cut a wait short, such as a handler still running or a
 settlement still with the broker. Given a context that has already ended, that
 can also be one of the short waits every shutdown makes, such as a driver's
@@ -66,13 +71,21 @@ For a client, step 1 refuses `Client.Publish` and new handles at once, and
 the handles it already opened stop in their own steps. Its consumers all stop
 fetching together as step 3 begins. Its publishers keep accepting until the
 consumers have drained, because a handler that is still draining may
-publish, and they flush again before they close. A publisher whose own
-`Close` or `Shutdown` is already under way is left to it: the client's
-`Shutdown` does not flush it again, waits for that close when it is still
-under way as the publishers are drained, and reports its outcome then. The
-whole of a client's `Shutdown` fits inside one bound, measured from when it
-began: the longest drain timeout among its consumers' runs, and 30 seconds at
-least.
+publish, and they flush again before they close. They all go on accepting
+through that flush, so a `PublishAsync` callback can publish on another
+publisher, and `Shutdown` sends that as well. It goes round again while the
+callbacks publish more, once for each publisher at most. Then they stop one after
+another, in the order you opened them, each with a last flush. If goroutines of
+your own still publish at that point, open a publisher before the ones its
+callbacks publish on, or stop those goroutines before you call `Shutdown`.
+
+A publisher whose own `Close` or `Shutdown` is already under way is left to it:
+the client's `Shutdown` does not flush it again, waits for that close when it is
+still under way as the publishers are drained, and reports its outcome then. The
+other publishers do not wait for its callbacks, so what those publish on them can
+be refused. The whole of a client's `Shutdown` fits inside one bound, measured
+from when it began: the longest drain timeout among its consumers' runs, and 30
+seconds at least.
 
 That bound is the caller's own, even over a shutdown someone else began. A
 `Shutdown` that finds one already under way, such as a consumer's from
@@ -127,6 +140,32 @@ already under way when the client's `Shutdown` began: a `Close` has no bound,
 so the client waits for it, and if a call like that holds it, the backend
 closes only once the broker answers. `Shutdown` itself still returns at its
 bound.
+
+The bound holds against a driver that is slow to close as well. A driver's own
+close of a consumer's source, a publisher's sink or the connection takes no
+context, and some client libraries wait 30 seconds or a minute in theirs. A
+drain that used up the bound leaves that close no time of its own, so
+`Shutdown` gives it up to a second past the bound, or from when it began if
+that is later. Then it returns an error that says
+`the close has not finished` and wraps the bound, so `errors.Is` and
+`mq.CodeOf` read it as before. The sources close first, then the sinks, then
+the connection, and each of the three can take its second. The rest of the
+close goes on behind it in that order. The connection waits for every source and
+sink the driver is still closing, except one whose bound passed with a
+publication or a settlement in flight: it closes under that one, as described
+above, and the driver may still be closing it when `Close` returns. A `Close`
+afterwards, or a second `Shutdown` with the time for it, waits for the end and
+returns what the driver's close came to, the connection's included. If the
+process exits instead, whatever the driver was still doing ends with it. Up to
+v1.1.6 `Shutdown` waited for the driver however short its context was, and
+returned nil at the end of it. The extra second is measured on the client's
+clock too.
+
+`Run` keeps to its drain timeout in the same way. Once its handlers have
+finished, it closes the publisher it opened for `mq.WithDeadLetter`, and it
+waits for a slow driver there until the timeout has passed and up to a second
+more. The close goes on behind `Run`, and the client waits for it before it
+closes the connection.
 
 Once the backend has closed under a stuck handle, the client gives that
 handle's close up to a second to finish, so the callbacks and settlements the
@@ -237,4 +276,5 @@ library that it started and cannot cut short, rather than leave it running.
 `drivers/pulsar` waits for a producer or consumer creation that an open gave
 up on at its deadline: on a broker that answers nothing that is up to about
 the client's `OperationTimeout` plus 30 s, so such a `Close` is not prompt.
-The Pulsar driver page has the detail.
+The Pulsar driver page has the detail. `Shutdown` returns within three seconds
+of its bound all the same, and says that the close has not finished (above).

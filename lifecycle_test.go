@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -3328,4 +3329,881 @@ func TestClientShutdownStopsWaitingForADrainStuckPastItsOwnBound(t *testing.T) {
 			t.Errorf("counts = %+v, want every message accounted for", counts)
 		}
 	})
+}
+
+// slowClose is how long a driver takes over a close, and what the close comes
+// to.
+type slowClose struct {
+	d   time.Duration
+	err error
+}
+
+// slowCloseBroker is a fake broker whose closes take a while, as those of a
+// client library that waits for its own timeouts do. A close takes no context,
+// so nothing cuts one short. Each is logged by the fake broker as it ends.
+type slowCloseBroker struct {
+	*fakeBroker
+	sink, source, backend slowClose
+}
+
+type slowCloseSink struct {
+	mq.Sink
+	c slowClose
+}
+
+type slowCloseSource struct {
+	mq.Source
+	c slowClose
+}
+
+func (s *slowCloseSink) Close() error {
+	time.Sleep(s.c.d)
+	return errors.Join(s.c.err, s.Sink.Close())
+}
+
+func (s *slowCloseSource) Close() error {
+	time.Sleep(s.c.d)
+	return errors.Join(s.c.err, s.Source.Close())
+}
+
+func (b *slowCloseBroker) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, error) {
+	s, err := b.fakeBroker.OpenSink(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &slowCloseSink{s, b.sink}, nil
+}
+
+func (b *slowCloseBroker) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Source, error) {
+	s, err := b.fakeBroker.OpenSource(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &slowCloseSource{s, b.source}, nil
+}
+
+func (b *slowCloseBroker) Close() error {
+	time.Sleep(b.backend.d)
+	return errors.Join(b.backend.err, b.fakeBroker.Close())
+}
+
+// saysUnfinished reports whether err tells its reader that the close goes on.
+func saysUnfinished(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "the close has not finished")
+}
+
+// TestShutdownReturnsWhileTheDriverStillCloses: a driver's Close takes no
+// context, and some wait half a minute or more in their client library. The
+// client's Shutdown, and each handle's, waited for it whatever their context
+// said, and returned nil at the end of it. They return within a second of the
+// context's end now, and say that the close has not finished. The close goes
+// on behind them: the backend still closes after the sources and sinks, and a
+// Close after the Shutdown waits for all of it and reports what the driver's
+// close came to.
+func TestShutdownReturnsWhileTheDriverStillCloses(t *testing.T) {
+	const (
+		bound = time.Second
+		grace = time.Second // what a close is given past the bound
+	)
+	errClose := errors.New("the driver's close failed")
+	slow := slowClose{time.Minute, errClose}
+	for _, tc := range []struct {
+		name  string
+		b     slowCloseBroker
+		sinks int
+		who   string
+		want  time.Duration
+		// closed is when everything has closed.
+		closed time.Duration
+	}{
+		{"a sink", slowCloseBroker{sink: slow}, 1, "publisher", bound + grace, time.Minute},
+		{"a source", slowCloseBroker{source: slow}, 1, "consumer", bound + grace, time.Minute},
+		// The sinks close side by side, so three take no longer than one.
+		{"three sinks", slowCloseBroker{sink: slow}, 3, "client", bound + grace, time.Minute},
+		{"a source", slowCloseBroker{source: slow}, 1, "client", bound + grace, time.Minute},
+		{"the backend", slowCloseBroker{backend: slow}, 1, "client", bound + grace, time.Minute},
+		// The sinks close behind the sources, and are given their own second.
+		{"everything", slowCloseBroker{sink: slow, source: slow, backend: slow}, 3, "client", bound + 2*grace, 2*time.Minute + bound + grace},
+	} {
+		t.Run(tc.name+", under the "+tc.who+"'s Shutdown", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := tc.b
+				b.fakeBroker = newFakeBroker(fakeConfig{}, "orders")
+				cl := mq.NewClient(&b)
+				var p *mq.PublisherHandle
+				for range tc.sinks {
+					var err error
+					if p, err = cl.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				c := consume(t, cl, mq.ConsumerConfig{})
+				ctx, cancel := context.WithTimeout(t.Context(), bound)
+				defer cancel()
+				shutdown := map[string]func(context.Context) error{
+					"publisher": p.Shutdown, "consumer": c.Shutdown, "client": cl.Shutdown,
+				}[tc.who]
+				start := time.Now()
+				err := shutdown(ctx)
+				if took := time.Since(start); took != tc.want {
+					t.Errorf("Shutdown returned after %v, want %v", took, tc.want)
+				}
+				if !errors.Is(err, context.DeadlineExceeded) || !saysUnfinished(err) {
+					t.Errorf("Shutdown = %v, want its context's error, saying that the close has not finished", err)
+				}
+				if log := b.eventLog(); indexOfEvent(log, "backend-close") >= 0 {
+					t.Errorf("events %v: the backend had closed while a close was still going", log)
+				}
+				// Close waits for the close and reports it.
+				err = cl.Close()
+				if took := time.Since(start); took != tc.closed {
+					t.Errorf("Client.Close returned after %v, want %v, once everything had closed", took, tc.closed)
+				}
+				if !errors.Is(err, errClose) || errors.Is(err, context.DeadlineExceeded) || saysUnfinished(err) {
+					t.Errorf("Client.Close = %v, want what the driver's close came to, and no bound: it cut nothing short", err)
+				}
+				log := b.eventLog()
+				last := max(lastIndexOfEvent(log, "sink-close"), lastIndexOfEvent(log, "source-close"))
+				if backend := indexOfEvent(log, "backend-close"); last < 0 || backend < last {
+					t.Errorf("events %v: the backend closed under a source or sink still closing", log)
+				}
+			})
+		})
+	}
+}
+
+// TestShutdownWaitsForAnOrdinaryCloseBehindADrainThatUsedUpItsContext is the
+// limit of TestShutdownReturnsWhileTheDriverStillCloses. A handler uses up the
+// whole of the context, so every close begins after it has ended, and each
+// takes a moment, as closing over a network does. Shutdown waits for them and
+// reports the drain it cut, and nothing about the close, which has finished.
+// The handler stays past its own context, so that it is not settling its
+// message as the bound passes: Shutdown does not wait out a settlement.
+func TestShutdownWaitsForAnOrdinaryCloseBehindADrainThatUsedUpItsContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		moment := slowClose{d: 300 * time.Millisecond}
+		b := &slowCloseBroker{fakeBroker: newFakeBroker(fakeConfig{}, "orders"), sink: moment, source: moment, backend: moment}
+		cl := mq.NewClient(b)
+		c := consume(t, cl, mq.ConsumerConfig{})
+		publishN(t, cl, 1)
+		entered, release := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(context.Background(), mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+				close(entered)
+				<-release
+				return nil
+			}))
+		}()
+		<-entered
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		start := time.Now()
+		err := cl.Shutdown(ctx)
+		close(release)
+		if took, want := time.Since(start), time.Second+3*moment.d; took != want {
+			t.Errorf("Shutdown returned after %v, want %v, once the source, the sink and the backend had closed", took, want)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) || saysUnfinished(err) {
+			t.Errorf("Shutdown = %v, want the deadline that cut the drain, and nothing of an unfinished close", err)
+		}
+		if log := b.eventLog(); indexOfEvent(log, "backend-close") < 0 {
+			t.Errorf("events %v: Shutdown returned before the backend had closed", log)
+		}
+		if err := <-done; !errors.Is(err, mq.ErrClosed) {
+			t.Errorf("Run = %v, want ErrClosed", err)
+		}
+	})
+}
+
+// TestAShutdownWithTheTimeForItReportsADriversLateClose: a Shutdown that joins
+// one whose context has ended is still bounded by its own. One with the time
+// for the driver's close waits for it and hears what it came to, and not the
+// other caller's deadline; one without it is told at its own bound that the
+// close has not finished.
+func TestAShutdownWithTheTimeForItReportsADriversLateClose(t *testing.T) {
+	errClose := errors.New("the driver's close failed")
+	for _, tc := range []struct {
+		name string
+		b    slowCloseBroker
+	}{
+		{"a source", slowCloseBroker{source: slowClose{10 * time.Second, errClose}}},
+		{"the backend", slowCloseBroker{backend: slowClose{10 * time.Second, errClose}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := tc.b
+				b.fakeBroker = newFakeBroker(fakeConfig{}, "orders")
+				cl := mq.NewClient(&b)
+				consume(t, cl, mq.ConsumerConfig{})
+				within := func(d time.Duration) (time.Duration, error) {
+					ctx, cancel := context.WithTimeout(context.Background(), d)
+					defer cancel()
+					start := time.Now()
+					err := cl.Shutdown(ctx)
+					return time.Since(start), err
+				}
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					if took, err := within(time.Second); took != 2*time.Second || !saysUnfinished(err) {
+						t.Errorf("the first Shutdown = %v after %v, want an unfinished close a second past its 1s", err, took)
+					}
+				})
+				synctest.Wait()
+				wg.Go(func() {
+					if took, err := within(5 * time.Second); took != 5*time.Second || !saysUnfinished(err) {
+						t.Errorf("a Shutdown with 5s = %v after %v, want an unfinished close at its own bound", err, took)
+					}
+				})
+				took, err := within(time.Minute)
+				if took != 10*time.Second || !errors.Is(err, errClose) {
+					t.Errorf("a Shutdown with a minute = %v after %v, want what the close came to at 10s", err, took)
+				}
+				if errors.Is(err, context.DeadlineExceeded) || saysUnfinished(err) {
+					t.Errorf("a Shutdown with a minute = %v, which names a deadline that is not its own", err)
+				}
+				wg.Wait()
+			})
+		})
+	}
+}
+
+// lateCloseSink is parkedConnSink with a Close that takes a while, and still
+// does not end the write.
+type lateCloseSink struct {
+	parkedConnSink
+	takes time.Duration
+}
+
+func (s *lateCloseSink) Close() error {
+	time.Sleep(s.takes)
+	return s.parkedConnSink.Close()
+}
+
+// lateCloseBroker is a fake broker with lateCloseSinks.
+type lateCloseBroker struct {
+	*fakeBroker
+	conn  *parkedConn
+	takes time.Duration
+}
+
+func (b *lateCloseBroker) OpenSink(context.Context, mq.SinkConfig) (mq.Sink, error) {
+	return &lateCloseSink{parkedConnSink{conn: b.conn}, b.takes}, nil
+}
+
+func (b *lateCloseBroker) Close() error {
+	b.conn.close()
+	return b.fakeBroker.Close()
+}
+
+// TestTheBackendClosesUnderASinkWhoseLateCloseLeavesASendParked: the client
+// waits for a driver that is slow to close a sink before it closes the
+// backend, but not for the send that close did not end, which only the
+// backend's close does. The outcome names the bound, because the send was cut.
+func TestTheBackendClosesUnderASinkWhoseLateCloseLeavesASendParked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := newParkedConn()
+		defer conn.close()
+		b := newParkedConnBackend(conn)
+		b.advBroker = newAdvBroker(func(*advBroker, mq.SinkConfig) mq.Sink {
+			return &lateCloseSink{parkedConnSink{conn: conn}, 5 * time.Second}
+		})
+		cl := mq.NewClient(b)
+		p, err := cl.Publisher(context.Background(), mq.PublisherConfig{Topic: "orders", Batching: mq.BatchingConfig{MaxMessages: 1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results := make(chan mq.PublishResult, 1)
+		if err := p.PublishAsync(context.Background(), &mq.Message{Body: []byte("x")}, func(r mq.PublishResult) { results <- r }); err != nil {
+			t.Fatal(err)
+		}
+		<-conn.entered
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		start := time.Now()
+		if err := cl.Shutdown(ctx); time.Since(start) != 2*time.Second || !errors.Is(err, context.DeadlineExceeded) || !saysUnfinished(err) {
+			t.Errorf("Shutdown = %v after %v, want an unfinished close a second past its 1s", err, time.Since(start))
+		}
+		err = cl.Close()
+		if took := time.Since(start); took != 6*time.Second || !errors.Is(err, context.DeadlineExceeded) || saysUnfinished(err) {
+			t.Errorf("Close = %v after %v, want the deadline that cut the send, once the sink's close ended at 6s", err, took)
+		}
+		if err != nil && strings.Contains(err.Error(), "drain deadline") {
+			t.Errorf("Close = %v, which names the drain deadline: the context ended first", err)
+		}
+		if got, want := conn.events(), []string{"sink-close", "backend-close"}; !slices.Equal(got, want) {
+			t.Errorf("events = %v, want %v", got, want)
+		}
+		select {
+		case r := <-results:
+			if !mq.IsAmbiguous(r.Err) {
+				t.Errorf("the parked publication's outcome = %v, want an ambiguous one", r.Err)
+			}
+		default:
+			t.Error("Close returned before the parked publication's callback had run")
+		}
+	})
+}
+
+// TestTheClientNamesTheBoundOfASendCutUnderAnothersShutdown: a publisher's own
+// Shutdown has cut its flush, and the driver is still closing the sink when the
+// client's Shutdown, joined to it, stops waiting. That close leaves the send
+// parked, and the client closes the backend under it. Nothing but the client's
+// close says so to its caller: it names the caller's context once that has
+// ended, and a drain deadline before.
+func TestTheClientNamesTheBoundOfASendCutUnderAnothersShutdown(t *testing.T) {
+	const cut, bound = time.Second, 50 * time.Second
+	for _, ends := range []time.Duration{bound - 10*time.Second, 2 * bound} {
+		t.Run("the sink's close ends at "+ends.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				conn := newParkedConn()
+				defer conn.close()
+				cl := mq.NewClient(&lateCloseBroker{newFakeBroker(fakeConfig{}, "orders"), conn, ends - cut})
+				// The run's drain timeout is the client's, and longer than the
+				// publisher's 30 seconds.
+				c := consume(t, cl, mq.ConsumerConfig{})
+				go func() {
+					_ = c.Run(context.Background(), mq.HandlerFunc(func(context.Context, *mq.Delivery) error { return nil }), mq.WithDrainTimeout(time.Minute))
+				}()
+				p, err := cl.Publisher(t.Context(), mq.PublisherConfig{Topic: "orders", Batching: mq.BatchingConfig{MaxMessages: 1}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := p.PublishAsync(t.Context(), &mq.Message{Body: []byte("x")}, nil); err != nil {
+					t.Fatal(err)
+				}
+				<-conn.entered
+				start := time.Now()
+				own, cancel := context.WithTimeout(t.Context(), cut)
+				defer cancel()
+				go func() { _ = p.Shutdown(own) }()
+				synctest.Wait()
+				ctx, cancel := context.WithTimeout(t.Context(), bound)
+				defer cancel()
+				if err := cl.Shutdown(ctx); time.Since(start) != min(ends, bound) || err == nil {
+					t.Errorf("Shutdown = %v after %v, want an error at %v", err, time.Since(start), min(ends, bound))
+				}
+				err = cl.Close()
+				if took := time.Since(start); took != ends {
+					t.Errorf("Close returned after %v, want %v", took, ends)
+				}
+				drain := err != nil && strings.Contains(err.Error(), "drain deadline")
+				if mq.CodeOf(err) != mq.CodeDeadlineExceeded || drain != (ends < bound) {
+					t.Errorf("Close = %v, want the context's end when that came first, and a drain deadline otherwise", err)
+				}
+			})
+		})
+	}
+}
+
+// laterBroker is a fake broker that confirms an asynchronous publication a
+// while after it was made, as one at the other end of a connection does.
+type laterBroker struct {
+	*fakeBroker
+	// takes is how long a confirmation takes on a topic, when it is not
+	// laterTakes.
+	takes map[string]time.Duration
+}
+
+const laterTakes = 20 * time.Millisecond
+
+type laterSink struct {
+	mq.Sink
+	b     *laterBroker
+	topic string
+}
+
+func (s *laterSink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOptions, done func(error)) error {
+	takes, ok := s.b.takes[s.topic]
+	if !ok {
+		takes = laterTakes
+	}
+	sent := *m
+	time.AfterFunc(takes, func() { done(s.Publish(context.WithoutCancel(ctx), &sent, o)) })
+	return nil
+}
+
+func (b *laterBroker) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, error) {
+	s, err := b.fakeBroker.OpenSink(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &laterSink{s, b, cfg.Topic}, nil
+}
+
+// put puts a message in the topic orders without a publisher of the client.
+func (b *fakeBroker) put(t *testing.T) {
+	t.Helper()
+	s, err := b.OpenSink(t.Context(), mq.SinkConfig{Topic: "orders"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Publish(t.Context(), &mq.Message{Body: []byte("m")}, &mq.PublishOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newLaterBroker returns a laterBroker with a topic for each rune of topics,
+// and a client with a publisher on each, opened in that order with cfg.
+func newLaterBroker(t *testing.T, topics string, cfg mq.PublisherConfig) (*laterBroker, *mq.Client, map[string]*mq.PublisherHandle) {
+	t.Helper()
+	names := strings.Split(topics, "")
+	b := &laterBroker{newFakeBroker(fakeConfig{}, append(names, "orders")...), map[string]time.Duration{}}
+	cl := mq.NewClient(b)
+	pubs := map[string]*mq.PublisherHandle{}
+	for _, topic := range names {
+		cfg.Topic = topic
+		p, err := cl.Publisher(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pubs[topic] = p
+	}
+	return b, cl, pubs
+}
+
+// publishChain publishes on the first of topics, and from the callback of each
+// publication on the topic after it. sent counts those the broker confirmed.
+func publishChain(t *testing.T, pubs map[string]*mq.PublisherHandle, topics []string, sent *atomic.Int32) error {
+	return pubs[topics[0]].PublishAsync(context.Background(), &mq.Message{Body: []byte("m")}, func(r mq.PublishResult) {
+		if r.Err != nil {
+			t.Errorf("the publication on %s = %v", topics[0], r.Err)
+			return
+		}
+		sent.Add(1)
+		if len(topics) == 1 {
+			return
+		}
+		if err := publishChain(t, pubs, topics[1:], sent); err != nil {
+			t.Errorf("publishing on %s from the callback of %s = %v", topics[1], topics[0], err)
+		}
+	})
+}
+
+// TestACallbackPublishesOnAnotherPublisherDuringShutdown: a handler that is
+// still draining publishes on one publisher, whose callback publishes on the
+// next, and so on. The client began the shutdown of every publisher at once, so
+// the second refused what the first one's callback published, with most of the
+// bound to spare. They all accept until the chain has been sent, in whatever
+// order they were opened, through batches that only a flush sends, and beside a
+// send that uses the whole bound up.
+func TestACallbackPublishesOnAnotherPublisherDuringShutdown(t *testing.T) {
+	// The chain goes through a, b and c in that order, and s has the send that
+	// is stuck.
+	for _, opened := range []string{"ab", "ba", "abc", "acb", "bac", "bca", "cab", "cba", "sabc", "scba"} {
+		for _, batching := range []mq.BatchingConfig{{}, {MaxMessages: 10}} {
+			chain, stuck := strings.Split("abc"[:len(strings.TrimPrefix(opened, "s"))], ""), strings.HasPrefix(opened, "s")
+			if stuck && batching.MaxMessages > 0 {
+				// A batch is not sent again while a flush waits for the stuck
+				// send, and at the bound it is cut.
+				continue
+			}
+			t.Run(fmt.Sprintf("opened %s, batches of %d", opened, batching.MaxMessages), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b, cl, pubs := newLaterBroker(t, opened, mq.PublisherConfig{Batching: batching})
+					b.takes["s"] = 30 * time.Second
+					c := consume(t, cl, mq.ConsumerConfig{})
+					b.put(t)
+					var sent atomic.Int32
+					entered := make(chan struct{})
+					done := make(chan error, 1)
+					go func() {
+						done <- c.Run(context.Background(), mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+							close(entered)
+							time.Sleep(time.Second) // the shutdown begins meanwhile
+							if stuck {
+								if err := pubs["s"].PublishAsync(context.Background(), &mq.Message{Body: []byte("m")}, nil); err != nil {
+									t.Errorf("publishing on s = %v", err)
+								}
+							}
+							return publishChain(t, pubs, chain, &sent)
+						}))
+					}()
+					<-entered
+					ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+					defer cancel()
+					if err := cl.Shutdown(ctx); stuck != errors.Is(err, context.DeadlineExceeded) || (err != nil) != stuck {
+						t.Errorf("Shutdown = %v, want its deadline only beside a stuck send (%v)", err, stuck)
+					}
+					if int(sent.Load()) != len(chain) {
+						t.Errorf("%d of the chain's %d publications were sent", sent.Load(), len(chain))
+					}
+					if err := cl.Close(); stuck != errors.Is(err, context.DeadlineExceeded) {
+						t.Errorf("Close = %v", err)
+					}
+					if err := <-done; !errors.Is(err, mq.ErrClosed) {
+						t.Errorf("Run = %v, want ErrClosed", err)
+					}
+					time.Sleep(time.Minute) // the stuck send ends before the bubble does
+				})
+			})
+		}
+	}
+}
+
+// slowIDs takes a while to make an ID, as a generator that asks a service for
+// one does.
+type slowIDs struct{}
+
+func (slowIDs) NextID() string { time.Sleep(50 * time.Millisecond); return "id" }
+
+// TestShutdownWaitsForAFollowUpThatIsStillGettingItsID: the publishers are
+// flushed together just as the callback of a's publication publishes on b, and
+// that publication has its place in b's buffer but not its ID yet. A flush of b
+// did not wait for it, nothing had been given a place since the flush began, so
+// it looked as if nothing were left. Then c refused what b's callback published,
+// with most of the bound to spare.
+func TestShutdownWaitsForAFollowUpThatIsStillGettingItsID(t *testing.T) {
+	for _, opened := range []string{"abc", "cba"} {
+		t.Run("opened "+opened, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b, cl, pubs := newLaterBroker(t, opened, mq.PublisherConfig{AutoID: slowIDs{}})
+				c := consume(t, cl, mq.ConsumerConfig{})
+				b.put(t)
+				var sent atomic.Int32
+				entered := make(chan struct{})
+				go func() {
+					_ = c.Run(context.Background(), mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+						close(entered)
+						time.Sleep(time.Second) // the shutdown begins meanwhile
+						err := publishChain(t, pubs, []string{"a", "b", "c"}, &sent)
+						time.Sleep(laterTakes + 10*time.Millisecond) // a's callback is publishing on b
+						return err
+					}))
+				}()
+				<-entered
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				if err := cl.Shutdown(ctx); err != nil || sent.Load() != 3 {
+					t.Errorf("Shutdown = %v with %d of the chain's three publications sent, want nil and all", err, sent.Load())
+				}
+			})
+		})
+	}
+}
+
+// TestShutdownSendsTheFollowUpsOfWhatIsStillBeingPublished: a goroutine of the
+// application publishes on a until a refuses it, and each callback publishes on
+// b, which was opened after a. The publishers all stopped accepting at once
+// after the flush they have together, so b refused the callbacks of what a had
+// taken since.
+func TestShutdownSendsTheFollowUpsOfWhatIsStillBeingPublished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, cl, pubs := newLaterBroker(t, "ab", mq.PublisherConfig{})
+		var sent atomic.Int32
+		taken := make(chan int32, 1)
+		go func() {
+			n := int32(0)
+			for publishChain(t, pubs, []string{"a", "b"}, &sent) == nil {
+				n++
+				time.Sleep(time.Millisecond)
+			}
+			taken <- n
+		}()
+		time.Sleep(5 * laterTakes)
+		if err := cl.Shutdown(t.Context()); err != nil {
+			t.Errorf("Shutdown = %v", err)
+		}
+		if n := <-taken; sent.Load() != 2*n {
+			t.Errorf("%d publications sent, want the %d that a took and a follow-up of each", sent.Load(), n)
+		}
+	})
+}
+
+// TestACallbackThatAlwaysPublishesAgainDoesNotHoldShutdown: the callbacks of two
+// publishers publish on each other for as long as they are let. Shutdown flushes
+// the publishers together once for each, and then they stop accepting.
+func TestACallbackThatAlwaysPublishesAgainDoesNotHoldShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, cl, pubs := newLaterBroker(t, "ab", mq.PublisherConfig{})
+		other := map[string]string{"a": "b", "b": "a"}
+		var refused atomic.Int32
+		var again func(topic string)
+		again = func(topic string) {
+			err := pubs[topic].PublishAsync(context.Background(), &mq.Message{Body: []byte("m")}, func(mq.PublishResult) { again(other[topic]) })
+			if errors.Is(err, mq.ErrClosed) {
+				refused.Add(1)
+			}
+		}
+		again("a")
+		again("b")
+		time.Sleep(time.Second)
+		start := time.Now()
+		err := cl.Shutdown(t.Context())
+		// One flush of each in turn, two together, and each one's last.
+		if took, most := time.Since(start), 6*laterTakes; err != nil || took > most {
+			t.Errorf("Shutdown = %v after %v, want nil within %v", err, took, most)
+		}
+		if n := refused.Load(); n != 2 {
+			t.Errorf("%d publications were refused, want the last one of each callback", n)
+		}
+	})
+}
+
+// TestAStuckSendHoldsShutdownForItsBoundOnly: the publishers are flushed
+// together under the shutdown's own bound, so a send that never ends holds them
+// no longer than that, also when the caller's context has no deadline.
+func TestAStuckSendHoldsShutdownForItsBoundOnly(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, cl, pubs := newLaterBroker(t, "ab", mq.PublisherConfig{})
+		b.takes["a"] = time.Hour
+		c := consume(t, cl, mq.ConsumerConfig{})
+		b.put(t)
+		entered := make(chan struct{})
+		var sent atomic.Bool
+		go func() {
+			_ = c.Run(context.Background(), mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+				close(entered)
+				time.Sleep(time.Second) // past the flush that comes before the drain
+				return errors.Join(
+					pubs["a"].PublishAsync(context.Background(), &mq.Message{Body: []byte("m")}, nil),
+					pubs["b"].PublishAsync(context.Background(), &mq.Message{Body: []byte("m")}, func(r mq.PublishResult) { sent.Store(r.Err == nil) }),
+				)
+			}))
+		}()
+		<-entered
+		start := time.Now()
+		err := cl.Shutdown(context.Background())
+		if took := time.Since(start); took != mq.DefaultDrainTimeout || mq.CodeOf(err) != mq.CodeDeadlineExceeded {
+			t.Errorf("Shutdown = %v after %v, want the drain deadline after %v", err, took, mq.DefaultDrainTimeout)
+		}
+		if !sent.Load() {
+			t.Error("the publication beside the stuck one was not sent")
+		}
+		_ = cl.Close()
+		time.Sleep(time.Hour) // the stuck send ends before the bubble does
+	})
+}
+
+// onceFlushSink is a laterSink whose Flush reports what the publications since
+// the last Flush failed with, once, as a client library's does that keeps the
+// error for whoever asks next.
+type onceFlushSink struct {
+	laterSink
+	mu     sync.Mutex
+	failed error
+}
+
+func (s *onceFlushSink) PublishAsync(_ context.Context, _ *mq.Message, _ *mq.PublishOptions, done func(error)) error {
+	time.AfterFunc(laterTakes, func() {
+		err := errors.New("the broker refused it")
+		s.mu.Lock()
+		s.failed = err
+		s.mu.Unlock()
+		done(err)
+	})
+	return nil
+}
+
+func (s *onceFlushSink) Flush(context.Context) error {
+	time.Sleep(2 * laterTakes) // until what was sent before it has failed
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := s.failed
+	s.failed = nil
+	return err
+}
+
+type onceFlushBroker struct{ *laterBroker }
+
+func (b onceFlushBroker) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, error) {
+	s, err := b.laterBroker.OpenSink(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &onceFlushSink{laterSink: *s.(*laterSink)}, nil
+}
+
+// TestShutdownReportsAFlushThatFailedOnlyOnce: the flush that comes before the
+// publishers' own shutdowns may be the one a driver reports a failure to, and
+// theirs then find nothing wrong. Shutdown reports it.
+func TestShutdownReportsAFlushThatFailedOnlyOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := onceFlushBroker{&laterBroker{fakeBroker: newFakeBroker(fakeConfig{}, "a", "orders")}}
+		cl := mq.NewClient(b)
+		p, err := cl.Publisher(t.Context(), mq.PublisherConfig{Topic: "a"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := consume(t, cl, mq.ConsumerConfig{})
+		b.put(t)
+		entered := make(chan struct{})
+		go func() {
+			_ = c.Run(context.Background(), mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+				close(entered)
+				time.Sleep(time.Second) // past the flush that comes before the drain
+				return p.PublishAsync(context.Background(), &mq.Message{Body: []byte("m")}, nil)
+			}))
+		}()
+		<-entered
+		if err := cl.Shutdown(t.Context()); err == nil || !strings.Contains(err.Error(), "the broker refused it") {
+			t.Errorf("Shutdown = %v, want the failure the driver's flush reported", err)
+		}
+	})
+}
+
+// TestClientShutdownBesideAPublisherClosingOnItsOwn: that flush also meets a
+// publisher whose own Close is under way, and is answered ErrClosed. The close
+// it then joins ends well, and so does the shutdown.
+func TestClientShutdownBesideAPublisherClosingOnItsOwn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &slowCloseBroker{fakeBroker: newFakeBroker(fakeConfig{}, "a", "orders"), sink: slowClose{d: time.Second}}
+		cl := mq.NewClient(b)
+		open := func(topic string) *mq.PublisherHandle {
+			p, err := cl.Publisher(t.Context(), mq.PublisherConfig{Topic: topic})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		live, closing := open("a"), open("orders")
+		if err := live.PublishAsync(t.Context(), &mq.Message{Body: []byte("m")}, nil); err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = closing.Close() }()
+		synctest.Wait()
+		if err := cl.Shutdown(t.Context()); err != nil {
+			t.Errorf("Shutdown = %v, want nil: the one thing it met was a publisher closing on its own", err)
+		}
+	})
+}
+
+// TestTheBackendsCloseErrorIsReportedBesideAnothers: the close of a sink or a
+// source and the backend's both fail. The outcome names both, however long the
+// first took: behind one that outlived the bound, the backend's was lost.
+func TestTheBackendsCloseErrorIsReportedBesideAnothers(t *testing.T) {
+	errChild, errBackend := errors.New("the driver's close failed"), errors.New("the connection's close failed")
+	for _, takes := range []time.Duration{0, time.Minute} {
+		for _, tc := range []struct {
+			name string
+			b    slowCloseBroker
+		}{
+			{"a sink", slowCloseBroker{sink: slowClose{takes, errChild}}},
+			{"a source", slowCloseBroker{source: slowClose{takes, errChild}}},
+		} {
+			for _, graceful := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s closing for %v, graceful %v", tc.name, takes, graceful), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						b := tc.b
+						b.fakeBroker, b.backend.err = newFakeBroker(fakeConfig{}, "orders"), errBackend
+						cl := mq.NewClient(&b)
+						consume(t, cl, mq.ConsumerConfig{})
+						publishN(t, cl, 1)
+						if graceful {
+							ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+							defer cancel()
+							if err := cl.Shutdown(ctx); saysUnfinished(err) != (takes > 0) {
+								t.Errorf("Shutdown = %v, want an unfinished close only behind a slow one", err)
+							}
+						}
+						if err := cl.Close(); !errors.Is(err, errChild) || !errors.Is(err, errBackend) {
+							t.Errorf("Close = %v, want both %v and %v", err, errChild, errBackend)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestShutdownWaitsForAnOrdinaryCloseOfARunsDeadLetterPublisher: a run closes
+// its dead-letter publisher itself, promptly, so no Shutdown of that publisher
+// has given its driver a second past the bound. The client's does: it left at
+// its bound, and reported a close of 50 milliseconds as unfinished.
+func TestShutdownWaitsForAnOrdinaryCloseOfARunsDeadLetterPublisher(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &slowCloseBroker{
+			fakeBroker: newFakeBroker(fakeConfig{}, "orders", "orders.dlq"),
+			sink:       slowClose{d: 50 * time.Millisecond},
+			source:     slowClose{d: 10 * time.Millisecond},
+		}
+		cl := mq.NewClient(b)
+		c := consume(t, cl, mq.ConsumerConfig{})
+		b.put(t)
+		entered := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(context.Background(), mq.HandlerFunc(func(ctx context.Context, _ *mq.Delivery) error {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			}), mq.WithDeadLetter("orders.dlq"))
+		}()
+		<-entered
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := cl.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) || saysUnfinished(err) {
+			t.Errorf("Shutdown = %v, want the deadline that cut the drain, and nothing of an unfinished close", err)
+		}
+		if log := b.eventLog(); indexOfEvent(log, "backend-close") < 0 {
+			t.Errorf("events %v: Shutdown returned before the backend had closed", log)
+		}
+		if err := <-done; !errors.Is(err, mq.ErrClosed) {
+			t.Errorf("Run = %v, want ErrClosed", err)
+		}
+	})
+}
+
+// TestRunReturnsWhileItsDeadLetterSinkStillCloses: every handler has finished,
+// and the driver takes a minute to close the dead-letter publisher's sink. Run
+// waited for all of it, whatever its drain timeout said. It waits until the
+// timeout, which the handlers' time counts towards, and a second more, or a
+// second when a Close has cut the drain short, and the close goes on behind it:
+// the client waits for that before it closes the backend.
+func TestRunReturnsWhileItsDeadLetterSinkStillCloses(t *testing.T) {
+	const drain = 5 * time.Second
+	for _, tc := range []struct {
+		name string
+		// handles is how long the handler takes, and takes the sink's close.
+		handles, takes time.Duration
+		stop           func(cl *mq.Client, c *mq.ConsumerHandle, cancel func())
+		// want is when Run returns, from when it is stopped.
+		want time.Duration
+	}{
+		{"Run's context ends", 0, time.Minute, func(_ *mq.Client, _ *mq.ConsumerHandle, cancel func()) { cancel() }, drain + time.Second},
+		{"the consumer is shut down", 0, time.Minute, func(_ *mq.Client, c *mq.ConsumerHandle, _ func()) { _ = c.Shutdown(context.Background()) }, drain + time.Second},
+		{"the consumer is closed", 0, time.Minute, func(_ *mq.Client, c *mq.ConsumerHandle, _ func()) { _ = c.Close() }, time.Second},
+		{"the client is shut down", 0, time.Minute, func(cl *mq.Client, _ *mq.ConsumerHandle, _ func()) { _ = cl.Shutdown(context.Background()) }, drain + time.Second},
+		{"a handler takes half of the timeout", drain / 2, time.Minute, func(_ *mq.Client, _ *mq.ConsumerHandle, cancel func()) { cancel() }, drain + time.Second},
+		{"a close within the timeout", 0, drain / 2, func(_ *mq.Client, _ *mq.ConsumerHandle, cancel func()) { cancel() }, drain / 2},
+		{"a close within the second after it", 0, drain + time.Second/2, func(_ *mq.Client, _ *mq.ConsumerHandle, cancel func()) { cancel() }, drain + time.Second/2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &slowCloseBroker{fakeBroker: newFakeBroker(fakeConfig{}, "orders", "orders.dlq"), sink: slowClose{d: tc.takes}}
+				cl := mq.NewClient(b)
+				c := consume(t, cl, mq.ConsumerConfig{})
+				b.put(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var start time.Time
+				var took time.Duration
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = c.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error { time.Sleep(tc.handles); return nil }),
+						mq.WithDeadLetter("orders.dlq"), mq.WithDrainTimeout(drain))
+					took = time.Since(start)
+				}()
+				synctest.Wait()
+				start = time.Now()
+				tc.stop(cl, c, cancel)
+				<-done
+				if took != tc.want {
+					t.Errorf("Run returned after %v, want %v", took, tc.want)
+				}
+				// The client's own Shutdown reports the drain that waited for Run.
+				if err := cl.Close(); err != nil && mq.CodeOf(err) != mq.CodeDeadlineExceeded {
+					t.Errorf("Client.Close = %v", err)
+				}
+				if took, want := time.Since(start), tc.handles+tc.takes; took != want {
+					t.Errorf("Client.Close returned after %v, want %v, as the sink had closed", took, want)
+				}
+				log := b.eventLog()
+				if sink, backend := indexOfEvent(log, "sink-close"), indexOfEvent(log, "backend-close"); sink < 0 || backend < sink {
+					t.Errorf("events %v: the backend closed under a sink still closing", log)
+				}
+			})
+		})
+	}
 }

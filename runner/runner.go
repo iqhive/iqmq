@@ -88,7 +88,8 @@ type Config struct {
 	Options []mq.RunOption
 	// Drain is how long the handlers still in flight when ctx ends are given
 	// to finish before their contexts are cancelled, and then how long
-	// Shutdown is given to settle what is left and close the consumer. Zero
+	// Shutdown is given to settle what is left and close the consumer.
+	// Shutdown can take a second more for a driver that is slow to close. Zero
 	// selects DefaultDrain; a negative value is rejected by Validate.
 	//
 	// The first bound is the run's own mq.WithDrainTimeout, and Drain and a
@@ -198,11 +199,12 @@ func (r *Runner) options() []mq.RunOption {
 
 // stop drains the consumer and releases it.
 //
-// Shutdown is the bounded close it stops fetching, lets the
-// settlements already in flight finish, and then closes the source. It IS the
-// close, and it is idempotent, so nothing calls Close after it — a Close that
-// ran here would observe this same outcome (the specification's "a second call observes
-// the first one's outcome") and report the one failure a second time.
+// Shutdown is the bounded close: it stops fetching, lets the settlements
+// already in flight finish, and closes the source. It IS the close, so nothing
+// calls Close after it. After a Shutdown that finished, a Close would report the
+// same outcome a second time. After one that left at its bound, a Close would
+// wait for the driver with no bound at all, which Drain is there to prevent. The
+// close goes on behind Run, and the client's Close or Shutdown waits for it.
 //
 // The drain's context is detached from the caller's; see drainContext.
 func (r *Runner) stop(ctx context.Context, c *mq.ConsumerHandle) error {
