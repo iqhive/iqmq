@@ -857,6 +857,58 @@ func (b *Backend) writerOf(conn *gostomp.Conn) *watchedConn {
 	return w
 }
 
+// taken waits until go-stomp has taken the SUBSCRIBE just queued on conn, a
+// connection this driver dialled, and returns [gostomp.ErrClosedUnexpectedly]
+// when conn ended without taking it.
+//
+// go-stomp's Subscribe returns once the frame is in the write queue. The
+// subscription starts when the library's process loop takes that frame: only
+// then is it in the map that deliveries, the broker's errors and the
+// connection's own end are handed out from. A loop that is ending takes
+// nothing more. It has read an ERROR frame or the end of the socket, or a
+// heart-beat it was owed never came. A SUBSCRIBE queued then stays in the
+// queue, and nothing tells its subscription (the "TODO is this safe?" in
+// go-stomp's Subscribe), whose channel stays open and silent. A source that
+// went on with one waited for a delivery for good, on a client that reported
+// itself healthy. Measured, with a proxy that drops a source's re-dialled
+// connection as it is made: 35 of 100 consumers never received again.
+//
+// The queue says which it was. The loop is the queue's only reader, and
+// nothing is queued behind a SUBSCRIBE that no delivery can have come from
+// yet, so an empty queue is a frame that was taken, and one that is not empty
+// once the socket has closed is a frame that never will be. Only Close queues
+// a frame behind it, its DISCONNECT, and that one is taken or ends the
+// connection too. The queue is read before the socket is asked whether it has
+// closed, because a broker that refuses a SUBSCRIBE closes the socket right
+// after its answer, and that subscription has the answer to report.
+//
+// The wait wakes on the socket's own writes, as [Backend.room]'s does: the
+// Write of a frame starts right after the loop has taken it. It holds nothing
+// of go-stomp's, and its error is ctx's when ctx ends first, which leaves the
+// SUBSCRIBE in doubt.
+func (b *Backend) taken(ctx context.Context, conn *gostomp.Conn) error {
+	sock := b.writerOf(conn)
+	for {
+		var progress, closed <-chan struct{}
+		if sock != nil {
+			progress, closed = sock.progressed(), sock.closed
+		}
+		if conn.Stats().CurrentWriteChanSize == 0 {
+			return nil
+		}
+		if sock == nil {
+			return gostomp.ErrClosedUnexpectedly
+		}
+		select {
+		case <-progress:
+		case <-closed:
+			sock = nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // lent reports whether conn is the connection the caller gave
 // [OpenWithClient] and the backend still has, whose socket this driver does
 // not wrap.
@@ -1218,9 +1270,10 @@ func (b *Backend) connectionLostFor(failed *gostomp.Conn, cause error) {
 }
 
 // libraryCloseWait bounds how long a repair waits for go-stomp to close a
-// socket the broker dropped. go-stomp closes one as soon as its process loop
-// has handed out what it read, which takes microseconds, so the bound only
-// matters to a loop that cannot finish.
+// socket the broker dropped, and how long [Source.Close] waits for it to finish
+// with that source's connections and subscriptions. go-stomp closes one as soon
+// as its process loop has handed out what it read, which takes microseconds, so
+// the bound only matters to a loop that cannot finish.
 const libraryCloseWait = time.Second
 
 // reportLostFor wakes the supervisor about ONE connection generation, and is

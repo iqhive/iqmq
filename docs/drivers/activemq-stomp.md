@@ -50,7 +50,7 @@ two unrelated drivers.
 
 | Client | Pinned version | Confirmation boundary |
 |---|---|---|
-| `github.com/go-stomp/stomp/v3` | **v3.2.0** | the `RECEIPT` frame answering a `SEND` frame's `receipt` header |
+| `github.com/go-stomp/stomp/v3` | **v3.2.1** | the `RECEIPT` frame answering a `SEND` frame's `receipt` header |
 
 There is no native baseline for this client: `benchmarks/native-baselines/`
 measures `github.com/iqhive/go-amqp` against the harness's `artemis` image, and a
@@ -120,14 +120,11 @@ from documentation. Re-verify when a pin moves.
   `scheduledJobId`. Classic's scheduler is **off** unless the broker is
   configured with `schedulerSupport="true"`.
   _Verified against: both pinned images._
-- **a `receipt` on a `SEND` frame works on both; a `receipt` on a `SUBSCRIBE`
-  frame is a defect in go-stomp v3.1.5.** The library registers the
-  subscription's own frame channel under the receipt identifier, the `RECEIPT`
-  frame closes that channel, and the library then **panics** with "send on
-  closed channel" from inside its own `processLoop`. Observed against Artemis.
-  _Verified against: go-stomp v3.1.5 and
-  `apache/activemq-artemis:2.44.0-alpine`; `source.go`'s `subscribe`
-  ._
+- **a `receipt` works on a `SEND` frame and on a `SUBSCRIBE` frame, on both.**
+  The driver asks for one on a `SEND` and not on a `SUBSCRIBE`
+  ([why](#a-subscription-is-not-confirmed-by-the-broker)). go-stomp v3.1.5
+  panicked on the second kind; v3.2.1, the pinned version, does not.
+  _Verified against: both pinned images, through go-stomp v3.2.1._
 - **`JMSXGroupID` is accepted by both brokers, and only one echoes it.** Artemis
   echoes the group on delivery as `_AMQ_GROUP_ID`; Classic echoes nothing at
   all, so a consumer there cannot confirm which group a delivery belonged to.
@@ -1291,14 +1288,20 @@ also leaves alone any connection the source has dialled since. With
 replacement, and its repair dropped the replacement, so the fetch failed and the
 next one dialled again. A subscription made on a connection the source lets go
 while the `SUBSCRIBE` is going out is not taken as the live one, so the next
-fetch subscribes again. When a replacement dies while the library is still
+fetch subscribes again. A connection that drops before go-stomp has written the
+`SUBSCRIBE` loses it without a word from the library, so the source waits for the
+write and the call that subscribed returns a retryable `Unavailable`. It used to
+wait on that subscription for good: with a proxy dropping the re-dialled
+connection as it was made, 35 of 100 consumers received nothing more, on a client
+whose Health said `Ready`. When a replacement dies while the library is still
 finishing with the first connection, the source keeps both. The replacement's
 death notice used to wait a second for the first connection on the library's
 reader and then drop it, and the first connection's loop stayed blocked after
 `Close`. `Close` now gives every such connection the same second, both for its
 socket to close and for the subscription on it to be handed its last message.
 It used to wait for the socket alone, and in a few runs in a hundred the
-library's reader for that subscription was left blocked for good.
+library's reader for that subscription was left blocked for good. A `Close` that
+meets a `SUBSCRIBE` the library has lost waits up to that second as well.
 
 A source also drops a connection that still works, when an `UNSUBSCRIBE` goes
 unanswered or the context of the call waiting for it ends first: on a requeue,
@@ -1524,14 +1527,21 @@ driver's durable shared subscription takes, so Config.Validate refuses a
 selector here and there is nothing to exercise"_ — and a skip is never a pass,
 so the claim stays unverified rather than being taken on trust.
 
-### A subscription cannot be confirmed, because of a defect in go-stomp v3.1.5
+### A subscription is not confirmed by the broker
 
-A `receipt` header on a `SUBSCRIBE` frame cannot be used at all: the library
-registers the subscription's own frame channel under the receipt identifier, the
-`RECEIPT` closes that channel, and the library then **panics** with "send on
-closed channel" from inside its own `processLoop`. Observed against Artemis.
+The driver sends its `SUBSCRIBE` without a `receipt`. go-stomp's wait for one
+takes no context, so a fetch could not end it at its own deadline, and every
+requeue would pay the round trip, because a requeue is a new `SUBSCRIBE`. (With
+go-stomp v3.1.5 there was no choice: a receipted `SUBSCRIBE` made it panic.)
 
-So a subscription cannot be confirmed synchronously, and a destination that does
+What opening a consumer does wait for is go-stomp writing the frame. The library
+drops a `SUBSCRIBE` that reaches it while its connection is ending and tells
+nobody, and a consumer whose connection dropped as it was made used to
+receive nothing from then on, with no error and Health still `Ready`. The open,
+or the fetch that re-subscribed, now returns a retryable `Unavailable`, and the
+next one subscribes on a new connection.
+
+The broker's own answer comes later, so a destination that does
 not exist surfaces on the **first `Fetch`**: the broker sends an `ERROR` frame,
 the pump reads it, and the fetch reports `mq.CodeNotFound` **carrying the
 broker's own sentence**. On Artemis with auto-creation disabled that sentence is
@@ -1584,9 +1594,7 @@ Both delay claims were verified against containers, and this arm's answer is
 simpler than the AMQP 1.0 arm's:
 
 Every "measured" fact on this page was measured against one of the two pinned
-images. One thing on it is **not** measured and is called out so nobody reads it
-as container evidence: **the go-stomp defect's blast radius** beyond the panic
-itself, which was observed once against Artemis and not characterised further.
+images.
 
 ### Smaller ones
 

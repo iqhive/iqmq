@@ -139,7 +139,7 @@ func (b *Backend) queueAddress(ctx context.Context, addr, queue string) (bound s
 	// The receipt says the broker has processed every frame before the
 	// createQueue on this connection, the drops among them.
 	b.unstrand(addr, dropped)
-	m, err := ask(ctx, conn, reply, queue)
+	m, err := b.ask(ctx, conn, reply, queue)
 	if err == nil && ctx.Err() == nil && dropReply(conn, reply) == nil {
 		_ = conn.Disconnect()
 		return readAnswer(m)
@@ -161,9 +161,16 @@ func (b *Backend) queueAddress(ctx context.Context, addr, queue string) (bound s
 // reader may still be sending the answer on it, which the race detector
 // reported on the pinned Artemis and which panics when the send comes second.
 // With the answer read, nothing else is sent on that channel.
-func ask(ctx context.Context, conn *gostomp.Conn, reply, queue string) (*gostomp.Message, error) {
+//
+// A subscription go-stomp never took hears nothing, the connection's end
+// included ([Backend.taken]), and waiting on one cost the caller the whole of
+// Config.ReceiptTimeout. So ask waits for go-stomp to take it first.
+func (b *Backend) ask(ctx context.Context, conn *gostomp.Conn, reply, queue string) (*gostomp.Message, error) {
 	sub, err := conn.Subscribe(reply, gostomp.AckAuto, gostomp.SubscribeOpt.Header("subscription-type", "ANYCAST"))
 	if err != nil {
+		return nil, settled(ctx, err)
+	}
+	if err := b.taken(ctx, conn); err != nil {
 		return nil, settled(ctx, err)
 	}
 	if err := conn.Send(managementAddress, "", []byte("[]"), managementOpts("queue."+queue, "getAddress", reply)...); err != nil {

@@ -150,7 +150,9 @@ type Source struct {
 	subGen      uint64
 	gen         uint32
 	closed      bool
-	pumpsWG     sync.WaitGroup
+	// pumpsWG counts every subscription's drain and pump. One is added under
+	// mu and only while closed is false, so that Close waits for them all.
+	pumpsWG sync.WaitGroup
 	// pumpDone is closed when the pump of the newest subscription has
 	// stopped, by which time it has recorded whatever terminal error it read.
 	// Guarded by mu.
@@ -224,13 +226,12 @@ type Source struct {
 
 	closing chan struct{}
 	once    sync.Once
-	// stopPumps is closed by Close once the connection is gone, and ends every
-	// drain still waiting on its channel and every pump waiting on its
-	// overflow. go-stomp does not always close a subscription's channel when
-	// its connection goes: its process loop hands every registered channel an
-	// error with a blocking send, and the unbuffered receipt channel of a
-	// DISCONNECT that timed out has no reader, so in some map orders the
-	// subscription's channel is never reached.
+	// stopPumps is closed by Close once the connection is gone and go-stomp
+	// has had its time to finish with it, and ends every drain still waiting
+	// on its channel and every pump waiting on its overflow. go-stomp does not
+	// close every subscription's channel when its connection goes: it knows
+	// nothing of one whose SUBSCRIBE it never took ([Backend.taken]), and a
+	// process loop that something else has stopped reaches none of them.
 	stopPumps chan struct{}
 }
 
@@ -402,14 +403,28 @@ func (s *Source) Redials() uint64 { return s.redials.Load() }
 //
 // # There is no receipt on this frame, and that is deliberate
 //
-// A `receipt` header on a SUBSCRIBE is a DEFECT in go-stomp v3.1.5: the
-// library registers the subscription's own frame channel under the receipt id,
-// the RECEIPT frame closes that channel, and the library then panics with
-// "send on closed channel" from inside its own `processLoop`. Observed
-// against Artemis. So a subscription cannot be confirmed synchronously
-// through this library, and what happens instead is that a destination which
-// does not exist surfaces on the FIRST FETCH: the broker sends an ERROR frame,
-// the pump reads it, and the fetch reports [mq.CodeNotFound].
+// go-stomp's wait for one (SubscribeOpt.Receipt; v3.1.5 panicked on a
+// `receipt` header here) takes no context, and every requeue would pay the
+// round trip, because a requeue is a new SUBSCRIBE. So the broker's answer is
+// not waited for, and a destination which does not exist surfaces on the FIRST
+// FETCH: the broker sends an ERROR frame, the pump reads it, and the fetch
+// reports [mq.CodeNotFound].
+//
+// What subscribe does wait for is go-stomp taking the frame ([Backend.taken]).
+// A subscription exists in the library only from then on, and one whose frame
+// it never took hears nothing, not even its connection's end.
+//
+// # The channel is read from the moment the frame is queued
+//
+// The broker answers a SUBSCRIBE with all it has room for in the
+// subscription's window, and go-stomp's process loop stops at the 18th message
+// that nothing reads (overflow.go). So the drain starts before the wait, and
+// goes on when this call gives up on the subscription. Close can come during
+// the wait, and ctx can end in it, and go-stomp takes the frame all the same.
+// Nothing read the subscription then, and the loop never got to the RECEIPT of
+// Close's DISCONNECT: with a backlog in the queue Close waited for the whole
+// of Config.ReceiptTimeout, and either way three of go-stomp's goroutines
+// stayed blocked for good.
 //
 // The caller holds subMu.
 func (s *Source) subscribe(ctx context.Context) error {
@@ -459,8 +474,16 @@ func (s *Source) subscribe(ctx context.Context) error {
 		return s.b.errs.MapNet(mq.OpOpen, s.topic, s.sub, err, false)
 	}
 	opts := s.subscribeOptions()
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errClosed
+	}
+	s.pumpsWG.Add(1) // the drain
+	s.mu.Unlock()
 	sub, err := conn.Subscribe(s.dest, gostomp.AckClientIndividual, opts...)
 	if err != nil {
+		s.pumpsWG.Done()
 		if isConnGone(err) {
 			// The socket that died is the one five lines above, which is
 			// THIS SOURCE's  -- so the repair is this
@@ -476,6 +499,12 @@ func (s *Source) subscribe(ctx context.Context) error {
 		}
 		return s.b.errs.MapNet(mq.OpOpen, s.topic, s.sub, err, false)
 	}
+	q := newOverflow(s.overflowBounds())
+	go s.drain(sub, q)
+	err = s.b.taken(ctx, conn)
+	if err != nil {
+		s.abandon(ctx, conn, q, err)
+	}
 	s.mu.Lock()
 	if s.closed {
 		// Close ran while the frame was going out. Its pump would be added
@@ -485,6 +514,13 @@ func (s *Source) subscribe(ctx context.Context) error {
 		s.mu.Unlock()
 		return errClosed
 	}
+	if err != nil {
+		// There is no subscription to pump, so nothing is installed and this
+		// call says so: an open fails as it does when the dial does, and the
+		// next fetch subscribes again.
+		s.mu.Unlock()
+		return s.b.errs.MapNet(mq.OpOpen, s.topic, s.sub, err, false)
+	}
 	if s.conn == conn {
 		s.sub2 = sub
 	}
@@ -492,23 +528,16 @@ func (s *Source) subscribe(ctx context.Context) error {
 	// notice forgot it, or the client's repair dropped it. The pump still
 	// starts, so that whatever go-stomp hands the subscription is read and
 	// discarded and Close waits for it, but the subscription is not the live
-	// one, and the next fetch subscribes again. Installed, it left the source
-	// subscribed until the subscription's terminal message, and go-stomp
-	// sends none for a SUBSCRIBE its process loop did not take before it
-	// ended (the "TODO is this safe?" in its Subscribe), so every fetch would
-	// have returned nothing and no error.
+	// one, and the next fetch subscribes again.
 	s.subGen++
 	s.gen = gen
 	which := s.subGen
 	done := make(chan struct{})
 	s.pumpDone = done
 	// Two goroutines per subscription, the drain and the pump (overflow.go
-	// says why one is not enough), counted together before either starts so
-	// that Close's wait covers both.
-	s.pumpsWG.Add(2)
+	// says why one is not enough).
+	s.pumpsWG.Add(1)
 	s.mu.Unlock()
-	q := newOverflow(s.overflowBounds())
-	go s.drain(sub, q)
 	// The pump outlives the fetch that started it, so it gets the caller's
 	// context with its cancellation removed rather than a fresh
 	// Background: the specification forbids retaining a caller's context beyond its
@@ -519,6 +548,41 @@ func (s *Source) subscribe(ctx context.Context) error {
 		s.pump(context.WithoutCancel(ctx), conn, q, which, gen)
 	}()
 	return nil
+}
+
+// abandon gives up on the subscription whose SUBSCRIBE was queued on conn and
+// for which [Backend.taken] returned err, and ends its drain once nothing can
+// come to it any more.
+//
+// When ctx ended first, the broker may be about to deliver to that
+// subscription, and the connection's end is the one thing that rules it out
+// ([Source.retire]). It also settles whether go-stomp took the frame. If it
+// did, it closes the subscription's channel in time, which ends the drain, and
+// until then the drain has to read. If it did not, nothing ever closes that
+// channel, and the drain stops here.
+//
+// A source that is closing is left to Close, which has the connection to
+// disconnect and gives the drain its time. The frame still in the queue may
+// then be Close's DISCONNECT, with the SUBSCRIBE taken.
+func (s *Source) abandon(ctx context.Context, conn *gostomp.Conn, q *overflow, err error) {
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		return
+	}
+	if isConnGone(err) {
+		s.socketDied(conn)
+	} else {
+		s.replaceConnection()
+		s.b.writerOf(conn).cut() // by name too: a death notice may have had the source forget it
+	}
+	lost := s.b.taken(context.WithoutCancel(ctx), conn) != nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if lost && !s.closed {
+		q.finish()
+	}
 }
 
 // overflowBounds is the broker's flow-control window in the broker's own unit,
@@ -573,9 +637,12 @@ func (s *Source) connection(ctx context.Context) (*gostomp.Conn, error) {
 	// re-dialled, and only then did the notice run -- would drop the fresh
 	// connection and cost the fetch after it an error for a socket that was
 	// working. The pointer is stored after the dial returns and read by the
-	// reader goroutine, so it is atomic; the gap between a successful dial
-	// and the store is covered by the pump, which is what has always
-	// reported this source's deaths.
+	// reader goroutine, so it is atomic. A death in the gap between a
+	// successful dial and the store finds no connection to name, and is not
+	// noticed again. The SUBSCRIBE that follows on that connection meets it:
+	// go-stomp refuses the frame or ends without taking it, and
+	// [Source.subscribe] reports either, or takes it and hands the pump the
+	// connection's end.
 	//
 	// A CLOSE is a death like any other here. go-stomp closes the connection
 	// itself when a heart-beat it was owed does not arrive and when it has
@@ -824,8 +891,10 @@ func (s *Source) socketDied(conn *gostomp.Conn) {
 	//	the fetch reports activemq: fetch topic=orders subscription=workers:
 	//	Unavailable: EOF (code Unavailable), want NotFound
 	//
-	// The pump always terminates when the socket dies, and remembering is
-	// its job on the way out.
+	// Every pump terminates once its socket has died, and remembering is its
+	// job on the way out. go-stomp hands a last message to every subscription
+	// whose SUBSCRIBE it took, and one whose SUBSCRIBE it did not take, which
+	// it tells nothing, has no pump ([Backend.taken]).
 }
 
 // stillDying is the chain d without the connections go-stomp has finished
@@ -891,7 +960,7 @@ func (s *Source) replaceConnection() {
 	conn := s.letGoLocked()
 	s.mu.Unlock()
 	if conn != nil {
-		_ = conn.MustDisconnect()
+		s.b.writerOf(conn).cut()
 	}
 }
 
@@ -917,7 +986,7 @@ func (s *Source) dropConnection() {
 	s.conn, s.sub2 = nil, nil
 	s.mu.Unlock()
 	if conn != nil {
-		_ = conn.MustDisconnect()
+		s.b.writerOf(conn).cut()
 	}
 }
 
@@ -1174,11 +1243,11 @@ func (s *Source) refuseForeign(which uint64, dest string) {
 // heart-beats, receipts and acknowledgements -- never waits on a caller who is
 // not fetching (overflow.go).
 //
-// It exits when the channel closes, when the pump has stopped, or when Close
-// lets the pumps go, and it ends the queue on the way out so that the pump
-// takes what is left and then stops too. Its only wait is a queue holding the
-// broker's whole window, which a broker that honours the window it was asked
-// for never fills.
+// It exits when the channel closes, when the pump has stopped, when
+// [Source.abandon] says that nothing can come, or when Close lets the pumps go,
+// and it ends the queue on the way out so that the pump takes what is left and
+// then stops too. Its only wait is a queue holding the broker's whole window,
+// which a broker that honours the window it was asked for never fills.
 func (s *Source) drain(sub *gostomp.Subscription, q *overflow) {
 	defer s.pumpsWG.Done()
 	defer q.end()
@@ -1197,7 +1266,7 @@ func (s *Source) drain(sub *gostomp.Subscription, q *overflow) {
 }
 
 // next is the subscription's next message, or false once its channel closes,
-// its pump has stopped, or Close has let the pumps go.
+// its queue is finished, or Close has let the pumps go.
 func (s *Source) next(sub *gostomp.Subscription, q *overflow) (*gostomp.Message, bool) {
 	select {
 	case m, ok := <-sub.C:
@@ -1784,9 +1853,11 @@ func (s *Source) terminalError(terminal error) error {
 // on a NoReconnect source against the in-process server, 28 runs in 100, and
 // 79 under the race detector. So with
 // nothing recorded and no live subscription, the fetch waits for the dead
-// subscription's pump, under its own context. The pump always stops once its
-// socket has died: go-stomp hands it a terminal message, and the overflow puts
-// that message ahead of every delivery still queued.
+// subscription's pump, under its own context. That pump stops once its socket
+// has died: go-stomp took its SUBSCRIBE ([Backend.taken]), so it hands it a
+// terminal message, and the overflow puts that message ahead of every delivery
+// still queued. A pump started for a SUBSCRIBE go-stomp had not taken never
+// stopped, and held every such fetch until the fetch's own context ended.
 //
 // The buffer is closed first ([Source.swapBuffer]), because the pump may be
 // parked pushing into it and nothing fetches from it while the source cannot
@@ -2023,7 +2094,7 @@ func (s *Source) retire(ctx context.Context, conn *gostomp.Conn, sub *gostomp.Su
 // that has ended already drops conn without an UNSUBSCRIBE, which the drop
 // would race: go-stomp v3.2.1's Unsubscribe on a connection already closed
 // closes the subscription's channel on the caller's goroutine while the
-// library's reader may still be sending a delivery on it (see [ask]).
+// library's reader may still be sending a delivery on it (see [Backend.ask]).
 // answered and cut are guarded by s.mu.
 //
 // A drop lets the connection go first when the source still holds it, as a
@@ -2045,7 +2116,7 @@ func (s *Source) unsubscribe(ctx context.Context, conn *gostomp.Conn, sub *gosto
 			s.letGoLocked()
 		}
 		s.mu.Unlock()
-		_ = conn.MustDisconnect()
+		s.b.writerOf(conn).cut()
 		return true, nil
 	}
 	answered, cut := false, false
@@ -2063,7 +2134,7 @@ func (s *Source) unsubscribe(ctx context.Context, conn *gostomp.Conn, sub *gosto
 			s.letGoLocked()
 		}
 		s.mu.Unlock()
-		_ = conn.MustDisconnect()
+		s.b.writerOf(conn).cut()
 	})
 	err := sub.Unsubscribe()
 	s.mu.Lock()
@@ -2158,6 +2229,9 @@ func (s *Source) Close() error {
 			_ = conn.MustDisconnect()
 		}
 	}
+	// One bound for all that go-stomp still has to finish, as the backend's
+	// repair bounds one connection.
+	until := time.Now().Add(libraryCloseWait)
 	if dying != nil {
 		// A connection whose socket died is left for go-stomp to close
 		// ([Source.socketDied]), which it does once its process loop has
@@ -2165,12 +2239,10 @@ func (s *Source) Close() error {
 		// reading. The subscription's reader then hands over the last message
 		// and closes the channel, which needs them too, and the pump stops
 		// once its drain has seen the channel close. So every one in the
-		// chain gets that time for its socket and its pump, one bound for
-		// them all as the backend's repair bounds one, and each is then
+		// chain gets that time for its socket and its pump, and each is then
 		// dropped whatever it has done. The waits come first and the drops
 		// after, so that the loops still running carry on while Close waits
 		// for another.
-		until := time.Now().Add(libraryCloseWait)
 		for d := dying; d != nil; d = d.prior {
 			s.b.writerOf(d.conn).settle(time.Until(until))
 			awaitStopped(d.done, until)
@@ -2179,15 +2251,27 @@ func (s *Source) Close() error {
 			_ = d.conn.MustDisconnect()
 		}
 	}
-	// The pumps are let go and waited for only once the connections are gone.
-	// Until then their drains have to keep reading, because the RECEIPTs the
-	// unsubscribe and the disconnect wait for are read by the same go-stomp
-	// loop that feeds their channels. Waiting for them to end on their own
-	// hung Close for ever on a broker that never answered: go-stomp closes a
-	// channel only when its UNSUBSCRIBE is answered or its connection goes,
-	// and not always then (see stopPumps).
+	// The pumps are let go only once the connections are gone. Until then
+	// their drains have to keep reading, because the RECEIPTs the unsubscribe
+	// and the disconnect wait for are read by the same go-stomp loop that
+	// feeds their channels.
+	//
+	// They then get what is left of that time to end on their own. go-stomp
+	// still has to hand a subscription what it had read of it and close its
+	// channel, and its loop and its readers stay blocked for good when nothing
+	// reads that. A subscription that Close came in the middle of making has
+	// all of it to come: nothing unsubscribed it ([Source.subscribe]). Waiting
+	// with no bound hung Close for ever on a broker that never answered:
+	// go-stomp closes a channel only when its UNSUBSCRIBE is answered or its
+	// connection goes, and not always then (see stopPumps).
+	ended := make(chan struct{})
+	go func() {
+		s.pumpsWG.Wait()
+		close(ended)
+	}()
+	awaitStopped(ended, until)
 	close(s.stopPumps)
-	s.pumpsWG.Wait()
+	<-ended
 	s.dlmu.Lock()
 	dl := s.dl
 	s.dl = nil

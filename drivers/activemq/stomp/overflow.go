@@ -89,6 +89,11 @@ import (
 // lets each wake-up be a one-slot channel: a kick sent while nobody waits stays
 // in the slot, so a waiter that checked the queue, released the lock and then
 // started waiting still wakes, and a stale kick costs one more look.
+//
+// A subscription that was given up on before it had a pump has the drain alone
+// ([Source.subscribe]). The queue has room for the broker's whole window, so
+// the drain reads all that comes, and what it queues goes with it. finish is
+// then [Source.abandon]'s to call.
 type overflow struct {
 	// maxCount and maxBytes are the broker's window in its own unit. Zero is
 	// no bound in that unit.
@@ -104,7 +109,7 @@ type overflow struct {
 	bytes int64
 	// ended is the drain gone: nothing more will be put.
 	ended bool
-	// gone is the pump gone: nothing more will be taken.
+	// gone is the pump gone, or none to come: nothing more will be taken.
 	gone bool
 
 	// ready is kicked when something is put or the drain ends; room when
@@ -239,9 +244,9 @@ func (q *overflow) end() {
 	kick(q.ready)
 }
 
-// finish records that the pump has stopped and wakes a drain waiting for room.
-// What is still queued is left where it is: nothing will take it, and the
-// queue goes with the drain, which stops at once.
+// finish records that the pump has stopped, or that there will be none, and
+// wakes a drain waiting for room. What is still queued is left where it is:
+// nothing will take it, and the queue goes with the drain, which stops at once.
 func (q *overflow) finish() {
 	q.finishOnce.Do(func() {
 		q.mu.Lock()
@@ -251,7 +256,7 @@ func (q *overflow) finish() {
 	})
 }
 
-// done is closed once the pump has stopped.
+// done is closed by [overflow.finish].
 func (q *overflow) done() <-chan struct{} { return q.finished }
 
 // kick wakes a waiter on a one-slot channel without ever blocking: a kick that

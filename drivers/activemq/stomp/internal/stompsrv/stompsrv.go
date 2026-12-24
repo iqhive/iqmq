@@ -354,6 +354,7 @@ type Server struct {
 	failSend      map[string]string
 	refuseSub     map[string]string
 	refuseOnce    map[string]bool
+	onSub         map[string]func()
 	refuseConnect string
 	holdConnect   bool
 	gateConnect   bool
@@ -409,6 +410,7 @@ func New(o Options) (*Server, error) {
 		failSend:   map[string]string{},
 		refuseSub:  map[string]string{},
 		refuseOnce: map[string]bool{},
+		onSub:      map[string]func(){},
 		heartBeats: map[int]int{},
 		gatedConns: map[int]bool{},
 
@@ -905,6 +907,8 @@ func (c *conn) subscribe(f *frame.Frame) bool {
 		delete(s.refuseSub, dest)
 		delete(s.refuseOnce, dest)
 	}
+	then := s.onSub[dest]
+	delete(s.onSub, dest)
 	s.notifyLocked()
 	s.mu.Unlock()
 	if refusing {
@@ -914,10 +918,12 @@ func (c *conn) subscribe(f *frame.Frame) bool {
 		c.errorFrame(msg)
 		return false
 	}
-	// A `receipt` on a SUBSCRIBE is a go-stomp v3.1.5 defect (source.go says
-	// so) and this driver never sets one; answering it anyway is what a
-	// broker does, and the panic that follows is the library's.
+	// This driver never asks for a receipt on a SUBSCRIBE; a broker answers
+	// one that is asked for.
 	c.receipt(f)
+	if then != nil {
+		then()
+	}
 	return true
 }
 
@@ -1437,6 +1443,17 @@ func (s *Server) RefuseSubscribe(dest, message string) {
 	s.refuseOnce[dest] = true
 }
 
+// OnSubscribe has the server call then once it has the next SUBSCRIBE on dest,
+// and before it reads that client's next frame. then can deliver to the new
+// subscription, as a broker hands a consumer what its queue already holds. A
+// test that delivers from its own goroutine cannot say how much of it comes
+// before the client's next frame.
+func (s *Server) OnSubscribe(dest string, then func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onSub[dest] = then
+}
+
 // RefuseConnects answers every CONNECT frame from now on with an ERROR frame
 // carrying message, and then the socket, leaving the connections already
 // accepted alone. An empty message accepts again.
@@ -1668,5 +1685,20 @@ func (s *Server) ErrorFrame(message string) error {
 	}
 	target.errorFrame(message)
 	target.shutdown()
+	return nil
+}
+
+// ErrorFrameOnly is [Server.ErrorFrame] with the socket left open, which is
+// what Classic does after most of its ERROR frames. go-stomp closes the
+// connection itself once it has handled the frame, so until then the client's
+// socket still reads.
+func (s *Server) ErrorFrameOnly(message string) error {
+	s.mu.Lock()
+	target := s.liveConnLocked()
+	s.mu.Unlock()
+	if target == nil {
+		return errors.New("stompsrv: there is no live connection to send an ERROR frame on")
+	}
+	target.errorFrame(message)
 	return nil
 }

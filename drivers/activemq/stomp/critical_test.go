@@ -408,12 +408,10 @@ func TestCriticalFailedDeadLetterPublishDoesNotAcknowledge(t *testing.T) {
 // Two facts decide the answer and both are measured. Artemis with
 // auto-creation disabled answers a SUBSCRIBE to a destination that does not
 // exist with `AMQ339001 Destination does not exist <name>`, as an ERROR frame,
-// and then closes the connection. And a `receipt` header on a SUBSCRIBE frame
-// cannot be used at all: go-stomp v3.1.5 registers the subscription's own
-// frame channel under the receipt identifier, the RECEIPT closes that channel,
-// and the library panics with "send on closed channel" from inside its own
-// `processLoop` (source.go records this as). So a
-// subscription cannot be confirmed synchronously and the refusal has nowhere
+// and then closes the connection. And the driver sends its SUBSCRIBE without a
+// `receipt`, because go-stomp's wait for one takes no context
+// ([Source.subscribe] has the rest). So the open does not hear the broker's
+// answer and the refusal has nowhere
 // to surface but the first FETCH. That is the contract, and the alternative —
 // `Unavailable` with the broker's own sentence dropped — leaves an operator
 // with no diagnosis at all, because an ERROR frame's `message` header is the

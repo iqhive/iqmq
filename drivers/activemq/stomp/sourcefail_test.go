@@ -76,9 +76,8 @@ func TestOpeningASourceOnATopicTheNamingRefusesFailsBeforeTheFrame(t *testing.T)
 // TestASourceWhoseSubscribeIsRefusedReportsItOnTheFetch.
 //
 // The SUBSCRIBE is sent by the OPEN  and yet the open
-// succeeds, because the frame cannot be confirmed: a `receipt` header on a
-// SUBSCRIBE makes go-stomp v3.1.5 panic from inside its own process loop, so
-// this driver sends none and nothing synchronous can hear a refusal.
+// succeeds, because the frame carries no `receipt` (Source.subscribe says why)
+// and nothing synchronous can hear a refusal.
 // A destination the broker refuses -- Artemis answers
 // `AMQ339001 Destination does not exist` and then closes the socket, which is
 // what a deployment meets when the topology was never provisioned -- therefore

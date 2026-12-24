@@ -50,9 +50,11 @@ import (
 // the channels after the abandoned one, and a subscription whose channel is
 // one of them waits for its error for ever. A DISCONNECT whose RECEIPT never
 // came abandons its channel the same way, which is what a broker that stops
-// answering does to `Source.Close` (`subscription_test.go`). It is safe to
-// ignore because it never appears alone: a connection this driver leaked
-// would also leave its `processLoop` in `select`, which is still checked.
+// answering does to `Source.Close` (`subscription_test.go`). A subscription
+// whose SUBSCRIBE the loop never took keeps its reader the same way
+// (`lostsubscribe_internal_test.go`). It is safe to ignore because a
+// connection this driver leaked would also leave its `processLoop` in
+// `select`, which is still checked.
 //
 // **`waitWithTimeout.func1`.** `Subscription.Unsubscribe` waits for the
 // RECEIPT the library tagged its own frame with, through a helper that reads

@@ -95,6 +95,10 @@ type watchedConn struct {
 	closeOnce  sync.Once
 	closed     chan struct{}
 
+	// ending is set by [watchedConn.cut], and has every later Write report
+	// success.
+	ending atomic.Bool
+
 	// born is what writing counts from, so that it reads the monotonic clock.
 	born time.Time
 	// writing is when the socket was last handed bytes it then took, in
@@ -157,6 +161,8 @@ func (w *watchedConn) Read(p []byte) (int, error) {
 // Waiters are woken at the start only. A slot frees when the process loop
 // takes a frame, and the first Write of that frame follows at once, so a wake
 // at the end would only find the queue as full as it left it.
+//
+// A socket the driver has cut reports every Write as done ([watchedConn.cut]).
 func (w *watchedConn) Write(p []byte) (int, error) {
 	w.wake()
 	n := 0
@@ -172,6 +178,9 @@ func (w *watchedConn) Write(p []byte) (int, error) {
 		}
 	}
 	w.writing.Store(0)
+	if w.ending.Load() {
+		return len(p), nil
+	}
 	if err != nil {
 		w.notify(err)
 	}
@@ -268,6 +277,29 @@ func (w *watchedConn) Close() error {
 		w.writers.Delete(c)
 	}
 	return w.Conn.Close()
+}
+
+// cut ends a connection the driver is done with, by closing its socket. A nil w
+// is a socket that has closed already. go-stomp does the rest: its reader ends,
+// and its process loop hands out what the reader had read, tells every
+// subscription that the connection has gone, and returns.
+//
+// go-stomp's own MustDisconnect closes the write queue as well. The loop picks
+// at random between that closed queue, where it stops, and the frames the reader
+// has queued for it. It stops at a frame it cannot write too, so from here on
+// Write reports success. A loop that stops with the reader's queue full leaves
+// the reader blocked on it for good. Measured with 600 messages waiting, every
+// one read as it came, and the connection ended within 4 ms of its SUBSCRIBE:
+// MustDisconnect left the reader behind in 267 of 1500 runs on Classic 6.2.0
+// and 130 of 1500 on Artemis 2.44.0, and cut in none of 1500 on either.
+//
+// The caller has something reading every subscription until its channel closes.
+func (w *watchedConn) cut() {
+	if w == nil {
+		return
+	}
+	w.ending.Store(true)
+	_ = w.Close()
 }
 
 // settle waits, for at most d, until the socket is closed, and only when a
