@@ -426,6 +426,10 @@ var (
 		"iqmq/jetstream: maxmsgsize does not fit a 32-bit stream ceiling")
 	errTableFull = errcode.New(errcode.ResourceExhausted,
 		"iqmq/jetstream: the source has more unsettled deliveries than its token table can hold")
+	errWindowUndecodable = errcode.New(errcode.ResourceExhausted,
+		"iqmq/jetstream: messages this consumer can neither decode nor dead-letter hold the durable's whole MaxAckPending, so the server sends it nothing else; set Config.DeadLetterTopic to a topic a stream stores, or delete the messages or give the durable a MaxDeliver (see docs/drivers/jetstream.md)")
+	errTooLateToCopy = errcode.New(errcode.LeaseLost,
+		"iqmq/jetstream: the lease of an undecodable message ran out before its dead-letter copy")
 	errClosedMidWait = errcode.New(errcode.Closed,
 		"iqmq/jetstream: the backend closed while waiting for the server")
 	errDeadLetterUnknownAtClose = errcode.New(errcode.SettlementUnknown,

@@ -210,7 +210,10 @@ type Config struct {
 	// routes a message before it terminates the original. Empty means there
 	// is no destination, and Reject reports ErrUnsupported and settles
 	// nothing. A message a consumer cannot decode is routed there too, as a
-	// raw copy; without a destination it is redelivered once per lease.
+	// raw copy; without a destination it is redelivered a second after each
+	// lease and holds one of the prefetch's slots, and a consumer that has
+	// none left fails its Fetch with a ResourceExhausted that is not
+	// retryable.
 	DeadLetterTopic string
 	// ScheduleSubject is the subject root scheduled publications are written
 	// to. Empty means DefaultScheduleSubject; a configuration that sets it

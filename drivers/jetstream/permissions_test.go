@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -525,6 +526,72 @@ func TestAnUndecodableMessageWhoseCopyIsRefusedDoesNotHoldUpTheSubscription(t *t
 	if h := b.Health(); mq.CodeOf(h.Err) != mq.CodeForbidden {
 		t.Fatalf("health after a refused dead-letter copy is %v %v (code %v), want the refusal (Forbidden)", h.State, h.Err, mq.CodeOf(h.Err))
 	}
+}
+
+// TestAnAccountThatMayNotReadItsDurableHasTheDecodeErrorInHealth has a message
+// that nobody can decode hold the window of an account that may not ask the
+// server whether it is full. The consumer goes on without the answer, and
+// health gives the decode error for as long as the message comes back. It gave
+// the server's refusal instead, as a failure of the connection, which stood
+// until the next reconnection although the message had gone.
+func TestAnAccountThatMayNotReadItsDurableHasTheDecodeErrorInHealth(t *testing.T) {
+	t.Parallel()
+	url := denyingServer(t, "$JS.API.CONSUMER.INFO.>")
+	admin, err := natsgo.Connect(url, natsgo.UserInfo("admin", "p"))
+	if err != nil {
+		t.Fatalf("admin: %v", err)
+	}
+	t.Cleanup(admin.Close)
+	jsc, err := sjs.New(admin)
+	if err != nil {
+		t.Fatalf("jetstream context: %v", err)
+	}
+	stream, err := jsc.CreateStream(t.Context(), sjs.StreamConfig{Name: "PERM", Subjects: []string{"perm.>"}})
+	if err != nil {
+		t.Fatalf("creating the stream: %v", err)
+	}
+	// The connection's own handler runs after the driver's.
+	refused := make(chan error, 8)
+	nc, err := natsgo.Connect(url, natsgo.UserInfo("u", "p"), natsgo.ErrorHandler(func(_ *natsgo.Conn, _ *natsgo.Subscription, err error) {
+		select {
+		case refused <- err:
+		default:
+		}
+	}))
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(nc.Close)
+	b, err := nq.BackendWithClient(t.Context(), nc, driverkit.ClientOwned, nq.Config{
+		Stream: "PERM", SubjectPrefix: "perm", AckWait: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	if _, err := b.OpenSource(t.Context(), mq.SourceConfig{
+		Topic: "orders", Subscription: "workers", Prefetch: 1, Metadata: mq.MetadataPortableEnvelope,
+	}); err != nil {
+		t.Fatalf("OpenSource: %v", err)
+	}
+	if _, err := jsc.Publish(t.Context(), "perm.orders", []byte("not an envelope")); err != nil {
+		t.Fatalf("publishing: %v", err)
+	}
+	select {
+	case err := <-refused:
+		if !strings.Contains(err.Error(), "$JS.API.CONSUMER.INFO.PERM.") {
+			t.Fatalf("the server refused something else: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the driver did not ask for the state of its durable")
+	}
+	if h := b.Health(); h.State != mq.HealthDegraded || mq.CodeOf(h.Err) != mq.CodeCorruptMessage {
+		t.Errorf("health is %v (%v) after the refusal, want Degraded with the decode error", h.State, h.Err)
+	}
+	if err := stream.Purge(t.Context()); err != nil {
+		t.Fatalf("deleting the message: %v", err)
+	}
+	waitFor(t, 30*time.Second, func() bool { return b.Health().State == mq.HealthReady })
 }
 
 // TestAJetStreamAPIRequestThePermissionsRefuseIsForbidden holds that Open and

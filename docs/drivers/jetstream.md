@@ -179,7 +179,8 @@ settings:
 | `MaxRequestBatch` | each pull asks for no more messages than it, when it is below the prefetch. The ring and the token table keep their sizes |
 | `MaxRequestExpires` | each pull waits no longer than it, when it is below the client library's 30s. The library's heartbeat is half the expiry, so after a reconnection a callback held up by a full ring re-pulls more often, and each re-pull widens the window the consume path counts against the leases (see [Consume path](#consume-path)) |
 | `MaxRequestMaxBytes` | nothing: a pull asks for no byte limit, which it never refuses |
-| `MaxDeliver`, `DeliverPolicy`, `ReplayPolicy`, `InactiveThreshold`, `Description`, `Metadata`, a pause | nothing: they are the server's to act on |
+| `MaxDeliver` | messages the consumer cannot decode never hold its window for good, because the server gives each one up after that many deliveries (see [Dead-letter queue](#dead-letter-queue)) |
+| `DeliverPolicy`, `ReplayPolicy`, `InactiveThreshold`, `Description`, `Metadata`, a pause | nothing: they are the server's to act on |
 
 Before the pull limits were followed, a durable with a `MaxRequestBatch`
 below the prefetch, or a `MaxRequestExpires` below 30s, had every pull
@@ -836,17 +837,100 @@ whichever is sooner, unless the server refuses the copy (below) or
 `Backend.Close` runs first. A copy not confirmed by then is reported to health and
 `Backend.ConsumeErrors` as a copy that could not be stored. It may have been
 stored all the same, so the original, which comes back, can be copied twice.
-With no dead-letter topic,
-or when the copy cannot be stored, the driver sends `-NAK` with a delay of one
-lease (the consumer's `AckDeadline`, or `Config.AckWait`) and reports the
-failure to health and `Backend.ConsumeErrors`. The `-NAK` keeps the same
+With no dead-letter topic, or when the copy cannot be stored, the driver
+reports the failure to health and `Backend.ConsumeErrors`, and sends `-NAK`
+with a delay that brings the message back a second after its lease (the
+consumer's `AckDeadline`, or `Config.AckWait`). The `-NAK` keeps the same
 guard: one whose lease has run out is not written, and
-`Backend.StaleSettlements` counts it. `MaxDeliver` is unlimited by
-default, so the message then comes back once per lease for ever unless you set
-`Config.MaxDeliver`. JetStream keeps a naked message in the consumer's pending
-set while it waits, so it also holds one slot of the prefetch: under
-`Prefetch: 1` nothing behind it is delivered. Set `DeadLetterTopic` if your
-producers can write messages this consumer cannot read.
+`Backend.StaleSettlements` counts it. `MaxDeliver` is unlimited by default, so
+the message goes on coming back for ever unless you set `Config.MaxDeliver`.
+
+That second is for the other consumers of the durable. A consumer with a
+prefetch of one asks again as soon as it has given a message back, and nats.go
+renews that request every 30 seconds, or every `MaxRequestExpires` of the
+durable where that is shorter. The server serves the oldest request first, so a
+message that came back as a request was about to end went to the consumer that
+had given it back, and one that could have read it got nothing. For the same
+reason a message stays away until a second after the end of a pull where its
+lease and the second would bring it back in the pull's last five seconds: with
+a lease of 28 or 29 seconds it comes back after 31 seconds, and with 59
+after 61.
+
+**Messages a consumer cannot decode add up against any prefetch.** JetStream
+keeps a naked message pending while it waits, so each one holds a slot of the
+durable's `MaxAckPending`, which is the prefetch on a durable this driver made.
+One stops a consumer with `Prefetch: 1`, and 128 stop a consumer with the
+default prefetch, however far apart they were published. Set `DeadLetterTopic`
+if your producers can write messages this consumer cannot read.
+
+When such messages hold every slot, the consumer says so. Health goes
+`Degraded` with a `CodeResourceExhausted` that is not retryable and names the
+remedies, and `Receive` returns that error instead of waiting, so `Run` ends
+with it. Before, the consumer received nothing more and only the decode error
+in health showed it. The driver drops and acknowledges nothing. To get the
+consumer going again:
+
+- set `Config.DeadLetterTopic` and open the consumer again, or
+- delete the messages, or give the durable a `MaxDeliver` or a larger
+  `MaxAckPending`. A consumer that is still open goes on by itself once a slot
+  is free.
+
+The driver first makes sure that no other consumer of the durable wants the
+messages, in two steps:
+
+1. It waits until each message has failed three times at this consumer, and
+   asks the server whether the window is full
+   (`$JS.API.CONSUMER.INFO.<stream>.<durable>`, at most once a lease). An
+   account that may not ask gets the decode errors in health and no more, until
+   it may and the connection has come back once.
+2. The consumer stops asking. Its last requests run out in 30 seconds, or in the
+   durable's `MaxRequestExpires` where that is shorter, and then it waits for one
+   round, which is as long as the messages stay away and three seconds more. If
+   another consumer asks in that time, the server hands it the messages, and this
+   one goes on. If the first message to come after the round is one of them
+   again, `Receive` returns the error.
+
+At the default `AckWait` the error comes 126 seconds after the messages did: 62
+for the three failures, 30 for the requests, and a round of 34. At any other it
+takes three leases and 36 seconds, and up to 18 seconds more where the messages
+stay away until a pull has ended. On a durable with a `BackOff` list the steps
+of the list count and not the lease, so steps of 1, 5 and 60 seconds make it
+102. Health reports the decode error for all that time. A message that gets a
+slot somebody has freed meanwhile comes late: at the end of the round, or, when
+the server sent it as the requests ran out, a lease later on its second
+attempt.
+
+With a dead-letter topic set, a message counts when the server refuses its copy
+or no stream takes it, and the error carries that reason. A message whose lease
+ran out while it waited behind refused copies counts with them. When a copy
+fails in passing, for a timeout or a lost connection, the count starts again,
+because the next copy may be stored. A durable with a `MaxDeliver` never
+reports a full window: the server gives each message up after that many
+deliveries.
+
+When consumers share a durable, the count also starts again each time the
+server has handed another of them a message. So a consumer that cannot read
+what another one can stays open for as long as the other one asks for messages,
+whatever the `MaxAckPending`, the prefetch and the lease. It still ends where
+nobody else asks: in a rolling deployment, the last consumer of the old version
+ends if no consumer that can read the new messages opens within those 126
+seconds. The driver cannot tell a message that was lost with a connection from
+one that another consumer got, so a reconnection can start the count again too.
+
+If two or more consumers of a durable cannot read the messages, and no consumer
+can, the full window is never reported. While one of them asks for nothing,
+another gets the messages, and the first has to start its count again. `Receive`
+goes on waiting there, and `Backend.ConsumeErrors` goes on rising. At least one of
+these consumers is `Degraded` with the decode error at any time. With fewer slots
+than consumers, one that has had none of the messages for a minute can read
+`Ready`.
+
+A durable whose `InactiveThreshold` could run out in a round reports no full
+window either. That is one under 98 seconds at the default `AckWait`, and
+`Config.ConsumerInactiveThreshold` sets it. nats-server 2.10 deletes a durable
+that nobody has asked for that long, pending messages or not, and the
+subscription's position goes with it. So the consumer goes on asking, `Receive`
+waits, and health reports the decode error.
 
 **A dead-letter copy the server refuses for permissions is a definite
 `CodeForbidden`.** A deny rule on the dead-letter subject, a permissions reload
@@ -1025,8 +1109,9 @@ subject tokens, a 255-byte stream or consumer name, a 256-byte header name and a
 The client library owns the dial loop, and this driver owns what it means:
 
 - a lost link makes health `Degraded` with the reason (`DisconnectErrHandler`);
-- a re-established link makes it `Ready` again and fires `Hooks.OnReconnect`
-  with the attempt number (`ReconnectHandler`);
+- a re-established link makes it `Ready` again, unless a consumer is still
+  failing (see below), and fires `Hooks.OnReconnect` with the attempt number
+  (`ReconnectHandler`);
 - a connection the server closed for good makes it `Closed`, which is terminal
   in `driverkit.Health`, so a late callback cannot report `Ready` afterwards;
 - a **slow consumer** makes it `Degraded` and increments
@@ -1037,17 +1122,32 @@ The client library owns the dial loop, and this driver owns what it means:
   the fetch path reports them, and the symptom is a consumer that simply stops
   receiving.
 
-The first four hold on a connection handed to `OpenWithClient` too, owned or
-borrowed. nats.go keeps one handler of each kind, so the driver puts its own in
-front of the ones the connection already has, and those still run after it.
-Before, a handed-over connection got none of the driver's handlers, so health
-stayed `Ready` through a lost link and a closed connection, and
-`Hooks.OnReconnect` never fired. A backend handed a connection that is
-reconnecting starts `Degraded`, and one handed a closed connection starts
-`Closed`. A slow consumer anywhere on the connection degrades this backend and
-counts in its `SlowConsumers`, yours and another backend's included: the
-consume loop's subscription belongs to nats.go's jetstream package, so the
-driver cannot tell its own from another.
+**A failure a consumer has got over leaves health.** The driver keeps each
+consumer's failures apart, and health gives the latest one that stands. A missed
+heartbeat, a change of the consumer's leader or a refused pull stands until the
+consumer has gone a minute without another. A consumer that hears nothing
+misses a heartbeat every 30 seconds or sooner, so it stays `Degraded`. A message
+the consumer cannot decode stands until it has stayed away for twice as long as
+it does between deliveries, and a full window until a slot is free. Where the
+consumer asks for nothing meanwhile, the decode error stays longer, at the
+default `AckWait` for up to 126 seconds after the last delivery. A deleted
+consumer is reported until you close it, and closing a consumer takes its
+failures with it. A failure of the connection, such as a slow consumer or a
+refused subject, still stands until the next reconnection. All of them used to,
+so one missed heartbeat left health `Degraded` for as long as the connection
+stayed up.
+
+The first four points of the list hold on a connection handed to
+`OpenWithClient` too, owned or borrowed. nats.go keeps one handler of each
+kind, so the driver puts its own in front of the ones the connection already
+has, and those still run after it. Before, a handed-over connection got none of
+the driver's handlers, so health stayed `Ready` through a lost link and a
+closed connection, and `Hooks.OnReconnect` never fired. A backend handed a
+connection that is reconnecting starts `Degraded`, and one handed a closed
+connection starts `Closed`. A slow consumer anywhere on the connection degrades
+this backend and counts in its `SlowConsumers`, yours and another backend's
+included: the consume loop's subscription belongs to nats.go's jetstream
+package, so the driver cannot tell its own from another.
 
 A refusal for permissions makes health `Degraded` until the next reconnection
 too, on every client of the connection, whichever caused it. A refused look-up
@@ -1384,8 +1484,20 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestRejectPublishesThenTerminates` | the successful route, its three reserved headers, and an original that does not come back |
 | `TestRejectWithoutADeadLetterDestinationIsRefused` | the refusal, with the delivery still settleable |
 | `TestAnUndecodableMessageIsDeadLettered` | under `Prefetch: 1` an undecodable message lands on the dead-letter subject as a raw copy with its reason, the original does not come back, the message behind it arrives and health stays `Ready` |
-| `TestAnUndecodableMessageIsNotRedeliveredInAHotLoop` | with no dead-letter topic an undecodable message comes back once per lease instead of thousands of times a second, and the rest of the prefetch carries the messages behind it |
+| `TestAnUndecodableMessageIsNotRedeliveredInAHotLoop` | with no dead-letter topic an undecodable message comes back a second after its lease instead of thousands of times a second, and the rest of the prefetch carries the messages behind it |
 | `TestAnUndecodableMessageThatWaitedOutItsLeaseIsNotNaked` | the delayed nak of an undecodable message keeps the stale-ack guard |
+| `TestAWindowOfUndecodableMessagesEndsFetch` / `TestRunEndsWhenUndecodableMessagesHoldTheWholeWindow` / `TestAHeldWindowIsReportedWhateverTheLease` | once messages the consumer cannot decode have filled its window and each has failed three times, at any prefetch, at a lease of one second and on a durable with a `BackOff` too, `Receive` and `Run` return a `ResourceExhausted` that is not retryable and names the remedies, and health carries it; no message is dropped, and the consumer goes on once one is deleted |
+| `TestAHeldWindowIsOfferedToAnotherConsumerFirst` | of two consumers with the default prefetch on a durable with a `MaxAckPending` of 1, the one that cannot decode a message stays open, and the other gets the message, although the server hands it to the first one three times over |
+| `TestAConsumerAloneStandsAsideForOneRound` / `TestAHeldWindowIsReportedWhileSomebodyListensToEveryInbox` / `TestAShortLeaseDoesNotKeepAConsumerFromItsRound` / `TestHealthOutlastsAShortLeaseInARound` | a consumer alone on its durable reports a full window after one round without a request, whatever happens to its connection, its link or its consume loop before, in and after the round, while somebody subscribes to every inbox, and at a lease of 200ms on a server with leafnodes too; health stays `Degraded` for all of it; a delivery that somebody else had, or that was lost with a connection, makes it one round more |
+| `TestNothingWaitsForASourceThatStandsAside` / `TestWhatComesBeforeTheLoopDrainsIsHandled` | `Close`, `Shutdown` and a closed connection end a consumer in a round as fast as at any other time and leave no goroutine; messages that come before its loop has drained are handled once, with their leases kept |
+| `TestASlotSomebodyElseFreesIsNotCounted` / `TestAMessageInAFreedSlotHasFailedOnceOnly` / `TestASourceDoesNotStandAsideWhereItsDurableWouldGo` | a slot that somebody else has freed is not counted, before a round or in it; a new message that takes such a slot in a round has to fail as often as any other, and goes to another consumer that asks and can decode it; a durable whose `InactiveThreshold` could run out in a round is asked for messages all along |
+| `TestAWindowThatCanFreeItselfDoesNotEndFetch` / `TestTheAccountOfUndecodableMessages` | a consumer with a slot left, a durable with a `MaxDeliver`, or one whose `MaxAckPending` is unlimited or was raised while the consumer was open reports no held window, and a message counts from its third failure until it has stayed away for twice as long as usual or the server has handed another consumer of the durable a message |
+| `TestAConsumerBesideOneThatCanDecodeDoesNotEnd` / `TestAMessageGivenBackGoesToAConsumerThatWaits` / `TestAWindowIsHeldNoLongerOnceAnotherConsumerTakesAMessage` | a consumer that cannot decode what another consumer of its durable can goes on waiting while the other has a request at the server, in a small window and beside a slow handler too; a message it gives back goes to the one that waited, also where its lease ends close to the end of a pull; and one that has reported a full window waits again once the other takes a message |
+| `TestDeadLetterCopiesThatGoNowhereHoldTheWindowToo` / `TestMessagesTooLateForTheirCopyHoldTheWindowToo` / `TestDeadLetterCopiesThatFailInPassingDoNotEndFetch` / `TestACopyThatFailsInPassingStartsTheCountAgain` | undecodable messages whose dead-letter copies no stream takes are reported the same way with that reason, at the default prefetch too and when refusing them all takes longer than a lease, and the consumer goes on once a stream does; copies that only time out are tried again and reported to health alone, and one of them starts the count again |
+| `TestALookUpThatFailsInPassingDoesNotEndFetch` | a consumer waits out a cluster that has no leader, or whose dead-letter stream is offline or does not answer, and its undecodable messages are dead-lettered once the cluster answers |
+| `TestAnAccountThatMayNotReadItsDurableHasTheDecodeErrorInHealth` | where the server refuses to say whether the window is full, health gives the decode error and not the refusal, and is `Ready` again once the message has gone |
+| `TestAFailureAConsumerGotOverLeavesHealth` / `TestHealthAfterUndecodableMessagesHaveGone` / `TestHealthStaysDegradedWhileAConsumerHearsNothing` | a missed heartbeat, a change of leader and undecodable messages leave health once they are over, and health does not report `Ready` between two missed heartbeats of a consumer that hears nothing |
+| `TestOneConsumerDoesNotSpeakForAnother` / `TestHealthGivesTheLatestFailureThatStands` / `TestAFailureThatEndedTheLoopStaysInHealth` | a consumer that gets over its failure, or closes, does not hide another's; a deleted consumer, or one whose pull the server calls invalid, is reported until it is closed, across reconnections; the reason health gives is the latest failure that stands |
 | `TestCloseNaksWhatItHeld` / `TestSettlementsAfterSourceCloseAreRefused` | a restart resumes instead of waiting out a lease |
 | `TestCloseDoesNotNakADeliveryWhoseLeaseRanOut` / `TestCloseDoesNotNakAMessageThatWaitedOutItsLeaseInTheClient` | Close keeps the stale-ack guard: neither its sweep of the token table nor the callback it wakes and drains naks a record another consumer may hold |
 | `TestCloseRacesDeliveries` | 1,500 rounds of Close against arriving deliveries under `-race`, which is the playbook's recurring defect class applied to a driver |

@@ -1,6 +1,7 @@
 package jetstream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"reflect"
@@ -26,12 +27,49 @@ import (
 // wire these would leave a caller polling a Health that never changed while its
 // consumer had stopped existing.
 
-// onHealth runs after every health transition. It exists so that a transition
-// has one place to fan out from, and it is where the Degraded reason is counted.
+// Health is the backend's current state. It is answered without I/O.
+//
+// The connection's part is what the handlers below set. Each source adds what
+// is failing there ([source.failing]), read here and not set as it happens,
+// because a source that has got over a failure tells nobody. So one source
+// getting over its failure does not hide another's, and a source that closes
+// takes its own along. Of all the failures that stand, the latest is the
+// reason given.
+func (b *Backend) Health() mq.HealthSnapshot {
+	latest := b.linkFailure.Load()
+	snap := b.health.Snapshot()
+	if snap.State != mq.HealthReady && snap.State != mq.HealthDegraded {
+		return snap
+	}
+	if snap.State == mq.HealthReady {
+		latest = 0
+	}
+	now := b.now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for s := range b.srcs {
+		if f := s.failing(now); f.stands(now) && f.seq > latest {
+			latest = f.seq
+			snap = mq.HealthSnapshot{State: mq.HealthDegraded, Err: f.err}
+		}
+	}
+	return snap
+}
+
+// onHealth runs after every transition of the connection's part of the health.
+// It exists so that a transition has one place to fan out from, and it is where
+// the Degraded reason is counted.
 func (b *Backend) onHealth(snap mq.HealthSnapshot) {
 	if snap.State == mq.HealthDegraded {
 		b.degraded.Add(1)
 	}
+}
+
+// degrade records a failure that belongs to the connection, or to no one
+// source. It stands until the next reconnection.
+func (b *Backend) degrade(err error) {
+	b.linkFailure.Store(b.failures.Add(1))
+	b.health.Degraded(err)
 }
 
 // onAsyncError is nats.go's catch-all for a failure that belongs to no call.
@@ -56,10 +94,10 @@ func (b *Backend) onAsyncError(_ *natsgo.Conn, sub *natsgo.Subscription, err err
 		if sub != nil {
 			topic = TopicOf(b.cfg.SubjectPrefix, sub.Subject)
 		}
-		b.health.Degraded(b.errs.Map(mq.OpFetch, topic, "", err))
+		b.degrade(b.errs.Map(mq.OpFetch, topic, "", err))
 		return
 	}
-	b.health.Degraded(b.errs.Map(mq.OpFetch, "", "", err))
+	b.degrade(b.errs.Map(mq.OpFetch, "", "", err))
 }
 
 // onDisconnect records that the link went away. The client is retrying, so the
@@ -70,11 +108,13 @@ func (b *Backend) onDisconnect(_ *natsgo.Conn, err error) {
 	if err == nil {
 		err = natsgo.ErrDisconnected
 	}
-	b.health.Degraded(b.errs.Map(mq.OpOpen, "", "", err))
+	b.degrade(b.errs.Map(mq.OpOpen, "", "", err))
 }
 
 // onReconnect records that the link came back, clears the error and fires the
-// caller's hook.
+// caller's hook. The client library asks again for every source as the link
+// comes back, so a consume loop that was failing starts afresh too. A message
+// a source cannot decode is still there.
 //
 // It deliberately does NOT invalidate the source token tables. On JetStream an
 // acknowledgement is a message to a delivery's own `$JS.ACK.…` reply subject,
@@ -89,6 +129,13 @@ func (b *Backend) onReconnect(nc *natsgo.Conn) {
 	defer b.calls.leave()
 	n := int(b.reconnects.Add(1))
 	b.health.Ready()
+	b.mu.Lock()
+	for src := range b.srcs {
+		if !src.loopFailure.forGood() {
+			src.loopFailure = sourceFailure{}
+		}
+	}
+	b.mu.Unlock()
 	if h := b.cfg.Hooks.OnReconnect; h != nil {
 		// The nats client gives its callback no context, so the hook gets
 		// Background: there is no operation here to be part of.
@@ -165,12 +212,88 @@ func (c *callbacks) watch() (busy bool, changed <-chan struct{}) {
 // path reports it, and the symptom is a consumer that simply stops receiving —
 // so it reaches health and a counter. The topic and subscription are the
 // source's, which is what makes the snapshot readable when a client has several.
+//
+// A loop that hears nothing from the server says so every two heartbeats,
+// which is one pull. So a source that has gone two pulls without a failure has
+// got over the last one. The library ends the loop when the durable is gone or
+// the server calls its pull invalid, and that failure lasts until the source
+// closes.
 func (b *Backend) onConsumeError(src *source, err error) {
 	if err == nil {
 		return
 	}
+	until := b.now().Add(2 * cmp.Or(src.expiry, js.DefaultExpires))
+	if errors.Is(err, js.ErrConsumerDeleted) || errors.Is(err, js.ErrBadRequest) {
+		until = time.Time{}
+	}
+	b.sourceFailed(src, &src.loopFailure, err, until)
+}
+
+// onUndecodable reports a message src could neither decode nor settle. The
+// message comes back a little over a lease later ([source.awayFor]) for as long
+// as it is pending, so the failure is over once it has stayed away for twice
+// that ([undecoded]).
+func (b *Backend) onUndecodable(src *source, err error) {
+	b.sourceFailed(src, &src.messageFailure, err, b.now().Add(src.undecoded.keep))
+}
+
+// prolong has health keep the latest message src could not use until until at
+// least, for a time in which src asks for none ([source.standAside]).
+func (b *Backend) prolong(src *source, until time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if f := &src.messageFailure; until.After(f.until) {
+		f.until = until
+	}
+}
+
+// sourceFailed counts a failure of src, and keeps it in slot for health until
+// until.
+func (b *Backend) sourceFailed(src *source, slot *sourceFailure, err error, until time.Time) {
 	b.consumeErrs.Add(1)
-	b.health.Degraded(b.errs.Map(mq.OpFetch, src.topic, src.subscription, err))
+	if !b.health.Closed() {
+		b.degraded.Add(1)
+	}
+	err = b.errs.Map(mq.OpFetch, src.topic, src.subscription, err)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !slot.forGood() {
+		*slot = sourceFailure{err: err, seq: b.failures.Add(1), until: until}
+	}
+}
+
+// sourceFailure is something that went wrong at a source, for health to report
+// while it stands.
+type sourceFailure struct {
+	err error
+	// seq is its place among the backend's failures ([Backend.failures]).
+	seq uint64
+	// until is when it is over if it has not come again, and zero for one
+	// that is over only when the source closes.
+	until time.Time
+}
+
+// stands reports whether health should report f. The zero sourceFailure is
+// none.
+func (f *sourceFailure) stands(now time.Time) bool {
+	return f.err != nil && (f.until.IsZero() || now.Before(f.until))
+}
+
+// forGood reports whether f lasts until the source closes.
+func (f *sourceFailure) forGood() bool { return f.err != nil && f.until.IsZero() }
+
+// failing is the latest failure of s that stands, if one does. Messages that
+// hold the whole window ([source.stays]) are one failure, and the reason given
+// for them is that. The caller holds [Backend.mu].
+func (s *source) failing(now time.Time) *sourceFailure {
+	f := &s.messageFailure
+	if held := s.stuck.Load(); held != nil && held.stands(now) {
+		f = held
+	}
+	if loop := &s.loopFailure; loop.stands(now) && (loop.seq > f.seq || !f.stands(now)) {
+		f = loop
+	}
+	return f
 }
 
 // chainHandlers puts this backend behind the driver's connection handlers on
@@ -617,6 +740,11 @@ type counters struct {
 	redeliveries atomic.Uint64
 	deadLettered atomic.Uint64
 	bodyCopies   atomic.Uint64
+	// failures numbers everything health can report, in the order it
+	// happened, and linkFailure is the number of the connection's latest
+	// ([Backend.degrade]).
+	failures    atomic.Uint64
+	linkFailure atomic.Uint64
 	// overLimit is how many subscriptions the server has refused because
 	// the connection held as many as it allows, less those a confirmation
 	// answered before the count ([Backend.refusedOverLimit]). heard counts

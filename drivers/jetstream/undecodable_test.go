@@ -1,9 +1,13 @@
 package jetstream_test
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	sjs "github.com/nats-io/nats.go/jetstream"
 
 	mq "github.com/iqhive/iqmq"
 	nq "github.com/iqhive/iqmq/drivers/jetstream"
@@ -79,6 +83,68 @@ func TestAnUndecodableMessageIsNotRedeliveredInAHotLoop(t *testing.T) {
 	// And it is not lost: it comes back once the delay is up.
 	first := b.ConsumeErrors()
 	waitFor(t, 4*ackWait, func() bool { return b.ConsumeErrors() > first })
+}
+
+// TestRunEndsWhenUndecodableMessagesHoldTheWholeWindow is that slot taken by
+// one message after another until none is left, which takes one message under a
+// prefetch of one and four under a prefetch of four.
+//
+// Nothing else is delivered then, and Run used to wait for ever. It returns an
+// error that is not retryable and names the remedy, and health carries it too.
+// The messages stay where they are.
+func TestRunEndsWhenUndecodableMessagesHoldTheWholeWindow(t *testing.T) {
+	t.Parallel()
+	for _, prefetch := range []int{1, 4} {
+		t.Run(fmt.Sprintf("prefetch %d", prefetch), func(t *testing.T) {
+			t.Parallel()
+			b, bcfg := openBackendCfg(t)
+			c := mq.NewClient(b)
+			topic := newTopic("poison")
+			// The durable is there already, with a lease and a pull of a
+			// second, so that the test does not take two minutes.
+			filter, durable := durableOf(t, bcfg, "workers", topic)
+			if _, err := b.JetStream().CreateConsumer(t.Context(), bcfg.Stream, sjs.ConsumerConfig{
+				Durable: durable, FilterSubjects: []string{filter}, AckPolicy: sjs.AckExplicitPolicy,
+				AckWait: time.Second, MaxAckPending: prefetch, MaxRequestExpires: time.Second,
+			}); err != nil {
+				t.Fatalf("creating the durable: %v", err)
+			}
+			cons := consumerWith(t, c, mq.ConsumerConfig{
+				Topic: topic, Subscription: "workers", Prefetch: prefetch,
+				Metadata: mq.MetadataPortableEnvelope,
+			})
+			for range prefetch {
+				publishPoison(t, c, topic)
+			}
+			publishGood(t, c, topic)
+
+			// It takes nine seconds: three failures a second and a half
+			// apart, one until the consumer's last request has run out, and
+			// a round of four and a half.
+			ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+			defer cancel()
+			err := cons.Run(ctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+				t.Errorf("the handler was given %q past a full window", d.Body)
+				return nil
+			}))
+			if mq.CodeOf(err) != mq.CodeResourceExhausted || mq.IsRetryable(err) {
+				t.Fatalf("Run returned %v (code %v, retryable %v), want a ResourceExhausted that is not retryable", err, mq.CodeOf(err), mq.IsRetryable(err))
+			}
+			if !strings.Contains(err.Error(), "DeadLetterTopic") {
+				t.Errorf("the error %q does not name the remedy", err)
+			}
+			if h := b.Health(); h.State != mq.HealthDegraded || mq.CodeOf(h.Err) != mq.CodeResourceExhausted {
+				t.Errorf("health is %v with %v, want Degraded with the same error", h.State, h.Err)
+			}
+			// A consumer that can read them finds every one still there.
+			raw := consumerWith(t, c, mq.ConsumerConfig{Topic: topic, Subscription: "raw", Start: mq.StartEarliest()})
+			for range prefetch + 1 {
+				if err := new(receiveOne(t, raw, 10*time.Second)).Ack(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
 }
 
 // TestAnUndecodableMessageIsDeadLettered is the same message with somewhere to

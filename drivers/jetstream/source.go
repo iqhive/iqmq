@@ -1,6 +1,7 @@
 package jetstream
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -71,11 +72,12 @@ type source struct {
 	allowed int
 
 	// loopMu guards consume, the consume loop the source pulls with, and
-	// renewing, whether [source.renew] is replacing it. renewals waits for
-	// the goroutine that does.
+	// renewing, which is there while [source.renew] replaces it, and closed
+	// once the old loop takes no more requests. renewals waits for the
+	// goroutine that does.
 	loopMu   sync.Mutex
 	consume  js.ConsumeContext
-	renewing bool
+	renewing chan struct{}
 	renewals sync.WaitGroup
 
 	// arrivals is the consume callback's account of how long a message may
@@ -85,10 +87,8 @@ type source struct {
 	// asks for.
 	arrivals arrivals
 
-	// next is the durable's own number of the delivery after the last one that
-	// came here, and inARow how many have come since one went to another
-	// consumer, or was lost on its way ([source.answered]).
-	next   uint64
+	// inARow is how many messages have come since one went to another consumer
+	// of the durable, or was lost on its way ([source.answered]).
 	inARow int
 
 	// reconnected is the connection's reconnection count when the consume
@@ -98,6 +98,17 @@ type source struct {
 	// allows ([source.pulledAgain]).
 	reconnected uint64
 	repulls     atomic.Uint64
+
+	// undecoded counts the messages this source can neither decode nor
+	// settle, and stuck is set while they hold the durable's whole window
+	// ([source.stays]).
+	undecoded undecoded
+	stuck     atomic.Pointer[sourceFailure]
+
+	// loopFailure is the latest failure of the consume loop, and
+	// messageFailure the latest message that could be neither decoded nor
+	// settled, for health ([source.failing]). [Backend.mu] guards both.
+	loopFailure, messageFailure sourceFailure
 
 	// smu guards seqs, the index from a record's STREAM SEQUENCE to the token
 	// of the delivery that currently owns it.
@@ -620,6 +631,7 @@ func (s *source) bindDurable(info *js.ConsumerInfo, prefetch int) error {
 	if s.allowed <= 0 {
 		s.allowed = math.MaxInt
 	}
+	s.undecoded = undecoded{window: s.windowOf(c), keep: 2 * s.awayFor(s.arrivals.longest), seen: make(map[uint64]failure)}
 	return nil
 }
 
@@ -785,24 +797,33 @@ const lastAnswer = 100 * time.Millisecond
 
 // renew replaces the consume loop with one that asks for a prefetch and no
 // more, unless that is under way. The old loop is drained once wait has passed.
-func (s *source) renew(wait time.Duration) {
+//
+// The channel is closed when the old loop takes no more requests, or will not
+// be replaced after all. It is nil when there is no loop to replace.
+func (s *source) renew(wait time.Duration) <-chan struct{} {
 	s.loopMu.Lock()
 	defer s.loopMu.Unlock()
-	if s.consume == nil || s.renewing || s.isClosing() {
-		return
+	if s.consume == nil || s.isClosing() {
+		return nil
 	}
-	s.renewing = true
+	if s.renewing != nil {
+		return s.renewing
+	}
+	drains := make(chan struct{})
+	s.renewing = drains
 	s.renewals.Go(func() {
-		s.replaceLoop(wait)
+		s.replaceLoop(wait, sync.OnceFunc(func() { close(drains) }))
 		s.loopMu.Lock()
 		defer s.loopMu.Unlock()
-		s.renewing = false
+		s.renewing = nil
 	})
+	return drains
 }
 
 // replaceLoop waits, drains the consume loop and starts another once the old
 // one has handed over all it held. So messages keep their order, and none waits
-// behind a message the new loop's account does not count.
+// behind a message the new loop's account does not count. It calls drains when
+// the old loop takes no more requests, and before it returns in any case.
 //
 // What the server sends as the loop ends reaches nobody. It has been delivered
 // once, so it comes back as a second attempt, at once or a lease later, or with
@@ -812,7 +833,8 @@ func (s *source) renew(wait time.Duration) {
 // listens (nats-server v2.15.2). While somebody's subscription covers every
 // inbox, as `nats sub ">"` does, any server answers the old loop's requests
 // until they expire.
-func (s *source) replaceLoop(wait time.Duration) {
+func (s *source) replaceLoop(wait time.Duration, drains func()) {
+	defer drains()
 	if !s.pause(wait) || !s.awaitServer() {
 		return
 	}
@@ -826,11 +848,12 @@ func (s *source) replaceLoop(wait time.Duration) {
 	default:
 	}
 	old.Drain()
+	drains()
 	select {
 	case <-old.Closed():
 	case <-s.closing.Done():
 	}
-	if s.isClosing() || s.b.nc.IsClosed() {
+	if s.isClosing() || s.b.nc.IsClosed() || !s.sitOut() {
 		return
 	}
 	if err := s.startConsume(); err != nil {
@@ -838,8 +861,9 @@ func (s *source) replaceLoop(wait time.Duration) {
 	}
 }
 
-// quiet is how long the source waits before it asks a server that has not
-// answered again.
+// quiet is a short time the source leaves others for what they have to do: a
+// server that has not answered, before it is asked again, and a consumer that
+// waits for messages, to be given them ([source.sitOut]).
 const quiet = 3 * time.Second
 
 // awaitServer waits until the server answers, and reports whether it did before
@@ -875,6 +899,62 @@ func (s *source) pause(d time.Duration) bool {
 	return false
 }
 
+// standAside has the source ask for nothing for one round, once the messages
+// it cannot use hold the durable's whole window, so that they go to another
+// consumer that waits ([source.sitOut]).
+//
+// The requests the client library has made stay with the server for as long as
+// the loop goes on, so the loop is replaced. The callback this runs on waits
+// until it drains, and the library asks for nothing meanwhile, so the wait is
+// as long as a request lasts and the server has none left to answer. One that
+// it did answer as the loop ends would lose a message ([source.replaceLoop]),
+// and with it the account would start again. A reconnection in that time makes
+// the library ask again, and can do that still.
+//
+// A loop being replaced already stands aside in the same go. A callback of the
+// new one that comes here before the replacement is over goes on at once, and
+// the next failure asks again.
+func (s *source) standAside(now time.Time) {
+	u := &s.undecoded
+	if u.aside.IsZero() {
+		u.aside = now
+	}
+	drains := s.renew(cmp.Or(s.expiry, js.DefaultExpires))
+	if drains == nil {
+		return
+	}
+	// The drain waits for as long as the link is down or stalled, too, and
+	// the client library misses no heartbeat while a callback runs.
+	tick := time.NewTicker(quiet)
+	defer tick.Stop()
+	for {
+		s.b.prolong(s, s.b.now().Add(quiet+u.keep))
+		select {
+		case <-drains:
+			return
+		case <-tick.C:
+		}
+	}
+}
+
+// sitOut waits for one round without a consume loop when the source stands
+// aside, and reports whether nothing closed meanwhile. A round is as long as it
+// takes every message given back before it to be with the server again
+// ([source.awayFor]) and to wait there a moment for a consumer that asks.
+func (s *source) sitOut() bool {
+	u := &s.undecoded
+	if u.aside.IsZero() {
+		return true
+	}
+	round := u.keep/2 + quiet
+	s.b.prolong(s, s.b.now().Add(round+u.keep))
+	if !s.pause(round) {
+		return false
+	}
+	u.resume(s.b.now())
+	return true
+}
+
 // handle is one message of the consume callback, which may have reached the
 // client library as early as since.
 func (s *source) handle(m js.Msg, since time.Time) {
@@ -901,16 +981,17 @@ func (s *source) handle(m js.Msg, since time.Time) {
 		s.b.onConsumeError(s, err)
 		return
 	}
-	if meta.Sequence.Consumer != s.next {
+	if s.undecoded.follow(meta.Sequence.Consumer) {
 		s.inARow = 0
+		s.unstick()
 	}
-	s.next = meta.Sequence.Consumer + 1
 	s.inARow++
 	msg, err := s.decode(m)
 	if err != nil {
 		s.undecodable(m, meta, err, since)
 		return
 	}
+	s.unstick()
 	d, err := s.delivery(m, meta, msg, since)
 	switch {
 	case errors.Is(err, mq.ErrClosed):
@@ -988,6 +1069,10 @@ func (s *source) evict() bool {
 	now := s.b.now()
 	dropped := false
 	s.push.Drain(func(d *mq.DriverDelivery) {
+		if wakes(d) {
+			dropped = true
+			return
+		}
 		if !s.live(d.Token, now) {
 			s.b.superseded.Add(1)
 			dropped = true
@@ -1359,19 +1444,22 @@ func (s *source) nak(m js.Msg) {
 // that frees the slot without destroying anything. Without one, or when the
 // copy could not be stored, it is naked with a delay ([source.nakLater]),
 // unless its lease has reached the guard, and reported to health: a message
-// this subscription can never read, coming back every lease, is something
-// only an operator can fix. A message that was
-// dead-lettered is not reported. It is where an operator looks for it, and a
-// Degraded left behind for it would stay until the next reconnection.
+// this subscription can never read, coming back for ever, is something only an
+// operator can fix. Once such messages hold every slot, Fetch says so as well
+// ([source.stays]). A message that was dead-lettered is not reported: it is
+// where an operator looks for it. Nor is one whose lease had run out before its
+// copy, which comes back.
 func (s *source) undecodable(m js.Msg, meta *js.MsgMetadata, cause error, since time.Time) {
 	// A message read off the dead-letter subject itself is not copied there
 	// again. A consumer whose pattern reaches that subject would read the
 	// copy back, fail to decode it the same way and copy it again, at the
 	// speed of a PubAck, which is the loop this exists to stop.
-	report := true
+	report, refused := true, true
 	if s.b.facts.deadLetter != "" && m.Subject() != s.b.facts.deadLetter {
-		err := s.deadLetterUndecodable(m, meta, cause, since)
+		sent, err := s.deadLetterUndecodable(m, meta, cause, since)
 		if err == nil {
+			s.undecoded.remove(meta.Sequence.Stream)
+			s.unstick()
 			return
 		}
 		// The publication's failure is the reason reported, because it is
@@ -1379,22 +1467,41 @@ func (s *source) undecodable(m js.Msg, meta *js.MsgMetadata, cause error, since 
 		// the message leaves only once the dead-letter route works. A copy
 		// Close ended, or came before, is not this message's failure.
 		cause = err
-		// The two sentinels come back unwrapped, and errors.Is would match
-		// any error of their codes, a connection cut among them.
-		report = err != errDeadLetterUnknownAtClose && err != mq.ErrClosed //nolint:errorlint // identity, as above
+		// The sentinels come back unwrapped, and errors.Is would match any
+		// error of their codes, a connection cut among them.
+		report = err != errTooLateToCopy && err != errDeadLetterUnknownAtClose && err != mq.ErrClosed //nolint:errorlint // identity, as above
+		refused = report && leadsNowhere(s.b.errs.MapNet(mq.OpNack, s.topic, s.subscription, err, sent))
 	}
-	if report {
-		s.b.onConsumeError(s, cause)
-	}
-	if s.ranOut(m, meta, since) {
+	late := s.ranOut(m, meta, since)
+	if late {
 		// It waited out its lease in the client library, or behind the
 		// failed copy. The nak would land on whichever delivery owns the
 		// record now, so it is not written, as a late settlement is not,
 		// and the message comes back when the server's lease ends.
 		s.b.stale.Add(1)
+	} else {
+		s.nakLater(m, s.leaseOf(meta.NumDelivered))
+	}
+	if report {
+		s.b.onUndecodable(s, cause)
+	}
+	switch {
+	case refused:
+		s.undecoded.refusal, s.undecoded.refusedAt = cause, s.b.now()
+	case !late:
+		// The copy failed in passing, so the next one may be stored, and so
+		// may those of the messages that were refused before.
+		s.undecoded.forget()
+		s.unstick()
+		return
+	case !s.undecoded.refusedAt.After(since):
+		// Its lease ran out before its copy could go or be answered. That
+		// counts only when a copy it waited behind was refused, because
+		// its own would have been too.
 		return
 	}
-	s.nakLater(m)
+	// After the nak, which must not wait for what the server is asked here.
+	s.stays(meta.Sequence.Stream)
 }
 
 // deadLetterUndecodable moves an undecodable message to the dead-letter subject
@@ -1425,14 +1532,19 @@ func (s *source) undecodable(m js.Msg, meta *js.MsgMetadata, cause error, since 
 // nothing but the report, and the messages queued behind the callback would
 // wait out their leases for it. A copy that was not confirmed by then is
 // reported as one that could not be stored, although it may have been, and
-// the original is copied again when it comes back.
-func (s *source) deadLetterUndecodable(m js.Msg, meta *js.MsgMetadata, cause error, since time.Time) error {
+// the original is copied again when it comes back. sent is
+// [Backend.publishCopy]'s: whether the stream may hold a copy that failed.
+//
+// nats.go tries a publication no stream takes twice more, a quarter of a
+// second apart. This copy goes without: its message comes back after its lease
+// and is copied again, and half a second for each held the callback for longer
+// than a lease once 60 of them were waiting.
+func (s *source) deadLetterUndecodable(m js.Msg, meta *js.MsgMetadata, cause error, since time.Time) (sent bool, err error) {
 	h := &held{msg: m, seq: meta.Sequence.Stream, delivered: meta.NumDelivered, lease: s.leaseOf(meta.NumDelivered)}
 	h.expires.Store(since.Add(h.lease).UnixNano())
 	now := s.b.now()
 	if s.pastGuard(h, now) {
-		s.b.stale.Add(1)
-		return nil
+		return false, errTooLateToCopy
 	}
 	o := mq.NackOptions{Action: mq.NackActionDeadLetter, Reason: "undecodable: " + cause.Error()}
 	// context.Background for onMessage's reason. The time left before the
@@ -1444,38 +1556,61 @@ func (s *source) deadLetterUndecodable(m js.Msg, meta *js.MsgMetadata, cause err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
-	if _, err := s.b.publishCopy(ctx, s.set.deadLetterMessage(h, o)); err != nil {
-		return err
+	if sent, err := s.b.publishCopy(ctx, s.set.deadLetterMessage(h, o), js.WithRetryAttempts(0)); err != nil {
+		return sent, err
 	}
 	if s.pastGuard(h, s.b.now()) {
 		s.b.stale.Add(1)
-		return nil
+		return true, nil
 	}
 	// A Term that fails leaves a durable copy and an original that comes
 	// back after its lease, to be copied again: the duplicate the
 	// specification prefers to a loss. The failure is the link's, so it is
 	// reported the way a failed nak is.
-	err := m.Term()
+	err = m.Term()
 	s.b.deadLettered.Add(1)
 	if err != nil && !isGone(err) {
 		s.b.onConsumeError(s, err)
 	}
-	return nil
+	return true, nil
 }
 
 // nakLater is [source.nak] for a message that would come straight back to a
-// consumer that cannot use it: the server makes it deliverable again one lease
-// from now rather than at once.
+// consumer that cannot use it: the server delivers it again after a while
+// ([source.awayFor]) rather than at once. lease is the one its delivery had.
 //
-// The lease is the delay because it is the period this subscription already
-// chose for "a delivery nobody settled comes back", and a message nobody can
-// decode is exactly that. It turns thousands of redeliveries a second into one
-// per lease. The lease is the durable's AckWait, read back when the source
-// opened, so the cadence is the subscription's whichever client set it.
-func (s *source) nakLater(m js.Msg) {
-	if err := m.NakWithDelay(s.ackWait); err != nil && !isGone(err) {
+// To the delay the server adds what the delivery's own step of a BackOff has
+// beyond the durable's AckWait, so that comes off here.
+func (s *source) nakLater(m js.Msg, lease time.Duration) {
+	if err := m.NakWithDelay(s.awayFor(lease) - lease + s.ackWait); err != nil && !isGone(err) {
 		s.b.onConsumeError(s, err)
 	}
+}
+
+// giveBackMargin is how much longer than its lease a message stays away that
+// this source cannot use ([source.awayFor]).
+const giveBackMargin = time.Second
+
+// awayFor is how long a message stays away that this source gives back because
+// it cannot use it, for a delivery that had lease.
+//
+// It is the lease, which is the period the subscription already chose for "a
+// delivery nobody settled comes back", and a margin. A source with a prefetch
+// of one asks again as soon as it has given a message back, and nats.go renews
+// that pull request a moment after it ends. So a message that came back as a
+// pull ends, or shortly before, found the request of the same source the oldest
+// at the server, which serves the oldest first, and a consumer that could have
+// decoded it got nothing. The message comes back a margin after its lease, and
+// where that is in the last sixth of a pull, a margin after the pull has ended.
+// A pull lasts the library's 30 seconds, or the durable's MaxRequestExpires.
+func (s *source) awayFor(lease time.Duration) time.Duration {
+	pull := cmp.Or(s.expiry, js.DefaultExpires)
+	margin := min(giveBackMargin, pull/2)
+	away := lease + margin
+	if left := (pull - away%pull) % pull; left < pull/6 {
+		away += left + margin
+	}
+	return away
 }
 
 // Fetch blocks until at least one delivery is available, ctx is done or the
@@ -1493,8 +1628,15 @@ func (s *source) nakLater(m js.Msg) {
 // here rather than handed out, and the caller sees the delivery that really owns
 // the record. So is one whose lease ran out while it waited, which the settler
 // would refuse for the same reason. It allocates nothing per fetch.
+//
+// It does not wait while the whole window is held by messages this source can
+// neither decode nor settle, because the server sends nothing until one of
+// them goes. It returns errWindowUndecodable ([source.stays]).
 func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error) {
 	for {
+		if err := s.stuckErr(ctx); err != nil {
+			return 0, err
+		}
 		n, err := s.push.Fetch(ctx, dst)
 		if err != nil {
 			return 0, err
@@ -1502,8 +1644,9 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 		if n = s.compact(dst[:n]); n > 0 {
 			return n, nil
 		}
-		// Everything this take produced had been superseded. The ring is
-		// finite and the next wait blocks, so the loop terminates.
+		// Everything this take produced had been superseded, or it was the
+		// entry that wakes a Fetch. The ring is finite and the next wait
+		// blocks, so the loop terminates.
 	}
 }
 
@@ -1517,6 +1660,9 @@ func (s *source) compact(ds []mq.DriverDelivery) int {
 	now := s.b.now()
 	out := 0
 	for i := range ds {
+		if wakes(&ds[i]) {
+			continue
+		}
 		if !s.live(ds[i].Token, now) {
 			s.b.superseded.Add(1)
 			ds[i] = mq.DriverDelivery{}

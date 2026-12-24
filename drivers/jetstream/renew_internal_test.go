@@ -115,7 +115,7 @@ func TestABacklogDrainsWhileTheConnectionComesAndGoes(t *testing.T) {
 
 // handle runs a handler that takes d on a consumer until the caller stops it,
 // and counts its runs.
-func handle(t *testing.T, cons *mq.ConsumerHandle, d time.Duration) (runs *atomic.Int64, stop func()) {
+func handle(t *testing.T, cons *mq.ConsumerHandle, d time.Duration, opts ...mq.RunOption) (runs *atomic.Int64, stop func()) {
 	t.Helper()
 	runs = &atomic.Int64{}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -125,7 +125,7 @@ func handle(t *testing.T, cons *mq.ConsumerHandle, d time.Duration) (runs *atomi
 			runs.Add(1)
 			time.Sleep(d)
 			return nil
-		}))
+		}), opts...)
 	}()
 	return runs, func() {
 		cancel()
@@ -691,11 +691,12 @@ type bubble struct {
 	js js.JetStream
 }
 
-// inBubble runs f with a [bubble]. The test that calls it must not be parallel:
+// inBubble runs f with a [bubble], whose server has the options change makes of
+// the usual ones. The test that calls it must not be parallel:
 // nats.go keeps its timers in a pool that is the whole process's, a bubble's
 // timer that anything outside the bubble takes from it ends the process, and
 // one from outside runs on another clock.
-func inBubble(t *testing.T, f func(t *testing.T, w *bubble)) {
+func inBubble(t *testing.T, f func(t *testing.T, w *bubble), change ...func(*server.Options)) {
 	t.Helper()
 	// Two collections empty a sync.Pool.
 	emptyPools := func() { runtime.GC(); runtime.GC() }
@@ -712,12 +713,16 @@ func inBubble(t *testing.T, f func(t *testing.T, w *bubble)) {
 		// drains is done or its connection closed, and a bubble's time stands
 		// still once this function has returned.
 		defer time.Sleep(100 * time.Millisecond)
-		srv, err := server.NewServer(&server.Options{
+		opts := &server.Options{
 			DontListen: true, NoLog: true, NoSigs: true,
 			JetStream: true, StoreDir: dir,
 			// A stalled link is not a slow consumer.
 			WriteDeadline: time.Hour,
-		})
+		}
+		for _, f := range change {
+			f(opts)
+		}
+		srv, err := server.NewServer(opts)
 		if err != nil {
 			t.Fatalf("server: %v", err)
 		}
@@ -738,7 +743,7 @@ func inBubble(t *testing.T, f func(t *testing.T, w *bubble)) {
 		if _, err := w.js.CreateStream(t.Context(), js.StreamConfig{Name: "S", Subjects: []string{"s.>"}, Storage: js.MemoryStorage}); err != nil {
 			t.Fatalf("CreateStream: %v", err)
 		}
-		nc, err := natsgo.Connect("", natsgo.InProcessServer(w.link), natsgo.ReconnectWait(10*time.Millisecond))
+		nc, err := natsgo.Connect("", natsgo.InProcessServer(w.link), natsgo.ReconnectWait(10*time.Millisecond), natsgo.MaxReconnects(-1))
 		if err != nil {
 			t.Fatalf("connect: %v", err)
 		}
@@ -872,9 +877,11 @@ func (w *bubble) missHeartbeat(t *testing.T) {
 }
 
 // stallingLink is a link to an embedded server that can stop delivering what
-// the server sends.
+// the server sends, and refuse a connection.
 type stallingLink struct {
 	srv *server.Server
+	// refuses is whether there is no way to the server.
+	refuses atomic.Bool
 
 	mu      sync.Mutex
 	stalled chan struct{} // closed at the end of a stall, nil without one
@@ -882,6 +889,9 @@ type stallingLink struct {
 
 // InProcessConn implements nats.InProcessConnProvider.
 func (l *stallingLink) InProcessConn() (net.Conn, error) {
+	if l.refuses.Load() {
+		return nil, natsgo.ErrNoServers
+	}
 	c, err := l.srv.InProcessConn()
 	if err != nil {
 		return nil, err

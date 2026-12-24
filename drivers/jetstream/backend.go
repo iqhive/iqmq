@@ -468,7 +468,7 @@ func (b *Backend) apiPatterns(rest string) []string {
 // stream ([Backend.deadLetterMoved]), and sent there again when that one needs
 // a consumer and has one, because the consumer can have come after the copy. A
 // copy too many is what the specification prefers to a loss.
-func (b *Backend) publishCopy(ctx context.Context, msg *natsgo.Msg) (sent bool, err error) {
+func (b *Backend) publishCopy(ctx context.Context, msg *natsgo.Msg, opts ...js.PublishOpt) (sent bool, err error) {
 	// nats.go writes no request under a context that has already ended.
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -480,7 +480,7 @@ func (b *Backend) publishCopy(ctx context.Context, msg *natsgo.Msg) (sent bool, 
 		}
 		return false, err
 	}
-	took, sent, err := b.sendCopy(ctx, msg)
+	took, sent, err := b.sendCopy(ctx, msg, opts...)
 	if err != nil || asked.blind || took == asked.name {
 		return sent, err
 	}
@@ -493,14 +493,14 @@ func (b *Backend) publishCopy(ctx context.Context, msg *natsgo.Msg) (sent bool, 
 	case err != nil:
 		return true, fmt.Errorf("%w: %w", err, errDeadLetterMoved)
 	case again:
-		_, _, err = b.sendCopy(ctx, msg)
+		_, _, err = b.sendCopy(ctx, msg, opts...)
 	}
 	return true, err
 }
 
 // sendCopy is [Backend.publishCopy] without the check for a consumer. took is
 // the stream whose PubAck came.
-func (b *Backend) sendCopy(ctx context.Context, msg *natsgo.Msg) (took string, sent bool, err error) {
+func (b *Backend) sendCopy(ctx context.Context, msg *natsgo.Msg, opts ...js.PublishOpt) (took string, sent bool, err error) {
 	wctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
 	if !b.track(&stop, msg.Subject) {
@@ -511,7 +511,7 @@ func (b *Backend) sendCopy(ctx context.Context, msg *natsgo.Msg) (took string, s
 	// before it writes anything, so that refusal stays definite.
 	closedBefore := b.nc.IsClosed()
 	before := b.nc.LastError()
-	ack, err := b.js.PublishMsg(wctx, msg)
+	ack, err := b.js.PublishMsg(wctx, msg, opts...)
 	if err == nil {
 		return ack.Stream, true, nil
 	}
