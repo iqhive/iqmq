@@ -21,7 +21,7 @@ they disagree about nearly everything a queue is judged on. Where a row says
 |---|---|---|
 | Driver module | `drivers/nats` | `drivers/jetstream` |
 | `Client.Info().Name` | `nats` | `jetstream` |
-| Native client | `github.com/nats-io/nats.go` v1.55.0 | the same, plus its `jetstream` package |
+| Native client | `github.com/nats-io/nats.go` v1.56.0 | the same, plus its `jetstream` package |
 | Server tested against | `nats:2.14.6-alpine` (pinned by digest in `conformance/harness/images.lock`) | the same image, `--jetstream` |
 
 The facade adds no client library of its own and pins no version: it requires
@@ -290,6 +290,11 @@ them cannot act on it. `drivers/jetstream` now wraps it.
   where a single entry point is not merely cosmetic.
 - **`ManageStream` is never turned on for you**, even when the stream the DSN
   names does not exist. See the table above.
+- **With TLS, list more than one server.** On either profile a client that uses
+  TLS ignores the cluster's other servers as the plaintext greeting names them,
+  so one given a single address has nothing to fail over to while it opens. The
+  gotcha of the same name on each profile's page says what it still learns and
+  what to configure.
 
 ## Maturity & tier
 

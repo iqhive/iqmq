@@ -329,7 +329,7 @@ const (
 	watermillNatsVersion = "v2.2.0"
 	gocloudVersion       = "v0.47.0"
 	gocloudNatsVersion   = "v0.47.0"
-	natsGoVersion        = "v1.55.0"
+	natsGoVersion        = "v1.56.0"
 )
 
 // topicName returns a broker-safe unique name for one leaf. Only [a-z0-9-] is

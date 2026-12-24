@@ -56,24 +56,24 @@ func Facts() []Fact {
 		{
 			Driver: "nats", Subject: "delivery guarantee",
 			Claim:  "Core NATS is at-most-once with no store and no per-message acknowledgement: a publish is only known to have reached the server after a round trip (Conn.Flush), and a subscription that is not connected when a message is published never sees it.",
-			Source: "nats.go v1.53.1 nats.go Conn.Flush; NATS core documentation",
+			Source: "nats.go v1.56.0 nats.go Conn.Flush; NATS core documentation",
 		},
 		{
 			Driver: "nats", Subject: "max payload",
 			Claim:  "The server advertises its max_payload in the INFO it sends on connect and the client rejects larger publishes locally with ErrMaxPayload; the default is 1 MiB, so payload limits are a server setting, not a client constant.",
-			Source: "nats.go v1.53.1 nats.go (Conn.MaxPayload, ErrMaxPayload); nats-server default",
+			Source: "nats.go v1.56.0 nats.go (Conn.MaxPayload, ErrMaxPayload); nats-server default",
 		},
 
 		// ---- JetStream -------------------------------------------------
 		{
 			Driver: "jetstream", Subject: "per-message TTL and schedules",
 			Claim:  "The client exposes per-message TTL as the Nats-TTL header (jetstream.MsgTTLHeader) and message schedules as a schedule header taking an @at timestamp, an @every duration or a cron expression, gated by StreamConfig.AllowMsgSchedules; TTL needs a 2.11+ server and schedules a 2.12+ server, and the harness pins nats 2.14.6.",
-			Source: "nats.go v1.53.1 jetstream/message.go:210,220-232 and jetstream/stream_config.go:211; conformance/harness/images.go",
+			Source: "nats.go v1.56.0 jetstream/message.go:210,220-232 and jetstream/stream_config.go:219; conformance/harness/images.go",
 		},
 		{
 			Driver: "jetstream", Subject: "deduplication and progress",
 			Claim:  "Publish deduplication uses the Nats-Msg-Id header (jetstream.MsgIDHeader) against the stream's duplicate window, and a consumer extends its ack wait with Msg.InProgress rather than a lease API.",
-			Source: "nats.go v1.53.1 jetstream/message.go:169,378",
+			Source: "nats.go v1.56.0 jetstream/message.go:169,390",
 		},
 
 		// ---- NSQ -------------------------------------------------------

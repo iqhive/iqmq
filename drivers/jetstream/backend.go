@@ -809,9 +809,7 @@ func (b *Backend) teardown() error {
 	// belong to the connection rather than to this backend: closing a connection
 	// this client owns takes them with it, and one the caller owns would keep
 	// them after this backend is gone. Only the borrowed case has anything left
-	// to take off, and nats.go cannot clean a publisher whose first asynchronous
-	// publication has not yet parked its watcher, so the owned case is left to
-	// the close that already reaps it.
+	// to take off.
 	if !b.own.Owned() {
 		b.js.CleanupPublisher()
 	}

@@ -8,7 +8,7 @@ require (
 	github.com/iqhive/iqmq v1.1.6
 	github.com/iqhive/iqmq/benchmarks/opbench v0.0.0-00010101000000-000000000000
 	github.com/iqhive/iqmq/drivers/nats v1.1.6
-	github.com/nats-io/nats.go v1.55.0
+	github.com/nats-io/nats.go v1.56.0
 	gocloud.dev v0.47.0
 	gocloud.dev/pubsub/natspubsub v0.47.0
 )

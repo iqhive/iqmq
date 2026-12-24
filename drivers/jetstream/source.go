@@ -990,7 +990,7 @@ func (s *source) pastGuard(h *held, now time.Time) bool {
 // reached the library: when the callback is handed it, less the time the
 // callback spent on the messages that can have been ahead of it.
 //
-// Which messages can have been ahead of it is nats.go v1.55.0's pull
+// Which messages can have been ahead of it is nats.go v1.56.0's pull
 // accounting. The library asks for at most a prefetch (PullMaxMessages) more
 // than it has counted off, and counts a message off only once the callback
 // has returned from it. So a message arriving is one of at most a prefetch
@@ -1397,7 +1397,7 @@ func (s *source) finishClose(drained time.Time) {
 			case <-timer.C:
 				// The drain did not finish inside its bound, and Close
 				// stops waiting for it. Stop does nothing here in nats.go
-				// v1.55.0, because Drain has already marked the consumer
+				// v1.56.0, because Drain has already marked the consumer
 				// closed, so the drain carries on in the client library
 				// until its own flush and buffer are done, and on an owned
 				// connection until the connection closes. What it hands

@@ -10,16 +10,16 @@ The native baselines for this driver live in `benchmarks/native-baselines/` and 
 
 | Baseline | Client | Pinned version | Confirmation boundary |
 |---|---|---|---|
-| `jetstream` | github.com/nats-io/nats.go | `github.com/nats-io/nats.go@v1.55.0` | JetStream PubAck from a file-backed stream (R1) |
+| `jetstream` | github.com/nats-io/nats.go | `github.com/nats-io/nats.go@v1.56.0` | JetStream PubAck from a file-backed stream (R1) |
 
 ### Verified facts
 
 Checked while building the native baselines; re-verify when a pin moves.
 
 - **per-message TTL and schedules.** The client exposes per-message TTL as the Nats-TTL header (jetstream.MsgTTLHeader) and message schedules as a schedule header taking an @at timestamp, an @every duration or a cron expression, gated by StreamConfig.AllowMsgSchedules; TTL needs a 2.11+ server and schedules a 2.12+ server, and the harness pins nats 2.14.6.
-  _Verified against: nats.go v1.53.1 jetstream/message.go:210,220-232 and jetstream/stream_config.go:211; conformance/harness/images.go._
+  _Verified against: nats.go v1.56.0 jetstream/message.go:210,220-232 and jetstream/stream_config.go:219; conformance/harness/images.go._
 - **deduplication and progress.** Publish deduplication uses the Nats-Msg-Id header (jetstream.MsgIDHeader) against the stream's duplicate window, and a consumer extends its ack wait with Msg.InProgress rather than a lease API.
-  _Verified against: nats.go v1.53.1 jetstream/message.go:169,378._
+  _Verified against: nats.go v1.56.0 jetstream/message.go:169,390._
 
 ## Topic / subscription mapping
 
@@ -1161,6 +1161,23 @@ custom dialler or a websocket URL is reached through `OpenWithClient`: build the
     certificate. nats.go says so only in its message, so that one rule rests on
     the message. Every handshake failure used to be the last kind, so a caller
     that retries only what is retryable gave up on a server restarting.
+18. **With TLS, list more than one server.** A NATS server greets in plaintext,
+    before the TLS handshake, and names its cluster's other servers there.
+    Anybody on the network path can write that list, so a client that uses TLS
+    ignores it (nats.go v1.56.0; the release before dialled what it named, and
+    a stranger's server with a good certificate for its own name was sent the
+    client's credentials). Such a client learns the cluster's servers from the
+    list sent inside TLS: right after it connects to nats-server 2.12 or later,
+    and from an older server only when the cluster next changes. So a client
+    given one address has nothing to fail over to while it opens. `Open` fails
+    if that server is at its `max_connections` or shows a certificate that does
+    not name the address, and with an older server a reconnection can have
+    nowhere else to go either. The failure at `max_connections` is retryable: a
+    `CodeResourceExhausted`, or a `CodeUnavailable` if the server closed the
+    connection before the client read why. Put several of the cluster's servers
+    in `Config.Addrs`, by the names in their certificates. For servers listed
+    by IP address, set `Config.TLS.ServerName` to a name every one of the
+    certificates carries.
 
 ## Maturity & tier
 
@@ -1253,6 +1270,8 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestAReplyToUnderTheSubjectPrefixIsAnswered` / `TestAReplyToTooLongForThePrefixIsRefused` / `TestAnInboxReplyToIsCarriedBare` | a reply topic is a topic under the prefix, whatever its first token, and an inbox stays bare |
 | `TestTypedInsecureSkipVerifyIsHonoured` | a typed `Config` skips verification as its DSN does, without writing to the caller's `tls.Config` |
 | `TestATLSHandshakeTheLinkCutIsRetryable` | a TLS handshake a reset or `Open`'s deadline ends is retryable, and one a certificate refuses, or the server closes once it is done, is not |
+| `TestATLSClientDialsNoServerNamedOnlyInThePlaintextGreeting` | a server added to the plaintext greeting of a TLS connection is never dialled and never sees the credentials, at the first `Open` and at a reconnection |
+| `TestAServerAtItsConnectionLimitIsRetryable` | `Open` refused with the server's `maximum connections exceeded` is a retryable `ResourceExhausted`, with and without TLS |
 | `TestDecodeDropsTheServersOwnHeaders` | the scheduler's headers are not the application's metadata |
 | `FuzzNATSStaleAck` | the guard's invariant over every interleaving, with a two-map model |
 | `FuzzJetStreamMetadata` | everything `Representable` accepts survives nats.go's own header decoder, and nothing reaches the `Nats-` namespace |

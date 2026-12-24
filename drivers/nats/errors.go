@@ -1,6 +1,7 @@
 package nats
 
 import (
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -37,6 +38,9 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(natsgo.ErrNoServers, natsgo.ErrDisconnected, natsgo.ErrStaleConnection, natsgo.ErrConnectionReconnecting), Code: mq.CodeUnavailable, Retryable: true},
 		{Match: driverkit.MatchIs(natsgo.ErrSlowConsumer), Code: mq.CodeResourceExhausted, Retryable: true},
 		{Match: driverkit.MatchIs(natsgo.ErrMaxConnectionsExceeded, natsgo.ErrMaxAccountConnectionsExceeded, natsgo.ErrMaxSubscriptionsExceeded), Code: mq.CodeResourceExhausted, Retryable: true},
+		// A TLS client's refusal arrives as a failed handshake, so this
+		// comes before the rules for one.
+		{Match: atConnectionLimit, Code: mq.CodeResourceExhausted, Retryable: true},
 		// A TLS handshake the link ended is the link's failure and not the
 		// configuration's, so it comes before the rule for ErrTLS.
 		{Match: tlsTimedOut, Code: mq.CodeDeadlineExceeded, Retryable: true},
@@ -153,6 +157,25 @@ func tooManyTokens(err error) bool {
 // tokens ends, after the quoted subject.
 const refusedSubjectDepth = ", too many tokens"
 
+// atConnectionLimit reports whether err is how a server that already has its
+// max_connections refuses one more.
+//
+// nats.go returns ErrMaxConnectionsExceeded only for a connection that was up.
+// While it is connecting it returns the server's own words, which that error
+// does not match. A client that uses TLS never sees the words: the server
+// refuses in plaintext before the handshake, so what the client reports is a
+// handshake whose first record starts with the protocol's "-ERR ". The
+// server's throttling of TLS connections (connection_rate_limit in its tls
+// block) refuses one at the same point and gets the same answer, because a
+// later try gets past it too. The server then closes the connection, and a
+// client that meets the close first reports that, a retryable Unavailable.
+func atConnectionLimit(err error) bool {
+	if record, ok := errors.AsType[tls.RecordHeaderError](err); ok {
+		return string(record.RecordHeader[:]) == "-ERR "
+	}
+	return err.Error() == "nats: "+natsgo.MAX_CONNECTIONS_ERR
+}
+
 // tlsHandshake reports whether err is a TLS handshake that failed.
 //
 // nats.go wraps every handshake failure in ErrTLS, a certificate or a TLS
@@ -166,7 +189,7 @@ func tlsHandshake(err error) bool {
 	return errors.Is(err, natsgo.ErrTLS) && !strings.Contains(err.Error(), tlsClosedAfterHandshake)
 }
 
-// tlsClosedAfterHandshake is how nats.go v1.55.0 describes a connection the
+// tlsClosedAfterHandshake is how nats.go v1.56.0 describes a connection the
 // server closed right after a TLS handshake that completed.
 const tlsClosedAfterHandshake = "after TLS handshake"
 

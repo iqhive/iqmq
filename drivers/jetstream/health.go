@@ -636,7 +636,7 @@ func (b *Backend) consumeErrHandler(src *source) js.ConsumeErrHandlerFunc {
 	}
 }
 
-// pullsAgain reports whether nats.go v1.55.0 reports err to a consume loop
+// pullsAgain reports whether nats.go v1.56.0 reports err to a consume loop
 // that has reset its count of the messages it asked for and asked for a whole
 // prefetch, without counting what it already held: a missed heartbeat, and a
 // change of the consumer's leader. The messages that prefetch brings can queue

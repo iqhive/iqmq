@@ -45,12 +45,12 @@ func Clients() []Client {
 			Confirmation: "Producer.RequiredAcks=WaitForAll with Idempotent=true, SyncProducer",
 		},
 		{
-			Slug: "nats", Module: "github.com/nats-io/nats.go", Version: "v1.55.0",
+			Slug: "nats", Module: "github.com/nats-io/nats.go", Version: "v1.56.0",
 			Broker: "nats", Driver: "nats",
 			Confirmation: "core NATS at-most-once: server round-trip via Flush, no store",
 		},
 		{
-			Slug: "jetstream", Module: "github.com/nats-io/nats.go", Version: "v1.55.0",
+			Slug: "jetstream", Module: "github.com/nats-io/nats.go", Version: "v1.56.0",
 			Broker: "nats", Driver: "jetstream",
 			Confirmation: "JetStream PubAck from a file-backed stream (R1)",
 		},

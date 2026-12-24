@@ -111,8 +111,10 @@ func (s StorageKind) Valid() bool { return s < storageKindCount }
 // [Config.Validate] is pure: it performs no I/O and never dials, which is the specification's
 // "validate config before starting background work".
 type Config struct {
-	// Addrs are the servers to dial, in the order they are tried. Empty
-	// means DefaultAddr.
+	// Addrs are the servers to dial, tried in a random order. Empty means
+	// DefaultAddr. With TLS, name several of a cluster's servers: a client
+	// that uses TLS ignores the ones the server's plaintext greeting names,
+	// so it has no others to try while it opens.
 	Addrs []string
 	// Name is the connection name the server reports in its monitoring
 	// endpoints. Empty means "iqmq".

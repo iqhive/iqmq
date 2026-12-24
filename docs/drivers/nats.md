@@ -10,16 +10,16 @@ The native baselines for this driver live in `benchmarks/native-baselines/` and 
 
 | Baseline | Client | Pinned version | Confirmation boundary |
 |---|---|---|---|
-| `nats` | github.com/nats-io/nats.go | `github.com/nats-io/nats.go@v1.55.0` | core NATS at-most-once: server round-trip via Flush, no store |
+| `nats` | github.com/nats-io/nats.go | `github.com/nats-io/nats.go@v1.56.0` | core NATS at-most-once: server round-trip via Flush, no store |
 
 ### Verified facts
 
 Checked while building the native baselines; re-verify when a pin moves.
 
 - **delivery guarantee.** Core NATS is at-most-once with no store and no per-message acknowledgement: a publish is only known to have reached the server after a round trip (Conn.Flush), and a subscription that is not connected when a message is published never sees it.
-  _Verified against: nats.go v1.53.1 nats.go Conn.Flush; NATS core documentation._
+  _Verified against: nats.go v1.56.0 nats.go Conn.Flush; NATS core documentation._
 - **max payload.** The server advertises its max_payload in the INFO it sends on connect and the client rejects larger publishes locally with ErrMaxPayload; the default is 1 MiB, so payload limits are a server setting, not a client constant.
-  _Verified against: nats.go v1.53.1 nats.go (Conn.MaxPayload, ErrMaxPayload); nats-server default._
+  _Verified against: nats.go v1.56.0 nats.go (Conn.MaxPayload, ErrMaxPayload); nats-server default._
 
 ## Topic / subscription mapping
 
@@ -601,6 +601,23 @@ custom dialler or a websocket URL is reached through `OpenWithClient`: build the
     certificate. nats.go says so only in its message, so that one rule rests on
     the message. Every handshake failure used to be the last kind, so a caller
     that retries only what is retryable gave up on a server restarting.
+12. **With TLS, list more than one server.** A NATS server greets in plaintext,
+    before the TLS handshake, and names its cluster's other servers there.
+    Anybody on the network path can write that list, so a client that uses TLS
+    ignores it (nats.go v1.56.0; the release before dialled what it named, and
+    a stranger's server with a good certificate for its own name was sent the
+    client's credentials). Such a client learns the cluster's servers from the
+    list sent inside TLS: right after it connects to nats-server 2.12 or later,
+    and from an older server only when the cluster next changes. So a client
+    given one address has nothing to fail over to while it opens. `Open` fails
+    if that server is at its `max_connections` or shows a certificate that does
+    not name the address, and with an older server a reconnection can have
+    nowhere else to go either. The failure at `max_connections` is retryable: a
+    `CodeResourceExhausted`, or a `CodeUnavailable` if the server closed the
+    connection before the client read why. Put several of the cluster's servers
+    in `Config.Addrs`, by the names in their certificates. For servers listed
+    by IP address, set `Config.TLS.ServerName` to a name every one of the
+    certificates carries.
 
 ## Maturity & tier
 
@@ -639,6 +656,8 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestALimitRefusalWhileABackendOpensIsNotACrash` | subscription limit refusals on a borrowed connection while backends open and close on it neither race with the opening nor end the process |
 | `TestASubscriptionWithMoreTokensThanTheServerAllowsIsInvalidArgument` | a consumer of a subject with more tokens than the server's `max_sub_tokens` fails to open with a definite `InvalidArgument`, and one within the limit receives |
 | `TestATLSHandshakeTheLinkCutIsRetryable` | a TLS handshake a reset or `Open`'s deadline ends is retryable, and one a certificate refuses, or the server closes once it is done, is not |
+| `TestATLSClientDialsNoServerNamedOnlyInThePlaintextGreeting` | a server added to the plaintext greeting of a TLS connection is never dialled and never sees the credentials, at the first `Open` and at a reconnection |
+| `TestAServerAtItsConnectionLimitIsRetryable` | `Open` refused with the server's `maximum connections exceeded` is a retryable `ResourceExhausted`, with and without TLS |
 | `TestAReplyToUnderTheSubjectPrefixIsAnswered` / `TestANativeResponderAnswersAPrefixedReplyTo` / `TestTheReqReplyPackageWorksUnderASubjectPrefix` / `TestAReplyToTooLongForThePrefixIsRefused` | the reply-to is a topic under the prefix, for an iqmq responder and a native one |
 | `TestAnInboxNamedTopicUnderAPrefixArrives` / `TestARequestToAnInboxTopicIsNotPrefixed` | an inbox topic maps to one subject on both sides, for a request too |
 | `TestTypedInsecureSkipVerifyIsHonoured` | a typed `Config` skips verification as its DSN does, without writing to the caller's `tls.Config` |
