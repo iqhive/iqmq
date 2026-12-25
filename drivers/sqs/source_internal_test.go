@@ -3,6 +3,7 @@ package sqs
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -103,6 +104,97 @@ func TestAReceiveAdmittedLateDoesNotSupersedeAFresherOne(t *testing.T) {
 	}
 	if got := server.Depth(QueueNameOfURL(url)); got != 0 {
 		t.Fatalf("the queue holds %d message(s) after the fresh delivery's Ack, want 0", got)
+	}
+}
+
+// TestAFIFOGroupThatComesAgainReplacesAllThatIsLeftOfIt: the service sends a group
+// again once the windows of its messages have closed, whatever the driver takes them
+// for after an extension that came late. The poller admits the new deliveries one
+// after another. A Fetch in between handed out the earlier delivery of the second
+// message, ahead of the first. It drops that one, and does not make its message
+// visible, which would take back the new delivery.
+func TestAFIFOGroupThatComesAgainReplacesAllThatIsLeftOfIt(t *testing.T) {
+	const window = 30 * time.Second
+	server := sqsfake.New(sqsfake.Options{})
+	clk := &stepClock{at: server.Now()}
+	api := &refusesOne{API: server}
+	b, err := BackendWithAPI(t.Context(), api, server, driverkit.ClientBorrowed, Config{
+		Region: "fake-region-1", AccessKeyID: "AKIAFAKE", SecretAccessKey: "not-a-real-secret",
+		FIFO: true, AckDeadline: window, Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("BackendWithAPI: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	enc, err := newEncoder(b.cfg, b.caps, mq.MetadataAdaptive)
+	if err != nil {
+		t.Fatalf("newEncoder: %v", err)
+	}
+	src, err := b.newSource(mq.SourceConfig{Topic: "t", Subscription: "s", Prefetch: 8}, enc, queueURL("t.fifo"))
+	if err != nil {
+		t.Fatalf("newSource: %v", err)
+	}
+	t.Cleanup(func() { _ = src.Close() })
+	admit := func(ans *answer, group, id, handle string) {
+		t.Helper()
+		m := &types.Message{
+			MessageId: aws.String(id), ReceiptHandle: aws.String(handle), Body: aws.String(id),
+			Attributes: map[string]string{string(types.MessageSystemAttributeNameMessageGroupId): group},
+		}
+		if ok, err := src.admit(t.Context(), m, clk.Now(), ans); !ok || err != nil {
+			t.Fatalf("admitting %s: %v, %v", handle, ok, err)
+		}
+	}
+	wantFetched := func(want ...string) {
+		t.Helper()
+		dst := make([]mq.DriverDelivery, 8)
+		n, err := src.Fetch(t.Context(), dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := make([]string, 0, n)
+		for _, d := range dst[:n] {
+			got = append(got, d.Ref.(*delivery).handle)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("Fetch handed out %q, want %q", got, want)
+		}
+	}
+
+	first := &answer{}
+	admit(first, "g", "g1", "g1 at first")
+	admit(first, "g", "g2", "g2 at first")
+	admit(first, "h", "h1", "h1 at first")
+	clk.advance(window / 2)
+	again := &answer{}
+	admit(again, "g", "g1", "g1 again")
+	wantFetched("h1 at first", "g1 again")
+	admit(again, "g", "g2", "g2 again")
+	wantFetched("g2 again")
+	if len(api.asked)+len(src.dropped) > 0 {
+		t.Errorf("the source made the messages of %q visible, and %d more to come, want none", api.asked, len(src.dropped))
+	}
+}
+
+// TestWhatIsDroppedAsTheSourceClosesGoesBack: a Fetch takes a message out of the ring,
+// and the source closes before the Fetch has dropped it. Nobody looks for what is dropped
+// by then, so the Fetch gives the message back itself. It asks for nothing for one whose
+// window has closed, or closes within Config.LeaseGuard.
+func TestWhatIsDroppedAsTheSourceClosesGoesBack(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	api := &refusesOne{}
+	src := &source{
+		b:   &Backend{api: api, clock: &stepClock{at: now}, cfg: Config{LeaseGuard: 5 * time.Second}},
+		url: queueURL("q.fifo"), deadline: 30 * time.Second,
+	}
+	closed, closes, open := &delivery{handle: "closed", src: src}, &delivery{handle: "closes", src: src}, &delivery{handle: "open", src: src}
+	closed.extend(now)
+	closes.extend(now.Add(4 * time.Second))
+	open.extend(now.Add(20 * time.Second))
+	src.closed.Store(true)
+	src.giveBackSoon([]*delivery{closed, closes, open})
+	if want := []string{"open"}; !slices.Equal(api.asked, want) || len(src.dropped) > 0 {
+		t.Errorf("the source made the messages of %q visible and left %d, want %q and none", api.asked, len(src.dropped), want)
 	}
 }
 
@@ -444,20 +536,20 @@ func (r *releaseLog) times(handle string) int {
 	return n
 }
 
-// TestAWithdrawnAdmissionIsNotReleasedAgainWhenCloseInterruptsIt: with more
-// than one poller, a poller can be parked in the ring's Push with m2 while
-// another poller takes the room that fetching m1, ahead of m2 in the same
-// answer, made. A FIFO requeue of m1 then withdraws m2, which entered the
-// in-flight map before its push, and releases it. The group is free at the
-// service, and another consumer receives m1 and m2 again. When Close then
-// interrupted the parked push, the round released the rest of its answer from
-// m2 on, m2's old receipt handle included, and a release naming a superseded
-// handle can make the other consumer's copy visible. The round now leaves out
-// a message the withdrawal took.
+// TestAWithdrawnAdmissionIsNotReleasedAgainWhenCloseInterruptsIt: a round that
+// is parked in the ring's Push with m2 has it in the in-flight map already. A
+// FIFO requeue of m1, ahead of m2 in the same answer, then withdraws m2 and
+// releases it. The group is free at the service, and another consumer receives
+// m1 and m2 again. When Close then interrupted the parked push, the round
+// released the rest of its answer from m2 on, m2's old receipt handle included,
+// and a release naming a superseded handle can make the other consumer's copy
+// visible. The round leaves out a message the withdrawal took.
 //
-// The test is the second poller: it fills the room Fetch makes before the
-// parked poller takes it. When the parked poller is quicker, m2 is pushed and
-// none of this happens, so that attempt is discarded and the test tries again.
+// A poller begins no round before the ring has room for its answer (awaitRoom),
+// so the test begins one itself, on a ring it has filled. It fills the room that
+// Fetch makes as well, before the parked round takes it. When the round is
+// quicker, m2 is pushed and none of this happens, so that attempt is discarded
+// and the test tries again.
 func TestAWithdrawnAdmissionIsNotReleasedAgainWhenCloseInterruptsIt(t *testing.T) {
 	filler := mq.DriverDelivery{Message: &mq.Message{Body: []byte("filler")}}
 	// forced runs one attempt and reports whether the test filled the room

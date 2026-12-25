@@ -241,15 +241,15 @@ func TestAnOutageDoesNotCostAnOrderedRunItsMessages(t *testing.T) {
 // have closed. It drops them and receives them again, and each time that uses
 // one of the receipts the redrive policy allows. The lanes are wide when the run
 // finds out that it may not extend a window. It has to count what is on them, or
-// it fetches whenever any of its workers is done, and all of the queue ends as
-// dead letters: 299 of the 300 messages in each of 500 runs.
+// it fetches whenever any of its workers is done.
 //
-// How many do so otherwise depends on the order the workers get to run in: none,
-// or 130 to 140, and under the race detector 259 in one run of a hundred. The
-// limit lies between that and the 299. v1.1.6 lost none here, or 140.
+// The driver holds one answer for each poller, so ten messages are at stake each
+// time, and 20 at the most ended as dead letters in 1,300 runs. Without the count
+// 60 do. While the driver held a Prefetch and an answer more, 130 did in three
+// runs of five.
 func TestAnOutageThatLetsACallThroughCostsAnOrderedRunNoMoreThanItUsedTo(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const messages, most, outage = 300, 270, 10 * time.Minute
+		const messages, most, outage = 300, 40, 10 * time.Minute
 		q := newSlowQueue(t, false, true)
 		q.fill(messages)
 		c := q.consumer(q.name, 0)
@@ -332,7 +332,7 @@ func (l *visibilityLog) seconds() []int32 {
 	return slices.Clone(l.asked)
 }
 
-// watchedAPI is the service as the consumer of a slowQueue sees it.
+// watchedAPI is the service with a note of what it was asked for.
 type watchedAPI struct {
 	sqsapi.API
 	// refuses has every change of a message's visibility refused, as it is for
@@ -340,9 +340,36 @@ type watchedAPI struct {
 	// that begins for one that had the permission, unless it is zero.
 	refuses bool
 	revoked time.Time
+	// releases, when set, is asked before messages are made visible again
+	// several at a time, as the driver does with those it has not handed out. The
+	// request fails with its error.
+	releases func(context.Context) error
+
+	mu sync.Mutex
+	// received is how often each message was received, by its body.
+	received map[string]int
+	// changed is how many changes of a visibility were asked for, one at a time
+	// and in batches.
+	changed int
+}
+
+func (a *watchedAPI) ReceiveMessage(ctx context.Context, in *sqs.ReceiveMessageInput, o ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	out, err := a.API.ReceiveMessage(ctx, in, o...)
+	if err != nil {
+		return nil, err
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, m := range out.Messages {
+		a.received[aws.ToString(m.Body)]++
+	}
+	return out, nil
 }
 
 func (a *watchedAPI) change() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.changed++
 	if a.refuses || !a.revoked.IsZero() && !time.Now().Before(a.revoked) {
 		return &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform: sqs:ChangeMessageVisibility"}
 	}
@@ -360,7 +387,23 @@ func (a *watchedAPI) ChangeMessageVisibilityBatch(ctx context.Context, in *sqs.C
 	if err := a.change(); err != nil {
 		return nil, err
 	}
+	if a.releases != nil && in.Entries[0].VisibilityTimeout == 0 {
+		if err := a.releases(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return a.API.ChangeMessageVisibilityBatch(ctx, in, o...)
+}
+
+// most is the most often any message was received.
+func (a *watchedAPI) most() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	most := 0
+	for _, n := range a.received {
+		most = max(most, n)
+	}
+	return most
 }
 
 // slowQueue is a queue in a bubble, with a dead-letter queue that its messages
@@ -373,10 +416,14 @@ type slowQueue struct {
 
 // newSlowQueue makes the queue, and has the service's clock keep the bubble's
 // time until the test ends.
-func newSlowQueue(t *testing.T, fifo, refuses bool) *slowQueue {
-	server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+func newSlowQueue(t *testing.T, fifo, refuses bool, opts ...func(*sqsfake.Options)) *slowQueue {
+	o := sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	server := sqsfake.New(o)
 	q := &slowQueue{
-		api:  &watchedAPI{API: server, refuses: refuses},
+		api:  &watchedAPI{API: server, refuses: refuses, received: map[string]int{}},
 		name: topic(t, "slow"),
 		dead: "dead",
 	}
@@ -394,6 +441,13 @@ func newSlowQueue(t *testing.T, fifo, refuses bool) *slowQueue {
 		c.Clock = bubbleClock{}
 		c.DeadLetterQueue, c.MaxReceiveCount = q.dead, 3
 	})
+	keepTime(t, server)
+	return q
+}
+
+// keepTime has the service's clock keep the time of the bubble that the test runs
+// in, until it ends.
+func keepTime(t *testing.T, server *sqsfake.Server) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
 	go func() {
@@ -404,7 +458,6 @@ func newSlowQueue(t *testing.T, fifo, refuses bool) *slowQueue {
 		}
 	}()
 	t.Cleanup(func() { cancel(); <-ended })
-	return q
 }
 
 // fill publishes n messages, m000 and so on, with fifty keys. On a FIFO queue

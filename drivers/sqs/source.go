@@ -29,9 +29,9 @@ var _ mq.Source = (*source)(nil)
 // poller is one ReceiveMessage call in flight, so N pollers is N concurrent
 // requests and up to N×MaxMessages messages held; the ring in between is
 // [driverkit.PushAdapter], and its bound is what turns a slow consumer into
-// backpressure on the pollers rather than into unbounded memory. A poller
-// blocked in Push stops asking the service for messages, which is the only
-// flow control a long poll has.
+// backpressure on the pollers rather than into unbounded memory. A poller asks
+// the service for messages once the ring has room for them (awaitRoom), which is
+// the only flow control a long poll has.
 type source struct {
 	b    *Backend
 	cfg  mq.SourceConfig
@@ -66,12 +66,32 @@ type source struct {
 	mu       sync.Mutex
 	inflight map[string]*delivery
 
+	// asks is how many messages one ReceiveMessage asks for, capacity how many
+	// deliveries the ring takes, and asked how many the requests that are out may
+	// still bring. room is signalled when there may be room for more (awaitRoom).
+	asks, capacity int
+	asked          int
+	room           chan struct{}
+
+	// took is when a Fetch last took something out of the ring. waited is the
+	// longest the ring has had to wait for one lately, and waitedAt when that was
+	// (fetched). mu guards them, and asked.
+	took, waitedAt time.Time
+	waited         time.Duration
+
 	// stale counts the superseded deliveries Fetch has dropped.
 	stale atomic.Uint64
 
 	// failure is the latest failed poll, nil once a poll has succeeded since.
 	// [Backend.Health] reads it.
 	failure atomic.Pointer[pollFailure]
+
+	// dropped is what Fetch has dropped for the order of its FIFO group and nobody
+	// has given back yet, and drops is signalled when there is some (giveBackSoon).
+	// mu guards dropped. giving is what gives them back (keepGivingBack).
+	dropped []*delivery
+	drops   chan struct{}
+	giving  sync.WaitGroup
 
 	wg     sync.WaitGroup
 	stop   chan struct{}
@@ -108,25 +128,25 @@ func (b *Backend) newSource(cfg mq.SourceConfig, enc *encoder, url string) (*sou
 		// delivery would be expired on admission.
 		return nil, errSourceLeaseGuard
 	}
-	// The ring holds a poller's whole answer without blocking it mid-batch,
-	// and never less than the prefetch the core resolved: a ring smaller
-	// than one ReceiveMessage's answer would park a poller holding messages
-	// whose visibility window is already running.
-	capacity := max(cfg.Prefetch, resolved.Pollers*resolved.MaxMessages)
-	ring, err := driverkit.NewPushAdapter(driverkit.PushConfig{Capacity: capacity})
-	if err != nil {
-		return nil, err
-	}
+	// The ring takes one answer for each poller (awaitRoom).
 	src := &source{
 		b:        b,
 		cfg:      cfg,
 		enc:      enc,
 		url:      url,
-		ring:     ring,
 		deadline: deadline,
-		inflight: make(map[string]*delivery, capacity),
+		room:     make(chan struct{}, 1),
+		drops:    make(chan struct{}, 1),
 		stop:     make(chan struct{}),
 	}
+	src.asks = src.receiveSize(resolved.MaxMessages)
+	src.capacity = resolved.Pollers * src.asks
+	ring, err := driverkit.NewPushAdapter(driverkit.PushConfig{Capacity: src.capacity})
+	if err != nil {
+		return nil, err
+	}
+	src.ring = ring
+	src.inflight = make(map[string]*delivery, src.capacity+cfg.Prefetch)
 	src.gen.Store(1)
 	set, err := newSettler(src)
 	if err != nil {
@@ -136,7 +156,8 @@ func (b *Backend) newSource(cfg mq.SourceConfig, enc *encoder, url string) (*sou
 	return src, nil
 }
 
-// start launches the pollers.
+// start launches the pollers, and on a FIFO queue what gives back the messages that
+// Fetch drops.
 //
 // They deliberately do NOT take the opening context. They outlive the call
 // that started them — a source lives until Close — so a poller bound to the
@@ -149,9 +170,12 @@ func (s *source) start() {
 	for range n {
 		go s.poll()
 	}
+	if s.b.cfg.FIFO {
+		s.giving.Go(s.keepGivingBack)
+	}
 }
 
-// poll is one receiver: long-poll, push, repeat.
+// poll is one receiver: wait for room, long-poll, push, repeat.
 func (s *source) poll() {
 	defer s.wg.Done()
 	for {
@@ -160,7 +184,12 @@ func (s *source) poll() {
 			return
 		default:
 		}
-		if err := s.round(); err != nil {
+		if !s.awaitRoom() {
+			return
+		}
+		err := s.round()
+		s.endAnswer()
+		if err != nil {
 			select {
 			case <-s.stop:
 				return
@@ -214,11 +243,25 @@ func (s *source) wait(d time.Duration) bool {
 // rest is given back still: a size that followed the room left would be one
 // message a request under a backlog, and Config.MaxMessages = 1 is there for a
 // consumer that needs it.
-func (s *source) receiveSize(maxMessages int) int32 {
+func (s *source) receiveSize(maxMessages int) int {
 	if s.b.cfg.FIFO {
-		return int32(min(maxMessages, s.cfg.Prefetch))
+		return min(maxMessages, s.cfg.Prefetch)
 	}
-	return int32(maxMessages)
+	return maxMessages
+}
+
+// untilClosed is a context that ends when the source closes, so that a request
+// under it does not outlive the source.
+func (s *source) untilClosed() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		select {
+		case <-s.stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 // round is one ReceiveMessage and the pushes it produces.
@@ -227,17 +270,8 @@ func (s *source) round() error {
 	// Every round sweeps, so an idle queue still does once a long poll, and
 	// what a sweep costs is small beside the round trip that follows it.
 	s.sweep(s.b.now())
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := s.untilClosed()
 	defer cancel()
-	// The context is cancelled when the source closes so that a parked
-	// request does not outlive it.
-	go func() {
-		select {
-		case <-s.stop:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
 	// The service ends a long poll after WaitTimeSeconds, but only a service
 	// that answers does. An endpoint that takes the request and never answers
 	// (a stalled proxy or load balancer, a frozen emulator) held the poller
@@ -250,7 +284,7 @@ func (s *source) round() error {
 	check := &digests{}
 	out, err := s.b.api.ReceiveMessage(pollCtx, &sqs.ReceiveMessageInput{
 		QueueUrl:              aws.String(s.url),
-		MaxNumberOfMessages:   s.receiveSize(cfg.MaxMessages),
+		MaxNumberOfMessages:   int32(s.asks),
 		WaitTimeSeconds:       waitSeconds(cfg.WaitTime),
 		VisibilityTimeout:     visibilitySeconds(s.deadline),
 		MessageAttributeNames: []string{"All"},
@@ -267,19 +301,19 @@ func (s *source) round() error {
 		}
 		return s.b.errs.Map(mq.OpFetch, s.cfg.Topic, s.cfg.Subscription, err)
 	}
-	// Cleared before any message is handed out: that waits for as long as the
-	// ring is full, and a caller that has its message may read Health at once.
+	// Cleared before any message is handed out: a caller that has its message
+	// may read Health at once.
 	s.polled()
 	// answered is read ONCE, as the answer arrives, and every message of the
 	// answer is leased from it. The service starts each returned message's
 	// visibility window when it answers, so this reading is late by the
-	// network's latency and no more. A reading per message is late by every
-	// blocking push ahead of it as well -- a full ring holds the poller for as
-	// long as nobody fetches -- and a lease that outlives the service's
-	// window lets a settlement inside the surplus delete a receipt the
-	// service may already have handed to another consumer. The reading is
-	// not taken before the request either: a long poll can park for up to
-	// WaitTime before the service answers, and none of that is lease.
+	// network's latency and no more. A reading per message is late by whatever
+	// is done with the ones ahead of it as well -- moving one that cannot be
+	// decoded to the dead-letter queue takes two requests -- and a lease that
+	// outlives the service's window lets a settlement inside the surplus delete
+	// a receipt the service may already have handed to another consumer. The
+	// reading is not taken before the request either: a long poll can park for
+	// up to WaitTime before the service answers, and none of that is lease.
 	answered := s.b.now()
 	// undecodable collects the messages of this answer that cannot be
 	// handed out at all and are still on the queue. They are released only
@@ -338,15 +372,17 @@ func (s *source) round() error {
 			// message: an answer is at most MaxBatchEntries messages.
 			//
 			// Only while the answer's window is open, though: every message
-			// of it shares answered, and a push can block for as long as the
-			// ring stays full. Once the window has closed the messages are
-			// visible already and may be another consumer's, and a release
-			// naming their stale handles can make that consumer's copies
-			// visible, which is why every settlement checks the lease first.
+			// of it shares answered, and a dead-letter queue that is slow to
+			// answer can hold the poller up for as long as Config.APITimeout
+			// allows. Once the window has closed the messages are visible
+			// already and may be another consumer's, and a release naming their
+			// stale handles can make that consumer's copies visible, which is
+			// why every settlement checks the lease first.
 			//
 			// The message admit was pushing is left out when a FIFO requeue
-			// withdrew it while the push waited: the withdrawal has released
-			// it, and another consumer may hold it again under a new handle.
+			// withdrew it before the push was refused: the withdrawal has
+			// released it, and another consumer may hold it again under a new
+			// handle.
 			rest := out.Messages[i:]
 			if ok {
 				rest = rest[1:]
@@ -383,17 +419,17 @@ func receiptHandles(ms []types.Message) []string {
 }
 
 // admit turns one received message into a delivery and pushes it into the
-// ring, blocking while the ring is full. It reports false for a message it
+// ring, which has room for it (awaitRoom). It reports false for a message it
 // cannot decode and has left on the queue, which round releases only if Close
 // interrupts the answer, true for one it pushed or moved to the dead-letter
 // queue, and an error when the ring refuses the push because the source is
 // closing. With the error it reports whether the message is not round's to
 // release with the rest of the answer, because a FIFO requeue withdrew it
-// while the push waited ([source.withdraw]).
+// before the push was refused ([source.withdraw]).
 //
 // The lease runs from answered, when the ReceiveMessage that returned m came
-// back, and not from now: the push of the message ahead of m can block for as
-// long as the ring stays full, and that wait is time m's visibility window
+// back, and not from now: a message ahead of m may have been moved to the
+// dead-letter queue since, and the time that took is time m's visibility window
 // has already spent at the service.
 //
 // A message this source is already holding supersedes its earlier delivery,
@@ -413,6 +449,8 @@ func (s *source) admit(ctx context.Context, m *types.Message, answered time.Time
 		gen:    s.gen.Add(1),
 		src:    s,
 		answer: ans,
+
+		received: answered,
 	}
 	ref.extend(answered.Add(s.deadline))
 	msg := &mq.Message{}
@@ -440,9 +478,9 @@ func (s *source) admit(ctx context.Context, m *types.Message, answered time.Time
 	if s.supersede(ref) {
 		// Released here only, and only while the window is open: a withdrawal
 		// that reaches the delivery after it entered the map releases it
-		// itself, and a poller held long enough on a full ring admits a
-		// message whose window has closed, whose handle may name another
-		// consumer's copy, as Close's drain and the withdrawal both refuse.
+		// itself, and a poller held up for long enough admits a message whose
+		// window has closed, whose handle may name another consumer's copy, as
+		// Close's drain and the withdrawal both refuse.
 		if !ref.expired(s.b.now(), s.b.cfg.LeaseGuard) {
 			s.release(ctx, ref.handle)
 		}
@@ -454,8 +492,8 @@ func (s *source) admit(ctx context.Context, m *types.Message, answered time.Time
 		// answer, in one call, because a delivery nobody will ever fetch is
 		// one whose visibility window expires for no reason.
 		//
-		// Unless a FIFO requeue withdrew it while the push waited for room:
-		// it was in the in-flight map from supersede on, and the withdrawal
+		// Unless a FIFO requeue withdrew it before the push was refused: it was
+		// in the in-flight map from supersede on, and the withdrawal
 		// released it (or left it alone, its window closing). Once forget has
 		// taken it out of the map no withdrawal can reach it, so after forget
 		// the handover says which it was. Released again by round, its handle
@@ -513,10 +551,9 @@ func (s *source) deadLetterUndecodable(ctx context.Context, ref *delivery, cause
 // canDeadLetter reports whether an undecodable message may be moved to the
 // dead-letter queue: one is configured, it is not this source's own queue,
 // where the copy would be received straight back and moved again on every
-// round, and the message's window is still open. A push ahead of it in the
-// answer can block for as long as the ring stays full, and a delete for an
-// expired handle succeeds at the service and takes the message from whoever
-// holds it now.
+// round, and the message's window is still open. The move of a message ahead of
+// it in the answer can take long, and a delete for an expired handle succeeds at
+// the service and takes the message from whoever holds it now.
 func (s *source) canDeadLetter(ref *delivery) bool {
 	dlq := s.b.cfg.DeadLetterQueue
 	return dlq != "" && dlq != QueueNameOfURL(s.url) && !ref.expired(s.b.now(), s.b.cfg.LeaseGuard)
@@ -526,16 +563,22 @@ func (s *source) canDeadLetter(ref *delivery) bool {
 // any earlier delivery of the same message lost.
 //
 // Earlier means received earlier, which is not always admitted earlier. With
-// more than one poller, a poller parked on a full ring holds the rest of its
-// answer while those messages' windows run; once one closes, another poller
-// receives the message again and admits it first. The receive that came later
-// is the one with the later window, because the service hands a message out
-// again only once the window of the receive before it has closed, so the window
-// decides. A delivery whose window ends before the one already held is the
-// stale one, and it is the one marked lost: letting it supersede the fresh one
-// left the message invisible under the fresh receipt with nobody working on it,
-// or had the fresh delivery's Ack refused with ErrLeaseLost after it was handed
-// out.
+// more than one poller, a poller that is held up, moving a message to a
+// dead-letter queue that is slow to answer, holds the rest of its answer while
+// those messages' windows run; once one closes, another poller receives the
+// message again and admits it first. The receive that came later is the one with
+// the later window, because the service hands a message out again only once the
+// window of the receive before it has closed, so the window decides. A delivery
+// whose window ends before the one already held is the stale one, and it is the
+// one marked lost: letting it supersede the fresh one left the message invisible
+// under the fresh receipt with nobody working on it, or had the fresh delivery's
+// Ack refused with ErrLeaseLost after it was handed out.
+//
+// The service sends a message of a FIFO group again only when it has the whole
+// group back. So what the ring still holds of that group from the earlier answer is
+// lost with it. The new answer is admitted one message at a time, and a Fetch in
+// between used to hand out the earlier delivery of a message that this one is ahead
+// of.
 //
 // A delivery whose group a requeue withdrew from its answer before it was
 // admitted ([source.withdraw]) is withdrawn here instead, never enters the
@@ -549,6 +592,9 @@ func (s *source) supersede(ref *delivery) (withdrawn bool) {
 		ref.lose()
 		return true
 	}
+	if ref.answer != nil {
+		ref.answer.came = append(ref.answer.came, ref)
+	}
 	prev, ok := s.inflight[ref.id]
 	switch {
 	case !ok || prev == ref:
@@ -557,6 +603,13 @@ func (s *source) supersede(ref *delivery) (withdrawn bool) {
 		return false
 	default:
 		prev.lose()
+		if prev.answer != nil {
+			for _, old := range prev.answer.came {
+				if old.cameWith(prev) && old.handover.Load() == handoverQueued {
+					old.claimLost()
+				}
+			}
+		}
 	}
 	s.inflight[ref.id] = ref
 	return false
@@ -620,12 +673,17 @@ func (s *source) release(ctx context.Context, handles ...string) {
 	}
 	callCtx, cancel := s.releaseContext(ctx)
 	defer cancel()
+	s.makeVisible(callCtx, handles)
+}
+
+// makeVisible is release, whose calls all end with ctx.
+func (s *source) makeVisible(ctx context.Context, handles []string) {
 	entries := make([]types.ChangeMessageVisibilityBatchRequestEntry, 0, min(len(handles), MaxBatchEntries))
 	flush := func() {
 		if len(entries) == 0 {
 			return
 		}
-		_, _ = s.b.api.ChangeMessageVisibilityBatch(callCtx, &sqs.ChangeMessageVisibilityBatchInput{
+		_, _ = s.b.api.ChangeMessageVisibilityBatch(ctx, &sqs.ChangeMessageVisibilityBatchInput{
 			QueueUrl: aws.String(s.url),
 			Entries:  entries,
 		})
@@ -681,7 +739,7 @@ func (s *source) release(ctx context.Context, handles ...string) {
 // is admitted.
 func (s *source) withdraw(ctx context.Context, requeued []*delivery) {
 	now := s.b.now()
-	var handles []string
+	var back []*delivery
 	s.mu.Lock()
 	for _, r := range requeued {
 		if r != nil && r.answer != nil && !slices.Contains(r.answer.withdrawn, r.group) {
@@ -694,11 +752,96 @@ func (s *source) withdraw(ctx context.Context, requeued []*delivery) {
 		}
 		delete(s.inflight, id)
 		if ref.claimLost() && !ref.expired(now, s.b.cfg.LeaseGuard) {
-			handles = append(handles, ref.handle)
+			back = append(back, ref)
 		}
 	}
 	s.mu.Unlock()
-	s.release(ctx, handles...)
+	if len(back) == 0 {
+		return
+	}
+	callCtx, cancel := s.releaseContext(ctx)
+	defer cancel()
+	s.giveBack(callCtx, back)
+}
+
+// giveBack makes the messages of deliveries that have left the ring, and that
+// nobody was handed, visible again. Its calls end with ctx, and a message that
+// they do not reach has the window it had.
+func (s *source) giveBack(ctx context.Context, back []*delivery) {
+	handles := make([]string, 0, len(back))
+	for _, ref := range back {
+		// Its window may be on its way to being extended (keepQueued), and that
+		// must not reach the service after the release.
+		if ref.awaitExtension(ctx) == nil {
+			handles = append(handles, ref.handle)
+		}
+	}
+	s.makeVisible(ctx, handles)
+}
+
+// giveBackSoon has keepGivingBack give back what a Fetch has dropped for the order of
+// its FIFO group. The Fetch does not wait for the service: it may have messages of
+// other groups to hand out, and other callers wait for it. Only once the source is
+// closing does it give them back itself, because nobody may look for them any more.
+func (s *source) giveBackSoon(back []*delivery) {
+	s.mu.Lock()
+	closing := s.closed.Load()
+	if !closing {
+		s.dropped = append(s.dropped, back...)
+	}
+	s.mu.Unlock()
+	if closing {
+		s.giveBackInTime(back)
+		return
+	}
+	select {
+	case s.drops <- struct{}{}:
+	default:
+	}
+}
+
+// keepGivingBack gives back what Fetch drops, and once the source is closing all that
+// is left. It has a goroutine of its own, so that a service that does not answer keeps
+// nobody else waiting, and least of all what extends the windows of the other messages.
+//
+// Close does not cut a release short and waits for it. The request might not have
+// reached the service, and to ask again might take the message from who has it by then.
+func (s *source) keepGivingBack() {
+	for closing := false; !closing; {
+		select {
+		case <-s.drops:
+		case <-s.stop:
+			closing = true
+		}
+		s.mu.Lock()
+		back := s.dropped
+		s.dropped = nil
+		s.mu.Unlock()
+		s.giveBackInTime(back)
+	}
+}
+
+// giveBackInTime is giveBack with the time limits of an extension, for the same reason
+// (keep): once a window has closed another consumer may have the message, and a request
+// with the old receipt can make that one's copy visible. A message whose window closes
+// first needs no release.
+func (s *source) giveBackInTime(back []*delivery) {
+	for _, ref := range back {
+		// This takes a quarter of a window at the most, and does not count: the
+		// release would have no time left.
+		_ = ref.awaitExtension(context.Background())
+	}
+	now := s.b.now()
+	limit := min(s.deadline/4, s.b.cfg.resolve().APITimeout)
+	open := make([]string, 0, len(back))
+	for _, ref := range back {
+		if left := ref.expiresAt().Sub(now) - s.b.cfg.LeaseGuard; left > 0 {
+			open, limit = append(open, ref.handle), min(limit, left)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	s.makeVisible(ctx, open)
 }
 
 // releaseContext is the context one release runs under: ctx's deadline if it
@@ -714,18 +857,22 @@ func (s *source) releaseContext(ctx context.Context) (context.Context, context.C
 // Fetch blocks until at least one delivery is available, ctx is done or the
 // source is closed, and fills dst(n].
 //
-// The route here is the visibility window. A poller keeps polling while the
-// application is doing something else, so a message whose window passes is
-// received AGAIN and pushed into the ring behind the delivery nobody has
-// fetched yet. A Fetch that handed out the older one would hand out a delivery
-// whose settlement is refused with ErrLeaseLost — while the message sits in
-// the ring one slot along, perfectly settleable. The specification's
+// The route here is the visibility window. The windows of what waits in the ring
+// are kept open only for as long as the application goes on fetching
+// (keepQueued). Once one has passed, another poller of this source may have
+// received the message AGAIN and pushed it into the ring behind the delivery
+// nobody has fetched yet. A Fetch that handed out the older one would hand out a
+// delivery whose settlement is refused with ErrLeaseLost — while the message
+// sits in the ring one slot along, perfectly settleable. The specification's
 // lease/expiry-redelivery scenario is exactly that shape: it holds a delivery,
 // waits three seconds past a one-second deadline, and then acknowledges the
 // redelivery it is handed.
 //
-// Nothing is released for a dropped delivery: the message is already in flight
-// under the newer one, which is in the ring behind it.
+// Nothing is released for a delivery dropped for a newer one: the message is
+// already in flight under that one, which is in the ring behind it. One dropped
+// because an earlier message of its FIFO group is on its way back is released
+// (giveBackSoon). The service hands out neither until the window of this one has
+// closed.
 func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error) {
 	if len(dst) == 0 {
 		return 0, nil
@@ -738,7 +885,12 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 		if n == 0 {
 			return 0, err
 		}
+		s.tellRoom()
 		live, now := 0, s.b.now()
+		var back []*delivery
+		if oldest, ok := dst[0].Ref.(*delivery); ok {
+			s.fetched(now, oldest.received)
+		}
 		for i := range n {
 			ref, ok := dst[i].Ref.(*delivery)
 			if ok && !ref.handover.CompareAndSwap(handoverQueued, handoverOut) {
@@ -749,12 +901,22 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 			if ok && s.dead(ref, now) {
 				s.stale.Add(1)
 				s.forget(ref)
+				if ref.claimLost() && !ref.expired(now, s.b.cfg.LeaseGuard) {
+					back = append(back, ref)
+				}
 				continue
 			}
 			if live != i {
 				dst[live] = dst[i]
 			}
+			if ok {
+				ref.stamp(&dst[live].Info)
+			}
 			live++
+		}
+		if len(back) > 0 {
+			//nolint:contextcheck // the release goes on after this Fetch, for as long as the windows of its messages are open
+			s.giveBackSoon(back)
 		}
 		if live > 0 || err != nil {
 			return live, err
@@ -766,15 +928,26 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 // a later delivery has superseded, or one whose visibility window has closed
 // while it waited to be fetched.
 //
-// The second half is the one an emulator's speed decides. A poller keeps
-// receiving a message the application is not fetching, so the ring can hold a
-// delivery whose window has already passed by the time a Fetch reaches it —
+// The second half is for an application that has stopped fetching for a while.
+// The windows of what waits in the ring are not kept open then (keepQueued), so
+// it can hold a delivery whose window has passed by the time a Fetch reaches it,
 // and handing that out gives the caller a delivery whose settlement is refused
 // through no fault of its own. Dropping it costs nothing: the message is
 // visible again at the service, so the next poll brings it back with a full
 // window.
+//
+// On a FIFO queue a delivery is dead too when an earlier one of its group is
+// ([delivery.overtakes]).
 func (s *source) dead(ref *delivery, now time.Time) bool {
-	return ref.state.Load() == stateLost || ref.expired(now, s.b.cfg.LeaseGuard)
+	if ref.state.Load() == stateLost || ref.expired(now, s.b.cfg.LeaseGuard) {
+		return true
+	}
+	if ref.answer == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return ref.overtakes(now, s.b.cfg.LeaseGuard)
 }
 
 // Stale is how many superseded deliveries Fetch has dropped, which is the
@@ -790,7 +963,9 @@ func (s *source) Settler() mq.Settler { return s.set.settler() }
 // parked Fetch. It promises nothing
 // more for a delivery it handed out and nobody settled: the specification lets
 // Close requeue or abandon it, and an abandoned one is visible again when its
-// window closes. A release the service does not answer is not reported, and
+// window closes. What Fetch has dropped has gone back by the time it returns
+// (keepGivingBack), but for a message that a Fetch drops at that very moment, which
+// it gives back itself. A release the service does not answer is not reported, and
 // the window is the backstop for that too. It is idempotent.
 func (s *source) Close() error {
 	var err error
@@ -821,6 +996,8 @@ func (s *source) Close() error {
 			}
 		})
 		s.release(ctx, held...)
+		// What Fetch has dropped goes back beside that, with limits of its own.
+		s.giving.Wait()
 		err = s.set.close()
 		s.b.forget(s, nil)
 	})
@@ -851,6 +1028,9 @@ type answer struct {
 	// messages are still being admitted, so admission reads it as well as the
 	// withdrawal reads the in-flight map. It is guarded by source.mu.
 	withdrawn []string
+	// came is the answer's deliveries in the service's order. It is guarded by
+	// source.mu.
+	came []*delivery
 }
 
 // Where a delivery stands between the ring and the application
@@ -879,8 +1059,11 @@ type delivery struct {
 	native *types.Message
 	gen    uint32
 	src    *source
-	// answer is the ReceiveMessage answer the delivery came in.
-	answer *answer
+	// answer is the ReceiveMessage answer the delivery came in, and received
+	// when that arrived. The service counts its twelve hours from there, and
+	// DeliveryInfo.ReceivedAt may be later (stamp).
+	answer   *answer
+	received time.Time
 
 	// expires is the local view of the visibility window, as Unix
 	// nanoseconds. It is atomic because the local lease check reads it from
@@ -896,7 +1079,8 @@ type delivery struct {
 	// compare-and-swap from queued, so a delivery is handed out or withdrawn,
 	// never both.
 	handover atomic.Uint32
-	// extending is the extension in flight, if any. An extension sets it
+	// extending is the extension in flight, if any: an Extend, or the source's
+	// own while the delivery is in the ring (keepQueued). An extension sets it
 	// before its checks and clears it after the answer, and a settlement's
 	// claim waits for it, so the two reach the service one after the other.
 	// Each sets the visibility window from the moment the service reads it,
@@ -907,7 +1091,8 @@ type delivery struct {
 	extending atomic.Pointer[extension]
 }
 
-// extension is one extension of a delivery in flight.
+// extension is one extension in flight, of one delivery or of several that wait
+// in the ring.
 type extension struct {
 	// answered is closed once the service has answered the extension.
 	answered chan struct{}
@@ -965,6 +1150,28 @@ func (d *delivery) lose() { d.state.Store(stateLost) }
 // concurrently is not released underneath its own settlement.
 func (d *delivery) claimLost() bool {
 	return d.state.CompareAndSwap(stateActive, stateLost)
+}
+
+// overtakes reports whether an earlier message of d's FIFO group, which came in the
+// same answer, has lost its window before it was settled. The windows of an answer
+// used to close together. Now the service may have extended d's and not the
+// earlier one's, which it hands out again only once d's has closed or d is
+// settled. A consumer that was given d would handle it ahead of the earlier one.
+// The caller holds source.mu.
+func (d *delivery) overtakes(now time.Time, guard time.Duration) bool {
+	if d.answer == nil {
+		return false
+	}
+	for _, e := range d.answer.came {
+		if e == d {
+			return false
+		}
+		state := e.state.Load()
+		if e.group == d.group && state != stateSettled && (state == stateLost || e.expired(now, guard)) {
+			return true
+		}
+	}
+	return false
 }
 
 // cameWith reports whether d came in the same answer as r, in r's group: a

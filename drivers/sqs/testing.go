@@ -259,10 +259,10 @@ func StaleForTest(c any) (uint64, bool) {
 // ParkedPushesForTest is how many of a source's pollers are parked in the
 // ring's Push, waiting for room.
 //
-// It is exported because it is the one observable state in which a poller is
-// known to be holding received messages it has not admitted -- the rest of
-// the ReceiveMessage answer it is part-way through -- which is the state
-// Close has to release and, until the fix it tests, did not.
+// It is none, because a poller asks the service for no more than the ring has
+// room for. Up to v1.1.6 a full ring held a poller up with the rest of a
+// ReceiveMessage answer in its hands, and the tests of what Close does with that
+// read it here.
 func ParkedPushesForTest(c any) (int, bool) {
 	src, ok := c.(*source)
 	if !ok {

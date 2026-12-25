@@ -382,41 +382,29 @@ func receiveWithin(h *harness, c *mq.ConsumerHandle, budget time.Duration) ([]mq
 }
 
 // TestLeaseRunsFromTheReceiveNotTheAdmit pins the lease of a message that
-// waited for room in the ring to the ReceiveMessage that returned it.
+// waited in its poller's hands to the ReceiveMessage that returned it.
 //
 // The service starts every returned message's visibility window when it
-// answers. The poller then pushes the answer's messages into the ring one at a
-// time, and a full ring blocks that push for as long as nobody fetches. A
-// lease read from the clock after the wait outlives the window the service is
-// enforcing by the length of the wait, and an Ack inside that surplus deletes
-// a receipt the service may already have redelivered: with StaleHandleDeletes
-// set, as on the real service, that deletes the message out from under its
-// new owner.
+// answers. The poller then admits the answer's messages one at a time, and one
+// it cannot decode holds the others up while it is moved to the dead-letter
+// queue, for as long as that takes to answer. A lease read from the clock after
+// the wait outlives the window the service is enforcing by the length of the
+// wait, and an Ack inside that surplus deletes a receipt the service may already
+// have redelivered: with StaleHandleDeletes set, as on the real service, that
+// deletes the message out from under its new owner.
 //
-// MaxMessages is two, so the ring holds two: the first answer fills it and
-// the second answer's first push blocks. The clock then moves 25 s of the 30 s
-// window before anything is fetched, and every delivery must still say its
-// lease ends 30 s after the receive.
+// The clock moves five sixths of the window while the poller is held up, and
+// every delivery must still say its lease ends a window after the receive.
 func TestLeaseRunsFromTheReceiveNotTheAdmit(t *testing.T) {
-	h := open(t, func(c *sq.Config) { c.MaxMessages = 2 })
-	name := topic(t, "lease-admit")
-	for i := range 4 {
-		h.publish(name, &mq.Message{Body: []byte{'0' + byte(i)}})
-	}
-	received := h.server.Now()
-	c := h.consumer(name, 1)
-	// Both answers are in: the first is in the ring and the second is held
-	// by a poller blocked on its first push.
-	waitFor(t, 10*time.Second, "both ReceiveMessage answers", func() bool {
-		return h.invisible(name) == 4
-	})
-	const waited = 25 * time.Second
+	h, _, c, letGo := openHeld(t, newObservedAPI(), heldAnswer{first: 1, undecodable: 1, rest: 3})
+	want := h.server.Now().Add(h.cfg.AckDeadline)
+	waited := h.cfg.AckDeadline * 5 / 6
 	h.server.Advance(waited)
-	want := received.Add(h.cfg.AckDeadline)
+	letGo()
 	for _, d := range h.receive(c, 4, 10*time.Second) {
 		if got := d.Info().LeaseExpires; got.After(want) {
-			t.Errorf("delivery %q: lease expires %v after the receive; the service's window ends %v after it, so the %v this message waited for the ring were counted twice",
-				d.Body, got.Sub(received), h.cfg.AckDeadline, got.Sub(want))
+			t.Errorf("delivery %q: its lease expires %v after the end of the service's window, want no later: it waited %v to be admitted, and that was counted twice",
+				d.Body, got.Sub(want), waited)
 		}
 	}
 }

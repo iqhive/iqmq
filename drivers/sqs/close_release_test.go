@@ -3,6 +3,7 @@ package sqs_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"sort"
 	"strconv"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -39,6 +41,10 @@ type observedAPI struct {
 	mu       sync.Mutex
 	received map[string]bool
 	released map[string]int
+	// gate, when set, holds up every single send until it is closed, and held
+	// counts the sends that came to it.
+	gate chan struct{}
+	held int
 }
 
 func newObservedAPI() *observedAPI {
@@ -84,10 +90,40 @@ func (o *observedAPI) ChangeMessageVisibilityBatch(ctx context.Context, in *sqs.
 }
 
 func (o *observedAPI) SendMessage(ctx context.Context, in *sqs.SendMessageInput, opts ...func(*sqs.Options)) (*sqs.SendMessageOutput, error) {
+	o.mu.Lock()
+	gate := o.gate
+	if gate != nil {
+		o.held++
+	}
+	o.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if o.hanging(ctx) {
 		return nil, ctx.Err()
 	}
 	return o.Server.SendMessage(ctx, in, opts...)
+}
+
+// holdSends holds up every single send from now on, until the function it
+// returns is called.
+func (o *observedAPI) holdSends() (letGo func()) {
+	gate := make(chan struct{})
+	o.mu.Lock()
+	o.gate = gate
+	o.mu.Unlock()
+	return func() { close(gate) }
+}
+
+// holds reports whether a send is being held up, or has been.
+func (o *observedAPI) holds() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.held > 0
 }
 
 func (o *observedAPI) count(handle string) {
@@ -139,50 +175,40 @@ func openObserved(t *testing.T, api *observedAPI, opts ...func(*sq.Config)) *har
 	return h
 }
 
-// parkMidAnswer opens a consumer whose one poller is parked part-way through
-// its second ReceiveMessage answer, and returns it.
-//
-// One poller, ten messages an answer and a prefetch of fifteen make the ring
-// fifteen deep. Twenty-five messages are waiting before the consumer opens, so
-// the first answer is ten, all admitted, and the second is ten more of which
-// five fit: the poller parks pushing the sixth, holding it and four more. Five
-// is the point -- an answer's messages BEFORE the one the push failed on are
-// in the ring, and Close's drain owns them.
-func parkMidAnswer(t *testing.T, h *harness, name string) *mq.ConsumerHandle {
-	t.Helper()
-	for i := range 25 {
-		h.publish(name, &mq.Message{Body: []byte(strconv.Itoa(i))})
-	}
-	return awaitParked(t, h, name, 15, 20)
-}
+// heldAnswer is one ReceiveMessage answer that its poller is held up part-way
+// through: first messages that reach the ring, undecodable ones after them and
+// behind those the rest.
+type heldAnswer struct{ first, undecodable, rest int }
 
-// awaitParked opens a consumer with the given prefetch and waits until its
-// one poller is parked in the ring's Push with invisible messages received.
-func awaitParked(t *testing.T, h *harness, name string, prefetch, invisible int) *mq.ConsumerHandle {
+// openHeld opens a consumer over api whose one poller is held up part-way
+// through a, and returns it with its queue and with what lets the poller go on.
+//
+// A message that cannot be decoded is moved to the dead-letter queue as it is
+// admitted, and here that queue does not answer. So the poller waits in the
+// first move, with that message and the ones behind it in its hands. The
+// messages before it are in the ring, and Close's drain owns those.
+func openHeld(t *testing.T, api *observedAPI, a heldAnswer, opts ...func(*sq.Config)) (h *harness, name string, cons *mq.ConsumerHandle, letGo func()) {
 	t.Helper()
-	cons := h.consumer(name, prefetch)
-	srcs := sq.SourcesForTest(h.back)
-	if len(srcs) != 1 {
-		t.Fatalf("the backend has %d sources open, want the consumer's one", len(srcs))
+	h = openObserved(t, api, append(opts, func(c *sq.Config) {
+		c.Pollers = 1
+		c.MaxMessages = 10
+		c.DeadLetterQueue = "dead"
+	})...)
+	name = topic(t, "held-answer")
+	for i := range a.first {
+		h.publish(name, &mq.Message{Body: fmt.Appendf(nil, "first %d", i)})
 	}
-	bound := time.Now().Add(10 * time.Second)
-	for {
-		parked, ok := sq.ParkedPushesForTest(srcs[0])
-		if !ok {
-			t.Fatalf("SourcesForTest returned a %T, not a source", srcs[0])
-		}
-		if parked == 1 {
-			break
-		}
-		if time.Now().After(bound) {
-			t.Fatalf("the poller never parked in its second answer (%d parked, %d invisible)", parked, h.invisible(name))
-		}
-		runtime.Gosched()
+	sendUndecodable(t, h, api, name, a.undecodable)
+	for i := range a.rest {
+		h.publish(name, &mq.Message{Body: fmt.Appendf(nil, "rest %d", i)})
 	}
-	if inv := h.invisible(name); inv != invisible {
-		t.Fatalf("%d messages invisible with the poller parked, want %d", inv, invisible)
+	letGo = api.holdSends()
+	cons = h.consumer(name, 128)
+	waitFor(t, 10*time.Second, "the poller to be held up part-way through its answer", api.holds)
+	if inv, want := h.invisible(name), a.first+a.undecodable+a.rest; inv != want {
+		t.Fatalf("%d messages invisible with the poller held up, want %d", inv, want)
 	}
-	return cons
+	return h, name, cons, letGo
 }
 
 // assertReleasedExactlyOnce fails unless every receipt handle the fake minted
@@ -226,12 +252,7 @@ func assertReleasedExactlyOnce(t *testing.T, api *observedAPI, received int) {
 // message its push failed on would release them again.
 func TestCloseReleasesEveryReceivedMessageExactlyOnce(t *testing.T) {
 	api := newObservedAPI()
-	h := openObserved(t, api, func(c *sq.Config) {
-		c.Pollers = 1
-		c.MaxMessages = 10
-	})
-	name := topic(t, "close-exactly-once")
-	cons := parkMidAnswer(t, h, name)
+	h, name, cons, _ := openHeld(t, api, heldAnswer{first: 5, undecodable: 1, rest: 4})
 
 	if err := cons.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -239,32 +260,21 @@ func TestCloseReleasesEveryReceivedMessageExactlyOnce(t *testing.T) {
 	if inv := h.invisible(name); inv != 0 {
 		t.Fatalf("%d messages still invisible after Close returned", inv)
 	}
-	assertReleasedExactlyOnce(t, api, 20)
+	assertReleasedExactlyOnce(t, api, 10)
 }
 
 // TestCloseReleasesAnInterruptedAnswerWithItsUndecodableMessages: the
 // undecodable messages of the answer a poller was admitting are released with
-// the rest of that answer when Close interrupts it, once each. They are held back to be released with the answer rather than one
-// call each, so an interrupted answer is the one place they could be lost.
+// the rest of that answer when Close interrupts it, once each. They are held
+// back to be released with the answer rather than one call each, so an
+// interrupted answer is the one place they could be lost.
 //
-// The second answer is three undecodable messages and seven good ones. The
-// undecodable ones take no ring slot, so five good ones fill the ring and the
-// poller parks on the sixth -- the ninth message of the answer.
+// The poller is held up in the move of the first of three, whose dead-letter
+// queue does not answer. Close ends that move, the other two are not moved any
+// more, and all three are still on the queue.
 func TestCloseReleasesAnInterruptedAnswerWithItsUndecodableMessages(t *testing.T) {
 	api := newObservedAPI()
-	h := openObserved(t, api, func(c *sq.Config) {
-		c.Pollers = 1
-		c.MaxMessages = 10
-	})
-	name := topic(t, "close-undecodable")
-	for i := range 10 {
-		h.publish(name, &mq.Message{Body: []byte(strconv.Itoa(i))})
-	}
-	sendUndecodable(t, h, api, name, 3)
-	for i := range 7 {
-		h.publish(name, &mq.Message{Body: []byte(strconv.Itoa(10 + i))})
-	}
-	cons := awaitParked(t, h, name, 15, 20)
+	h, name, cons, _ := openHeld(t, api, heldAnswer{first: 2, undecodable: 3, rest: 5})
 
 	if err := cons.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -272,44 +282,36 @@ func TestCloseReleasesAnInterruptedAnswerWithItsUndecodableMessages(t *testing.T
 	if inv := h.invisible(name); inv != 0 {
 		t.Fatalf("%d messages still invisible after Close returned", inv)
 	}
-	assertReleasedExactlyOnce(t, api, 20)
+	assertReleasedExactlyOnce(t, api, 10)
 }
 
 // TestCloseLeavesAReceiptWhoseWindowClosedAlone: Close makes visible again
-// what the ring holds and what a parked poller was admitting, by receipt
+// what the ring holds and what a poller was admitting, by receipt
 // handle, and it used to do so without the lease check every settlement makes.
 // Once those windows have closed and another consumer has received the
 // messages, the handles are stale, and on the reading of the service this fake
 // models (StaleHandleDeletes) the release made the OTHER consumer's copies
 // visible, so a third consumer received them while the second still worked on
 // them. A message whose window has closed is visible already and needs no
-// release. Here the ring's delivery (m0) and the parked poller's message (m1)
-// are both stale.
+// release. Here the ring's delivery and the two messages in the poller's hands
+// are all stale.
 func TestCloseLeavesAReceiptWhoseWindowClosedAlone(t *testing.T) {
-	h := open(t, func(c *sq.Config) {
-		c.Pollers = 1
-		c.MaxMessages = 1
+	h, name, cons, _ := openHeld(t, newObservedAPI(), heldAnswer{first: 1, undecodable: 1, rest: 1}, func(c *sq.Config) {
 		c.AckDeadline = 30 * time.Second
 	})
-	name := topic(t, "close-stale")
-	h.publish(name, &mq.Message{Body: []byte("m0")})
-	h.publish(name, &mq.Message{Body: []byte("m1")})
-	// A prefetch of one and one message an answer: m0 fills the ring, and the
-	// poller parks pushing m1.
-	cons := awaitParked(t, h, name, 1, 2)
 
 	h.server.Advance(31 * time.Second)
 	out, err := h.server.ReceiveMessage(t.Context(), &sqs.ReceiveMessageInput{
 		QueueUrl: aws.String(h.server.QueueURL(h.queue(name))), MaxNumberOfMessages: 10, VisibilityTimeout: 30,
 	})
-	if err != nil || len(out.Messages) != 2 {
-		t.Fatalf("the other consumer's ReceiveMessage: %d message(s), %v; want both", len(out.Messages), err)
+	if err != nil || len(out.Messages) != 3 {
+		t.Fatalf("the other consumer's ReceiveMessage: %d message(s), %v; want all three", len(out.Messages), err)
 	}
 	if err := cons.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if inv := h.invisible(name); inv != 2 {
-		t.Fatalf("after Close, %d of the 2 messages the other consumer holds are still invisible: Close released "+
+	if inv := h.invisible(name); inv != 3 {
+		t.Fatalf("after Close, %d of the 3 messages the other consumer holds are still invisible: Close released "+
 			"receipt handles whose windows had closed, and made the other consumer's copies visible", inv)
 	}
 }
@@ -326,17 +328,16 @@ func TestCloseLeavesAReceiptWhoseWindowClosedAlone(t *testing.T) {
 //
 // It used to be one wait per MESSAGE: a release per handle, each with a fresh
 // APITimeout because context.WithoutCancel strips the caller's deadline along
-// with its cancellation. Here that is twenty.
+// with its cancellation. Here that is ten.
+//
+// The poller's own move to the dead-letter queue has the same bound, and Close
+// is called well inside it.
 func TestCloseIsBoundedWhenTheServiceStopsAnswering(t *testing.T) {
-	const apiTimeout = 200 * time.Millisecond
+	const apiTimeout = time.Second
 	api := newObservedAPI()
-	h := openObserved(t, api, func(c *sq.Config) {
-		c.Pollers = 1
-		c.MaxMessages = 10
+	_, _, cons, _ := openHeld(t, api, heldAnswer{first: 5, undecodable: 1, rest: 4}, func(c *sq.Config) {
 		c.APITimeout = apiTimeout
 	})
-	name := topic(t, "close-hung-service")
-	cons := parkMidAnswer(t, h, name)
 
 	api.hang.Store(true)
 	start := time.Now()
@@ -354,6 +355,46 @@ func TestCloseIsBoundedWhenTheServiceStopsAnswering(t *testing.T) {
 	if limit := 2*apiTimeout + 600*time.Millisecond; took > limit {
 		t.Errorf("Close took %v against a service that stopped answering, want under %v (two APITimeouts of %v)",
 			took, limit, apiTimeout)
+	}
+}
+
+// TestCloseGivesBackOnceWhatAReceiveHasDropped: a Receive comes to a2 and b2, which the
+// driver gives back for the order of their groups, and the consumer is closed meanwhile.
+// A request takes 5ms to reach the service and its answer as long. Whichever comes first,
+// and wherever that request is, one has come there for each message by the time that both
+// have returned: the message waits out its window without one, and a second may take it
+// from the consumer that has it by then.
+func TestCloseGivesBackOnceWhatAReceiveHasDropped(t *testing.T) {
+	const window, trip = 30 * time.Second, 5 * time.Millisecond
+	for after := time.Duration(0); after <= 5*trip; after += time.Millisecond {
+		for range 2 {
+			synctest.Test(t, func(t *testing.T) {
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				api := newDistantService(server, 0, 0)
+				c := lateConsumer(t, api, server, window, []string{"a1", "b1"}, []string{"a2", "b2", "a3"})
+				api.mu.Lock()
+				held := []string{api.last["a2"], api.last["b2"], api.last["a3"]}
+				api.mu.Unlock()
+				api.slowDown(trip, trip)
+				ended := make(chan struct{})
+				go func() {
+					defer close(ended)
+					_, _ = c.Receive(context.Background(), make([]mq.Delivery, 1))
+				}()
+				time.Sleep(after)
+				if err := c.Close(); err != nil {
+					t.Errorf("Close = %v", err)
+				}
+				<-ended
+				api.mu.Lock()
+				defer api.mu.Unlock()
+				for i, handle := range held {
+					if n := api.released[handle]; n != 1 {
+						t.Errorf("closed %v after the Receive began: %d requests came to give back message %d of 3, want one", after, n, i+1)
+					}
+				}
+			})
+		}
 	}
 }
 

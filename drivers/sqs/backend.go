@@ -12,6 +12,7 @@ import (
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
 	"github.com/iqhive/iqmq/drivers/sqs/internal/sqsapi"
+	"github.com/iqhive/iqmq/internal/clock"
 )
 
 // The compile-time proof of what this backend is. Asserting it here is what
@@ -106,6 +107,14 @@ func (b *Backend) now() time.Time {
 	return time.Now()
 }
 
+// newTimer is a timer on the injected clock.
+func (b *Backend) newTimer(d time.Duration) mq.Timer {
+	if b.clock != nil {
+		return b.clock.NewTimer(d)
+	}
+	return clock.Real{}.NewTimer(d)
+}
+
 // call bounds one API call whose caller gave no deadline of its own.
 //
 // It is never a SECOND deadline on a caller that has one: a context with a
@@ -188,7 +197,8 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 	// from Background instead. What bounds Close is Config.APITimeout: the
 	// RELEASES a closing source makes take at most two -- one for the answer a
 	// poller was admitting, undecodable messages included, and one for the
-	// ring's drain, each batched under one deadline -- and the settlements a
+	// ring's drain, each batched under one deadline, with no more than two
+	// beside them for what a Fetch had dropped -- and the settlements a
 	// coalescing Settle policy still holds are sent after them, each run
 	// under an APITimeout of its own.
 	src, err := b.newSource(cfg, enc, url) //nolint:contextcheck // as above: the coalescing settler's ticker outlives the call that opened it

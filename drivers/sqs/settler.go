@@ -297,8 +297,8 @@ func (s *settler) nackResults(ctx context.Context, ds []*mq.DriverDelivery, o mq
 		// offered it again and abandoned the delivery. It is refused here,
 		// before anything is sent, as a longer delay is.
 		end := s.src.b.now().Add(time.Duration(seconds) * time.Second)
-		for i, d := range ds {
-			if refs[i] != nil && pastReceiveCeiling(d.Info.ReceivedAt, end) {
+		for i, ref := range refs {
+			if ref != nil && pastReceiveCeiling(ref.received, end) {
 				errs[i] = errDelayPastReceiveCeiling
 			}
 		}
@@ -342,7 +342,7 @@ func (s *settler) nackResults(ctx context.Context, ds []*mq.DriverDelivery, o mq
 			// delivery report ErrLeaseLost instead of touching the
 			// redelivery.
 			ref.lose()
-			s.src.forget(ref)
+			s.finish(ref)
 			continue
 		}
 		s.complete(ref, errs[i])
@@ -647,7 +647,7 @@ func (s *settler) extend(ctx context.Context, d *mq.DriverDelivery, by time.Dura
 	// view has to be what was granted rather than what was asked for, which is the trap in the one place it can make a lease SHORTER
 	// than the caller was promised.
 	seconds := visibilitySeconds(window)
-	if pastReceiveCeiling(d.Info.ReceivedAt, now.Add(time.Duration(seconds)*time.Second)) {
+	if pastReceiveCeiling(ref.received, now.Add(time.Duration(seconds)*time.Second)) {
 		return errExtendPastCeiling
 	}
 	callCtx, cancel := s.src.b.call(ctx)
@@ -817,16 +817,23 @@ func (s *settler) complete(ref *delivery, err error) {
 	switch {
 	case err == nil:
 		ref.state.Store(stateSettled)
-		s.src.forget(ref)
 	case mq.IsAmbiguous(err) || mq.CodeOf(err) == mq.CodeSettlementUnknown:
 		ref.state.Store(stateUnknown)
-		s.src.forget(ref)
 	case errors.Is(err, mq.ErrLeaseLost):
 		ref.state.Store(stateLost)
-		s.src.forget(ref)
 	default:
 		ref.state.CompareAndSwap(stateSettling, stateActive)
+		return
 	}
+	s.finish(ref)
+}
+
+// finish lets go of a delivery whose settlement is over, and of its message with
+// it: on a FIFO queue the answer that it came in keeps the delivery for as long
+// as any other of that answer is held (answer.came).
+func (s *settler) finish(ref *delivery) {
+	s.src.forget(ref)
+	ref.native = nil
 }
 
 // mapSettle turns a native failure into the model.

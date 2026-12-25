@@ -100,12 +100,18 @@ func TestAPollTheServiceNeverAnswersIsGivenUp(t *testing.T) {
 // reports as (devel), and that is older than nothing.
 func sqsDriverBefore(t *testing.T, want string) (string, bool) {
 	t.Helper()
+	return moduleBefore(t, "github.com/iqhive/iqmq/drivers/sqs", want)
+}
+
+// moduleBefore is sqsDriverBefore for any module this one requires.
+func moduleBefore(t *testing.T, path, want string) (string, bool) {
+	t.Helper()
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		t.Fatal("this test binary carries no build information")
 	}
 	for _, dep := range info.Deps {
-		if dep.Path != "github.com/iqhive/iqmq/drivers/sqs" {
+		if dep.Path != path {
 			continue
 		}
 		if dep.Replace != nil {
@@ -115,7 +121,7 @@ func sqsDriverBefore(t *testing.T, want string) (string, bool) {
 		limit, okLimit := releaseNumbers(want)
 		return dep.Version, okHave && okLimit && slices.Compare(have, limit) < 0
 	}
-	t.Fatal("this test binary's build information does not list drivers/sqs")
+	t.Fatalf("this test binary's build information does not list %s", path)
 	return "", false
 }
 

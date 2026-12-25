@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -827,49 +827,16 @@ func TestASourcesCloseReleasesItsRingWithADeliveryUnsettled(t *testing.T) {
 // admitted five messages: 20 and 21 runs in 2000 at GOMAXPROCS=2 on go1.26.5
 // and go1.27.1, about one in a hundred.
 //
-// Here the poller is PARKED in that state before Close is called, not raced
-// into it. One poller, ten messages an answer and a prefetch of one make the
-// ring exactly one answer deep; nothing fetches, so the first answer fills it
-// and the poller parks pushing the first message of the second, holding the
-// other nine. The wait is for that parked push, observed through the ring
-// (sq.ParkedPushesForTest), and the precondition that both answers were
-// received is checked before Close, so the test cannot pass by never
+// Here the poller is HELD in that state before Close is called, not raced into
+// it (openHeld): it admits the first message of its answer and is held up by the
+// second with eight more in its hands. The precondition that the whole answer
+// was received is checked before Close, so the test cannot pass by never
 // reaching the state it is about.
 func TestCloseReleasesTheRestOfTheAnswerItsPollerHeld(t *testing.T) {
 	const answer = 10
-	h := open(t, func(c *sq.Config) {
+	h, name, cons, _ := openHeld(t, newObservedAPI(), heldAnswer{first: 1, undecodable: 1, rest: answer - 2}, func(c *sq.Config) {
 		c.AckDeadline = time.Hour
-		c.Pollers = 1
-		c.MaxMessages = answer
 	})
-	name := topic(t, "close-mid-answer")
-	for i := range 2 * answer {
-		h.publish(name, &mq.Message{Body: []byte(strconv.Itoa(i))})
-	}
-	cons := h.consumer(name, 1)
-	srcs := sq.SourcesForTest(h.back)
-	if len(srcs) != 1 {
-		t.Fatalf("the backend has %d sources open, want the consumer's one", len(srcs))
-	}
-	bound := time.Now().Add(10 * time.Second)
-	for {
-		parked, ok := sq.ParkedPushesForTest(srcs[0])
-		if !ok {
-			t.Fatalf("SourcesForTest returned a %T, not a source", srcs[0])
-		}
-		if parked == 1 {
-			break
-		}
-		if time.Now().After(bound) {
-			t.Fatalf("the poller never parked pushing its second answer (%d parked, %d invisible); the ring is "+
-				"not one answer deep, so this test cannot reach the state it is about", parked, h.invisible(name))
-		}
-		runtime.Gosched()
-	}
-	if inv := h.invisible(name); inv != 2*answer {
-		t.Fatalf("%d messages invisible before Close, want %d: both answers received, one in the ring and one "+
-			"in the poller's hands", inv, 2*answer)
-	}
 
 	if err := cons.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -877,7 +844,7 @@ func TestCloseReleasesTheRestOfTheAnswerItsPollerHeld(t *testing.T) {
 	if inv := h.invisible(name); inv != 0 {
 		t.Fatalf("%d of %d received messages are still invisible after Close returned: the rest of the answer "+
 			"the poller was admitting was abandoned rather than released, so it waits out the %v deadline "+
-			"(queue depth %d)", inv, 2*answer, time.Hour, h.depth(name))
+			"(queue depth %d)", inv, answer, time.Hour, h.depth(name))
 	}
 }
 
@@ -1163,49 +1130,53 @@ func TestAClosedSinkRefusesToPublish(t *testing.T) {
 // TestFetchSkipsSupersededDeliveries is, and it is the shape
 // the lease/expiry-redelivery scenario has.
 //
-// A poller keeps polling while the application is doing something else, so a
-// message whose visibility window passes is received again and pushed into the
-// ring behind the delivery nobody has fetched yet. A Fetch that handed out the
-// older one would hand the caller a delivery whose settlement is refused —
+// One of two pollers keeps polling while the application is doing something
+// else, so a message whose visibility window passes is received again and pushed
+// into the ring behind the delivery nobody has fetched yet. A Fetch that handed
+// out the older one would hand the caller a delivery whose settlement is refused
 // while the message sits one slot along, perfectly settleable.
 func TestFetchSkipsSupersededDeliveries(t *testing.T) {
-	h := open(t, func(c *sq.Config) { c.AckDeadline = time.Second })
-	name := topic(t, "superseded")
-	h.publish(name, &mq.Message{Body: []byte("abandoned")})
-	cons := h.consumer(name, 4)
-	held := h.receiveOne(cons, 5*time.Second)
+	synctest.Test(t, func(t *testing.T) {
+		server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+		h := openOn(t, server, func(c *sq.Config) { c.AckDeadline, c.Pollers, c.Clock = time.Second, 2, bubbleClock{} })
+		name := topic(t, "superseded")
+		h.publish(name, &mq.Message{Body: []byte("abandoned")})
+		cons := h.consumer(name, 4)
+		held := h.receiveOne(cons, 5*time.Second)
 
-	// Two windows pass with the delivery held, so the pollers receive the
-	// message twice more and the ring holds two deliveries the newest of
-	// which supersedes both.
-	for range 2 {
-		if n := h.server.ExpireVisibility(h.queue(name)); n == 0 {
-			t.Fatal("the server released nothing; the message is not invisible")
+		// Two windows pass with the delivery held, so the pollers receive the
+		// message twice more and the ring holds two deliveries the newest of
+		// which supersedes both. Each is in the ring once nothing moves any more.
+		for range 2 {
+			if n := h.server.ExpireVisibility(h.queue(name)); n == 0 {
+				t.Fatal("the server released nothing; the message is not invisible")
+			}
+			synctest.Wait()
+			if n := h.invisible(name); n != 1 {
+				t.Fatalf("%d message(s) invisible, want the one that a poller received again", n)
+			}
 		}
-		waitFor(t, 5*time.Second, "the poller to receive the message again", func() bool {
-			return h.invisible(name) == 1
-		})
-	}
-	if err := held.Ack(); !errors.Is(err, mq.ErrLeaseLost) {
-		t.Fatalf("the first delivery's Ack = %v, want ErrLeaseLost: it has been superseded twice", err)
-	}
+		if err := held.Ack(); !errors.Is(err, mq.ErrLeaseLost) {
+			t.Fatalf("the first delivery's Ack = %v, want ErrLeaseLost: it has been superseded twice", err)
+		}
 
-	// And the delivery the caller is handed next is one it can settle.
-	again := h.receiveOne(cons, 10*time.Second)
-	if string(again.Body) != "abandoned" {
-		t.Fatalf("the redelivery carries %q", again.Body)
-	}
-	if err := again.Ack(); err != nil {
-		t.Fatalf("the redelivery's Ack = %v; Fetch handed out a delivery nobody can settle", err)
-	}
-	if got := h.depth(name); got != 0 {
-		t.Fatalf("%d message(s) left", got)
-	}
-	stale := h.stale()
-	if stale == 0 {
-		t.Fatal("Fetch dropped no superseded delivery, so this test never reached the case it is about")
-	}
-	t.Logf("Fetch dropped %d superseded deliver(ies)", stale)
+		// And the delivery the caller is handed next is one it can settle.
+		again := h.receiveOne(cons, 10*time.Second)
+		if string(again.Body) != "abandoned" {
+			t.Fatalf("the redelivery carries %q", again.Body)
+		}
+		if err := again.Ack(); err != nil {
+			t.Fatalf("the redelivery's Ack = %v; Fetch handed out a delivery nobody can settle", err)
+		}
+		if got := h.depth(name); got != 0 {
+			t.Fatalf("%d message(s) left", got)
+		}
+		stale := h.stale()
+		if stale == 0 {
+			t.Fatal("Fetch dropped no superseded delivery, so this test never reached the case it is about")
+		}
+		t.Logf("Fetch dropped %d superseded deliver(ies)", stale)
+	})
 }
 
 // TestSecretsNeverRendered is over the four surfaces the

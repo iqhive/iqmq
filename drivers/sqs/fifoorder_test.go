@@ -3,6 +3,7 @@ package sqs_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -19,6 +21,7 @@ import (
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
 	sq "github.com/iqhive/iqmq/drivers/sqs"
+	"github.com/iqhive/iqmq/drivers/sqs/internal/sqsapi"
 	"github.com/iqhive/iqmq/drivers/sqs/sqsfake"
 )
 
@@ -59,6 +62,311 @@ func bodiesOf(ds []mq.Delivery) []string {
 		out[i] = string(ds[i].Body)
 	}
 	return out
+}
+
+// TestAMessageHeldTooLongComesBackAheadOfItsGroup: the consumer had m1 of a group
+// until its window had closed. The driver holds m2 to m4 from the same answer and
+// keeps their windows open, and it handed out m2 next, with m1 not settled: the
+// service sends m1 again only once the others have been. They go back to the
+// service now, unseen, and all of the group comes again in its order, at once. A
+// message of another group is handed out as it was.
+//
+// When the service does not take them back, or does not answer, that costs time
+// and nothing else: they come again after m1 once their windows have closed, and a
+// Receive that meets with it ends with its own context.
+func TestAMessageHeldTooLongComesBackAheadOfItsGroup(t *testing.T) {
+	const window = sq.DefaultAckDeadline
+	for _, tc := range []struct {
+		name     string
+		releases func(context.Context) error
+		// most is how long the group may take to come again.
+		most time.Duration
+	}{
+		{"the service takes them back", nil, 0},
+		{"the service refuses", func(context.Context) error { return errors.New("not now") }, window},
+		{"the service does not answer", func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }, window},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := newSlowQueue(t, true, false)
+				q.api.releases = tc.releases
+				publishGroup(q.harness, q.name, "m1", "m2", "m3")
+				q.publish(q.name, &mq.Message{Key: []byte("other"), Body: []byte("o1")})
+				publishGroup(q.harness, q.name, "m4")
+				c := q.consumer(q.name, 5)
+				m1 := q.receiveOne(c, time.Second)
+				time.Sleep(window + time.Second)
+				if err := m1.Ack(); !errors.Is(err, mq.ErrLeaseLost) {
+					t.Fatalf("Ack of %s after %v = %v, want ErrLeaseLost", m1.Body, window+time.Second, err)
+				}
+				const patience = time.Second
+				var got []string
+				start := time.Now()
+				for len(got) < 5 && time.Since(start) < 3*window {
+					ctx, cancel := context.WithCancel(t.Context())
+					time.AfterFunc(patience, cancel)
+					one, asked := make([]mq.Delivery, 1), time.Now()
+					_, err := c.Receive(ctx, one)
+					cancel()
+					if took := time.Since(asked); took > patience {
+						t.Errorf("Receive came back after %v, want it to end with its context after %v", took, patience)
+					}
+					if errors.Is(err, context.Canceled) {
+						continue
+					}
+					if err != nil {
+						t.Fatalf("Receive = %v", err)
+					}
+					got = append(got, fmt.Sprintf("%s at receive %d", one[0].Body, one[0].Info().Attempt))
+					if err := one[0].Ack(); err != nil {
+						t.Errorf("Ack of %s = %v", one[0].Body, err)
+					}
+				}
+				if took := time.Since(start); took > tc.most {
+					t.Errorf("the group had come again after %v, want %v at the most", took, tc.most)
+				}
+				if want := []string{"o1 at receive 1", "m1 at receive 2", "m2 at receive 2", "m3 at receive 2", "m4 at receive 2"}; !slices.Equal(got, want) {
+					t.Errorf("after m1 came %q, want %q", got, want)
+				}
+			})
+		})
+	}
+}
+
+// lateConsumer has a consumer take the first messages of a queue and hold them until
+// their windows have closed a fifth of a window ago. The driver has the others from the
+// same answer, and their windows are open for more than a third of a window still. The
+// group of a message is its first letter.
+func lateConsumer(t *testing.T, api sqsapi.API, server *sqsfake.Server, window time.Duration, takes, others []string) *mq.ConsumerHandle {
+	t.Helper()
+	h := openOver(t, api, server, func(c *sq.Config) { c.FIFO, c.AckDeadline, c.Clock = true, window, bubbleClock{} })
+	keepTime(t, server)
+	name := topic(t, "late")
+	for _, body := range slices.Concat(takes, others) {
+		h.publish(name, &mq.Message{Key: []byte(body[:1]), Body: []byte(body)})
+	}
+	c := h.consumer(name, len(takes)+len(others))
+	h.receive(c, len(takes), time.Second)
+	time.Sleep(window * 6 / 5)
+	return c
+}
+
+// neverReleases is the service, which does not answer a request to make messages visible.
+func neverReleases(server *sqsfake.Server) *watchedAPI {
+	return &watchedAPI{API: server, received: map[string]int{}, releases: func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+}
+
+// TestNobodyWaitsForWhatTheDriverGivesBack: the consumer was late with a1 and b1. A
+// Receive comes to a2, whose group has to come again from a1, so the driver gives a2
+// back. The next one comes to b2 in the same way. The service does not answer. Both go on
+// to a message of another group at once, and the driver goes on extending the windows of
+// the messages that wait.
+func TestNobodyWaitsForWhatTheDriverGivesBack(t *testing.T) {
+	for _, window := range []time.Duration{30 * time.Second, 10 * time.Minute} {
+		t.Run(window.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				c := lateConsumer(t, neverReleases(server), server, window, []string{"a1", "b1"}, []string{"a2", "c1", "b2", "d1"})
+				for _, want := range []string{"c1", "d1"} {
+					start, one := time.Now(), make([]mq.Delivery, 1)
+					if _, err := c.Receive(t.Context(), one); err != nil {
+						t.Fatalf("Receive = %v", err)
+					}
+					if took := time.Since(start); string(one[0].Body) != want || took > 0 {
+						t.Errorf("Receive brought %s after %v, want %s at once", one[0].Body, took, want)
+					}
+					if left := time.Until(one[0].Info().LeaseExpires); left < window*3/8 {
+						t.Errorf("%s has %v left of its window, want three eighths of %v at least", want, left, window)
+					}
+					time.Sleep(window / 5)
+				}
+			})
+		})
+	}
+}
+
+// TestWhatIsDroppedDuringARequestGoesBackWithTheNext: a Receive comes to a2, and the
+// request to give it back takes a second to reach the service. Another Receive comes to b2
+// meanwhile. That one goes back as well once the request has ended, whether the consumer is
+// closed by then or nobody asks for a message again.
+func TestWhatIsDroppedDuringARequestGoesBackWithTheNext(t *testing.T) {
+	const window, there = 30 * time.Second, time.Second
+	for _, closes := range []bool{false, true} {
+		// The driver has two reasons to go on once the source closes, and takes either.
+		for range 8 {
+			synctest.Test(t, func(t *testing.T) {
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				api := newDistantService(server, 0, 0)
+				c := lateConsumer(t, api, server, window, []string{"a1", "b1"}, []string{"a2", "c1", "b2", "d1"})
+				api.mu.Lock()
+				held := map[string]string{"a2": api.last["a2"], "b2": api.last["b2"]}
+				api.mu.Unlock()
+				api.slowDown(there, 0)
+				for _, want := range []string{"c1", "d1"} {
+					one := make([]mq.Delivery, 1)
+					if _, err := c.Receive(t.Context(), one); err != nil || string(one[0].Body) != want {
+						t.Fatalf("Receive brought %q, %v, want %s", one[0].Body, err, want)
+					}
+					synctest.Wait()
+				}
+				if closes {
+					if err := c.Close(); err != nil {
+						t.Errorf("Close = %v", err)
+					}
+				} else {
+					time.Sleep(2*there + time.Millisecond)
+				}
+				api.mu.Lock()
+				defer api.mu.Unlock()
+				for body, handle := range held {
+					if n := api.released[handle]; n != 1 {
+						t.Errorf("consumer closed %v: %d requests came to give back %s, want one", closes, n, body)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestAReceiveEndsWithCloseWhileTheDriverGivesBack: a Receive has come to a2, which the
+// driver gives back, and waits for another message with a context that never ends. The
+// service does not answer. The Receive ends as the consumer is closed. Close gives the
+// service a quarter of a window, or Config.APITimeout if that is shorter.
+func TestAReceiveEndsWithCloseWhileTheDriverGivesBack(t *testing.T) {
+	for _, window := range []time.Duration{30 * time.Second, 10 * time.Minute} {
+		t.Run(window.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				c := lateConsumer(t, neverReleases(server), server, window, []string{"a1"}, []string{"a2"})
+				ended := make(chan time.Time, 1)
+				go func() {
+					if n, err := c.Receive(context.Background(), make([]mq.Delivery, 1)); !errors.Is(err, mq.ErrClosed) {
+						t.Errorf("Receive = %d, %v, want ErrClosed", n, err)
+					}
+					ended <- time.Now()
+				}()
+				synctest.Wait()
+				start := time.Now()
+				if err := c.Close(); err != nil {
+					t.Errorf("Close = %v", err)
+				}
+				if took, most := time.Since(start), min(window/4, sq.DefaultAPITimeout); took > most {
+					t.Errorf("Close took %v, want %v at the most", took, most)
+				}
+				if took := (<-ended).Sub(start); took > 0 {
+					t.Errorf("the Receive ended %v after Close was called, want it to end at once", took)
+				}
+			})
+		})
+	}
+}
+
+// TestAMessageIsGivenBackOnlyWhileItsWindowIsOpen: from the moment that a Receive comes to
+// a2 and a3, a request takes some seconds to reach the service. None comes there for a
+// window that has closed by then: the message may be another consumer's, and the old
+// receipt can make that one's copy visible. The group comes again as soon as both
+// requests have got there, or as the windows close.
+func TestAMessageIsGivenBackOnlyWhileItsWindowIsOpen(t *testing.T) {
+	const window = 30 * time.Second
+	for there := time.Second; there <= 6*time.Second; there += time.Second {
+		for later := time.Duration(0); later < window*5/12; later += window / 60 {
+			synctest.Test(t, func(t *testing.T) {
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				api := newDistantService(server, 0, 0)
+				c := lateConsumer(t, api, server, window, []string{"a1"}, []string{"a2", "a3"})
+				time.Sleep(later)
+				api.slowDown(there, 0)
+				start, closes := time.Now(), api.closes("a2")
+				var got []string
+				for len(got) < 3 {
+					ctx, cancel := context.WithTimeout(t.Context(), 2*window)
+					one := make([]mq.Delivery, 1)
+					_, err := c.Receive(ctx, one)
+					cancel()
+					if err != nil {
+						t.Fatalf("Receive = %v", err)
+					}
+					got = append(got, fmt.Sprintf("%s at receive %d", one[0].Body, one[0].Info().Attempt))
+					if err := one[0].Ack(); err != nil {
+						t.Errorf("Ack of %s = %v", one[0].Body, err)
+					}
+				}
+				if want := []string{"a1 at receive 2", "a2 at receive 2", "a3 at receive 2"}; !slices.Equal(got, want) {
+					t.Errorf("there came %q, want %q", got, want)
+				}
+				// The service's clock goes in steps of a tenth of a second.
+				if took, most := time.Since(start), min(2*there, closes.Sub(start)+100*time.Millisecond); took > most {
+					t.Errorf("a request takes %v and the windows close after %v: the group had come again after %v, want %v at the most",
+						there, closes.Sub(start), took, most)
+				}
+				time.Sleep(window / 4) // for a request that is on its way still
+				if n := api.late(); n > 0 {
+					t.Errorf("a request takes %v and the windows close after %v: one came for %d that had closed, want none", there, closes.Sub(start), n)
+				}
+			})
+		}
+	}
+}
+
+// TestAMessageHeldTooLongDoesNotWaitForItsGroupInTheDriver: the consumer never settles
+// m1 of a group. The driver has m2 from the same answer behind eight messages of other
+// groups, and the consumer takes one of those every ten seconds. So the driver keeps
+// their windows open, but not that of m2 once m1's has closed: the service sends m1
+// again only when m2's has closed too. Another consumer gets m1 within two windows, and
+// does not have to wait until the first one comes to m2.
+func TestAMessageHeldTooLongDoesNotWaitForItsGroupInTheDriver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const window, others, every = sq.DefaultAckDeadline, 8, 10 * time.Second
+		q := newSlowQueue(t, true, false)
+		publishGroup(q.harness, q.name, "m1")
+		for i := range others {
+			q.publish(q.name, &mq.Message{Key: fmt.Appendf(nil, "g%d", i), Body: fmt.Appendf(nil, "o%d", i)})
+		}
+		publishGroup(q.harness, q.name, "m2")
+		first := q.consumer(q.name, others+2)
+		if m1 := q.receiveOne(first, time.Second); string(m1.Body) != "m1" {
+			t.Fatalf("the first message is %s, want m1", m1.Body)
+		}
+		second, start := q.consumer(q.name, 1), time.Now()
+		took := make(chan struct{})
+		go func() {
+			defer close(took)
+			for range others {
+				time.Sleep(every)
+				if err := q.receiveOne(first, time.Second).Ack(); err != nil {
+					t.Errorf("Ack = %v", err)
+				}
+			}
+		}()
+		again := q.receiveOne(second, 10*window)
+		if waited := time.Since(start); string(again.Body) != "m1" || waited > 2*window {
+			t.Errorf("the other consumer got %s after %v, want m1 after %v at the most", again.Body, waited, 2*window)
+		}
+		<-took
+	})
+}
+
+// TestAMessageTheServiceTookBackComesAheadOfItsGroup: the service refuses the Ack of m1,
+// because it has made the message visible again. By the driver's account the window was
+// open still, and so are those of m2 and m3. It does not hand them out ahead of m1.
+func TestAMessageTheServiceTookBackComesAheadOfItsGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q := newSlowQueue(t, true, false)
+		publishGroup(q.harness, q.name, "m1", "m2", "m3")
+		c := q.consumer(q.name, 3)
+		m1 := q.receiveOne(c, time.Second)
+		q.server.Advance(sq.DefaultAckDeadline)
+		q.server.Fault(sqsfake.Fault{Op: "DeleteMessageBatch", Bodies: map[string]string{"m1": "ReceiptHandleIsInvalid"}, Count: 1})
+		if err := m1.Ack(); !errors.Is(err, mq.ErrLeaseLost) {
+			t.Fatalf("Ack = %v, want ErrLeaseLost", err)
+		}
+		if next := q.receiveOne(c, time.Second); string(next.Body) != "m1" {
+			t.Errorf("%s came next, at receive %d, want m1 again", next.Body, next.Info().Attempt)
+		}
+	})
 }
 
 // TestARequeuedFIFOMessageComesBackBeforeTheRestOfItsGroup: the consumer took

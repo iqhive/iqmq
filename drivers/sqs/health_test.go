@@ -76,31 +76,24 @@ func TestHealthNamesAConsumerThatIsStillFailing(t *testing.T) {
 }
 
 // TestAGoodPollClearsHealthBeforeItsMessagesAreTaken is a consumer whose polls
-// work again while it has no room for what they bring. The failure was cleared
-// once the whole answer had been handed out, which waits for as long as nobody
-// fetches, so a slow consumer read as Degraded while it was receiving, and a
-// quick one could still read the failure after settling its message.
+// work again while it is held up with what they bring, here by a dead-letter
+// queue that does not answer. The failure was cleared once the whole answer had
+// been handed out, so such a consumer read as Degraded while it was receiving,
+// and a quick one could still read the failure after settling its message.
 func TestAGoodPollClearsHealthBeforeItsMessagesAreTaken(t *testing.T) {
-	h := open(t)
+	api := newObservedAPI()
+	h := openObserved(t, api, func(c *sq.Config) { c.DeadLetterQueue = "dead" })
 	name := topic(t, "slow")
-	publish := func() {
-		for i := range sq.MaxBatchEntries {
-			h.publish(name, &mq.Message{Body: []byte("m" + strconv.Itoa(i))})
-		}
-	}
-	publish()
-	h.consumer(name, 1)
-	waitFor(t, 5*time.Second, "the consumer to hold as many messages as it has room for", func() bool {
-		return h.invisible(name) == sq.MaxBatchEntries
-	})
 	f := fault("ReceiveMessage", h.queue(name))
 	f.Count = -1 // until it is removed
 	installed := h.server.Fault(f)
+	h.consumer(name, 1)
 	h.waitForFailure(name)
-	publish()
+	sendUndecodable(t, h, api, name, 1)
+	api.holdSends()
 	h.server.Remove(installed)
-	waitFor(t, 5*time.Second, "Health to be Ready with the messages of a good poll waiting for room", func() bool {
-		return h.client.Health().State == mq.HealthReady
+	waitFor(t, 5*time.Second, "Health to be Ready with the message of a good poll held up", func() bool {
+		return api.holds() && h.client.Health().State == mq.HealthReady
 	})
 }
 
