@@ -346,53 +346,37 @@ func TestHealthIsReadyAgainAfterAPublishersBatchSucceeds(t *testing.T) {
 	waitFor(t, 5*time.Second, "Ready after the refused publisher's batch succeeded", func() bool { return b.Health().State == mq.HealthReady })
 }
 
-// TestHealthIsReadyOnceTheSubscriptionWorksAfterASoftEnsureFailure: an
-// EnsureSubscription whose start-position commit is refused returns nil and
-// reports the refusal to health. Only a later clean EnsureSubscription
-// cleared it, and a deployment usually calls it once, so the health stayed
-// Degraded for good while the subscription's consumer received, acked and
-// committed. A commit by a consumer of the subscription clears it, as does a
-// clean start position when one opens.
-func TestHealthIsReadyOnceTheSubscriptionWorksAfterASoftEnsureFailure(t *testing.T) {
+// TestHealthIsReadyThroughAFailedEnsureSubscription: an EnsureSubscription
+// whose start-position commit was refused returned nil and reported the refusal
+// to health, which read Degraded until a consumer of the subscription had
+// committed. A deployment that calls it once never learnt that the subscription
+// had no position. The refusal is returned now, and the health hears nothing of
+// it, before the subscription's consumer works or after.
+func TestHealthIsReadyThroughAFailedEnsureSubscription(t *testing.T) {
+	const sub = "g-health-ensure"
 	topic := newTopic("health-ensure")
 	cl := cluster(t, 1, []string{topic})
 	c, b := openPair(t, cl)
 	publish(t, c, topic, &mq.Message{Body: []byte("one")})
-	var refused atomic.Bool
-	cl.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		r := req.(*kmsg.OffsetCommitRequest)
-		resp := r.ResponseKind().(*kmsg.OffsetCommitResponse)
-		resp.Version = r.Version
-		for _, rt := range r.Topics {
-			st := kmsg.NewOffsetCommitResponseTopic()
-			st.Topic = rt.Topic
-			for _, rp := range rt.Partitions {
-				sp := kmsg.NewOffsetCommitResponseTopicPartition()
-				sp.Partition = rp.Partition
-				sp.ErrorCode = kerr.UnknownServerError.Code
-				st.Partitions = append(st.Partitions, sp)
-			}
-			resp.Topics = append(resp.Topics, st)
-		}
-		refused.Store(true)
-		return resp, nil, true
-	})
-	admin, err := c.Admin()
-	if err != nil {
-		t.Fatalf("Admin: %v", err)
+	refusal := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Topic: topic, Err: kerr.UnknownServerError})
+	err := adminFor(t, c).EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub})
+	if refusal.Hits() == 0 {
+		t.Fatal("the start position was never committed, so the test proves nothing")
 	}
-	if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: "g-health-ensure"}); err != nil {
-		t.Fatalf("EnsureSubscription: %v", err)
+	if err == nil || mq.CodeOf(err) != mq.CodeUnknown || mq.IsRetryable(err) {
+		t.Errorf("EnsureSubscription with its commit refused = %v (code %v, retryable %v), want the refusal, CodeUnknown and not retryable", err, mq.CodeOf(err), mq.IsRetryable(err))
 	}
-	waitFor(t, 5*time.Second, "the refused start position in health", func() bool {
-		return refused.Load() && b.Health().State == mq.HealthDegraded
-	})
-	cons := consumerFrom(t, c, topic, "g-health-ensure", mq.StartEarliest())
-	d := receiveOne(t, cons, 10*time.Second)
-	if err := d.Ack(); err != nil {
+	if h := b.Health(); h.State != mq.HealthReady || b.DegradedTransitions() != 0 {
+		t.Errorf("Health after a refusal its caller was told of = %v (%v), %d Degraded transitions, want Ready and none", h.State, h.Err, b.DegradedTransitions())
+	}
+	cons := consumerFrom(t, c, topic, sub, mq.StartEarliest())
+	if err := receiveOne(t, cons, 10*time.Second).Ack(); err != nil {
 		t.Fatalf("Ack: %v", err)
 	}
-	waitFor(t, 5*time.Second, "Ready once the subscription's consumer has worked", func() bool { return b.Health().State == mq.HealthReady })
+	waitFor(t, 5*time.Second, "the consumer's commit", func() bool { return positionOf(cl, sub, topic, 0) == 1 })
+	if h := b.Health(); h.State != mq.HealthReady {
+		t.Errorf("Health once the subscription's consumer has worked = %v (%v), want Ready", h.State, h.Err)
+	}
 }
 
 // TestHealthStaysDegradedWhileAStartALiveGroupRefusedIsNotCommitted: a
@@ -461,35 +445,39 @@ func TestHealthIsReadyOnceAStartItCouldNotSaveIsAnotherMembers(t *testing.T) {
 	waitFor(t, 5*time.Second, "Ready in the member that no longer owes the start", func() bool { return b.Health().State == mq.HealthReady })
 }
 
-// TestHealthKeepsASoftEnsureFailureThroughAnotherTopicsCommit: a consumer
+// TestAnotherTopicsCommitDoesNotMakeUpForAFailedEnsureSubscription: a consumer
 // group spans topics and a subscription does not, so a commit the same name
 // makes on another topic is no sign that this subscription has a position. It
-// cleared the failure, and the health read Ready while the subscription's
-// records were still being skipped.
-func TestHealthKeepsASoftEnsureFailureThroughAnotherTopicsCommit(t *testing.T) {
+// cleared the failure an EnsureSubscription used to leave in the health, which
+// then read Ready while the subscription's records were still being skipped.
+// The failure is the caller's now, and so is the next one, for as long as the
+// subscription has no position.
+func TestAnotherTopicsCommitDoesNotMakeUpForAFailedEnsureSubscription(t *testing.T) {
 	t.Parallel()
 	const sub = "g-health-ensure-shared"
 	orders, payments := newTopic("orders"), newTopic("payments")
 	cl := cluster(t, 1, []string{orders, payments})
 	c, b := openPair(t, cl)
-	admin, err := c.Admin()
-	if err != nil {
-		t.Fatalf("Admin: %v", err)
-	}
+	adm, spec := adminFor(t, c), mq.SubscriptionSpec{Topic: payments, Name: sub}
 	refusal := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Topic: payments, Err: kerr.UnknownServerError})
-	if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: payments, Name: sub}); err != nil {
-		t.Fatalf("EnsureSubscription: %v", err)
-	}
-	if refusal.Hits() == 0 || b.Health().State != mq.HealthDegraded {
-		t.Fatalf("Health after a refused start position = %v (%d commits refused), want Degraded", b.Health().State, refusal.Hits())
+	if err := adm.EnsureSubscription(t.Context(), spec); err == nil || mq.CodeOf(err) != mq.CodeUnknown || refusal.Hits() == 0 {
+		t.Fatalf("EnsureSubscription = %v (code %v, %d commits refused), want the refusal of its commit", err, mq.CodeOf(err), refusal.Hits())
 	}
 	liveOn(t, c, orders, sub)
 	waitFor(t, 5*time.Second, "the other topic's commit", func() bool { return positionOf(cl, sub, orders, 0) == 1 })
-	if h := b.Health(); h.State != mq.HealthDegraded {
-		t.Errorf("Health after the same name committed on another topic = %v, want Degraded still", h.State)
+	if err := adm.EnsureSubscription(t.Context(), spec); mq.CodeOf(err) != mq.CodeConflict {
+		t.Errorf("EnsureSubscription after the same name committed on another topic = %v (code %v), want CodeConflict: the subscription still has no position", err, mq.CodeOf(err))
 	}
+	if h := b.Health(); h.State != mq.HealthReady || b.DegradedTransitions() != 0 {
+		t.Errorf("Health after two failures their caller was told of = %v (%v), %d Degraded transitions, want Ready and none", h.State, h.Err, b.DegradedTransitions())
+	}
+
 	consumerOn(t, c, payments, sub)
-	waitFor(t, 5*time.Second, "Ready once the subscription's own consumer has committed its start", func() bool { return b.Health().State == mq.HealthReady })
+	waitFor(t, 5*time.Second, "the subscription's own consumer to commit its start", func() bool { return positionOf(cl, sub, payments, 0) == 0 })
+	if err := adm.EnsureSubscription(t.Context(), spec); err != nil {
+		t.Errorf("EnsureSubscription of a subscription that has its position = %v, want nil", err)
+	}
+	waitFor(t, 5*time.Second, "Ready once the start is committed", func() bool { return b.Health().State == mq.HealthReady })
 }
 
 // TestHealthIsReadyAfterAClosedPublishersLateRefusal: Close does not flush,
@@ -529,54 +517,33 @@ func TestHealthIsReadyAfterAClosedPublishersLateRefusal(t *testing.T) {
 	waitFor(t, 5*time.Second, "Ready after the closed publisher's late refusal", func() bool { return b.Health().State == mq.HealthReady })
 }
 
-// TestHealthIsReadyOnceASoftFailedSubscriptionIsDeleted: a start position
-// EnsureSubscription could not commit is cleared when the subscription
-// works again, and a deleted subscription never does, so the health stayed
-// Degraded for good while everything else worked.
-func TestHealthIsReadyOnceASoftFailedSubscriptionIsDeleted(t *testing.T) {
+// TestHealthIsReadyOnceAFailedSubscriptionIsDeleted: a start position
+// EnsureSubscription could not commit stayed in the health until the
+// subscription worked, and a deleted subscription never does, so the health read
+// Degraded for good while everything else worked. The failure is returned now,
+// and neither it nor the deletion leaves anything in the health.
+func TestHealthIsReadyOnceAFailedSubscriptionIsDeleted(t *testing.T) {
 	topic, other := newTopic("health-delsub"), newTopic("health-delsub-other")
 	cl := cluster(t, 1, []string{topic, other})
 	c, b := openPair(t, cl)
 	publish(t, c, topic, &mq.Message{Body: []byte("one")})
-	var refused atomic.Bool
-	cl.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		r := req.(*kmsg.OffsetCommitRequest)
-		resp := r.ResponseKind().(*kmsg.OffsetCommitResponse)
-		resp.Version = r.Version
-		for _, rt := range r.Topics {
-			st := kmsg.NewOffsetCommitResponseTopic()
-			st.Topic = rt.Topic
-			for _, rp := range rt.Partitions {
-				sp := kmsg.NewOffsetCommitResponseTopicPartition()
-				sp.Partition = rp.Partition
-				sp.ErrorCode = kerr.UnknownServerError.Code
-				st.Partitions = append(st.Partitions, sp)
-			}
-			resp.Topics = append(resp.Topics, st)
-		}
-		refused.Store(true)
-		return resp, nil, true
-	})
-	admin, err := c.Admin()
-	if err != nil {
-		t.Fatalf("Admin: %v", err)
+	adm := adminFor(t, c)
+	refusal := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Topic: topic, Err: kerr.UnknownServerError})
+	err := adm.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: "g-health-delsub"})
+	if err == nil || mq.CodeOf(err) != mq.CodeUnknown || refusal.Hits() == 0 {
+		t.Fatalf("EnsureSubscription = %v (code %v, %d commits refused), want the refusal of its commit", err, mq.CodeOf(err), refusal.Hits())
 	}
-	if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: "g-health-delsub"}); err != nil {
-		t.Fatalf("EnsureSubscription: %v", err)
-	}
-	waitFor(t, 5*time.Second, "the refused start position in health", func() bool {
-		return refused.Load() && b.Health().State == mq.HealthDegraded
-	})
-	if err := admin.DeleteSubscription(t.Context(), topic, "g-health-delsub"); err != nil {
+	if err := adm.DeleteSubscription(t.Context(), topic, "g-health-delsub"); err != nil {
 		t.Fatalf("DeleteSubscription: %v", err)
 	}
 	cons := consumerFrom(t, c, other, "g-health-delsub-other", mq.StartEarliest())
 	publish(t, c, other, &mq.Message{Body: []byte("two")})
-	d := receiveOne(t, cons, 10*time.Second)
-	if err := d.Ack(); err != nil {
+	if err := receiveOne(t, cons, 10*time.Second).Ack(); err != nil {
 		t.Fatalf("Ack: %v", err)
 	}
-	waitFor(t, 5*time.Second, "Ready once the failed subscription was deleted", func() bool { return b.Health().State == mq.HealthReady })
+	if h := b.Health(); h.State != mq.HealthReady || b.DegradedTransitions() != 0 {
+		t.Errorf("Health once the failed subscription was deleted = %v (%v), %d Degraded transitions, want Ready and none", h.State, h.Err, b.DegradedTransitions())
+	}
 }
 
 // TestHealthStaysDegradedWhileEveryRecordIsUndecodable: a consumer whose

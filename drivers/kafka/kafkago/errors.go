@@ -63,8 +63,9 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(kgo.NetworkException, kgo.KafkaStorageError, kgo.LogDirNotFound), Code: mq.CodeUnavailable, Retryable: true},
 		{Match: driverkit.MatchIs(kgo.ThrottlingQuotaExceeded, kgo.GroupMaxSizeReached), Code: mq.CodeResourceExhausted, Retryable: true},
 		// A topic that exists, and that the client's metadata does not hold
-		// yet: asking again once it does succeeds.
-		{Match: driverkit.MatchIs(errTopicNotVisible), Code: mq.CodeUnavailable, Retryable: true},
+		// yet, and a partition whose log bounds the broker does not know yet:
+		// asking again once it does succeeds.
+		{Match: driverkit.MatchIs(errTopicNotVisible, errNoLogBounds), Code: mq.CodeUnavailable, Retryable: true},
 	}
 	shape := []driverkit.Rule{
 		{Match: driverkit.MatchIs(kgo.InvalidTopic, kgo.InvalidPartitionNumber, kgo.InvalidReplicationFactor, kgo.InvalidReplicaAssignment, kgo.InvalidConfiguration, kgo.InvalidGroupId, kgo.InvalidRequest, kgo.InvalidSessionTimeout, kgo.InvalidTimestamp), Code: mq.CodeInvalidArgument},
@@ -112,6 +113,11 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(kgo.UnknownTopicOrPartition, kgo.UnknownTopicID), Code: mq.CodeNotFound, Retryable: true},
 	}
 	admin := []driverkit.Rule{
+		// EnsureSubscription's refusals, matched before the broker's own
+		// answer, which each wraps.
+		{Match: driverkit.MatchIs(errLiveGroup, errOtherGroup), Code: mq.CodeConflict},
+		{Match: driverkit.MatchIs(errGroupBusy), Code: mq.CodeUnavailable, Retryable: true},
+		{Match: driverkit.MatchIs(errTopicUnknownToBroker), Code: mq.CodeNotFound, Retryable: true},
 		// GROUP_SUBSCRIBED_TO_TOPIC is DeleteSubscription's OffsetDelete
 		// refused while a live member of the group consumes the topic.
 		{Match: driverkit.MatchIs(kgo.TopicAlreadyExists, kgo.GroupSubscribedToTopic), Code: mq.CodeConflict},
@@ -121,8 +127,10 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		// IsSubscriptionNotFound reports it; it used to be CodeUnknown.
 		{Match: driverkit.MatchIs(kgo.GroupIdNotFound), Code: mq.CodeNotFound},
 		{Match: driverkit.MatchIs(kgo.NotController), Code: mq.CodeUnavailable, Retryable: true},
-		// Matched before the broker's own answer, which it wraps.
-		{Match: driverkit.MatchIs(errLiveGroup), Code: mq.CodeConflict},
+		// EnsureSubscription's commit: the group rebalanced for as long as the
+		// driver waited, or the broker's limits are too small for it.
+		{Match: driverkit.MatchIs(kgo.RebalanceInProgress), Code: mq.CodeUnavailable, Retryable: true},
+		{Match: driverkit.MatchIs(kgo.InvalidCommitOffsetSize, kgo.OffsetMetadataTooLarge), Code: mq.CodeInvalidArgument},
 	}
 	return &driverkit.ErrorMapper{
 		Driver: DriverName,
@@ -346,7 +354,16 @@ var (
 		"iqmq/kafkago: the topic exists but the client's metadata does not hold it yet, so it cannot be used yet")
 	errLiveGroup = errcode.New(errcode.Conflict,
 		"iqmq/kafkago: the subscription's start position was not saved: a consumer of this subscription name is connected, on this topic or another, and Kafka then takes no position from outside the group; "+
-			"use another subscription name for this topic, or call EnsureSubscription while no consumer of the name is connected")
+			"open a consumer of this topic (it saves its own start position), use another subscription name for the topic, or ensure the subscription while no consumer of the name is connected")
+	errGroupBusy = errcode.New(errcode.Unavailable,
+		"iqmq/kafkago: the subscription's start position was not saved: consumers of this subscription name are connected, and the call's time ran out before their group said whether one of them consumes this topic, which Kafka does not tell while a group rebalances; ask again")
+	errOtherGroup = errcode.New(errcode.Conflict,
+		"iqmq/kafkago: the subscription's start position was not saved: the group of this name is not a consumer group, but one of another type, such as a share group, which has no position to save; use another subscription name")
+	// Not a coded sentinel: those match by their code alone, so the rule for
+	// this one would take every other NotFound for retryable.
+	errTopicUnknownToBroker = errors.New(
+		"iqmq/kafkago: a broker does not know the topic, which the client's metadata held: it has yet to learn of a new topic, or the topic has been deleted; ask again",
+	)
 	errNoPosition = errcode.New(errcode.NotFound,
 		"iqmq/kafkago: the subscription has no position on the topic: no consumer of it has opened and EnsureSubscription has not made it")
 )

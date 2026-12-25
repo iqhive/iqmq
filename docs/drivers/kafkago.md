@@ -143,15 +143,64 @@ before it fails. It used to return nil having committed nothing, so
 everything published until the subscription's first consumer opened was
 skipped.
 
-`Admin.EnsureSubscription` commits from outside the group, so it cannot make a
-subscription while a consumer of the same name is connected on another topic.
-That is `CodeConflict` and not retryable, and nothing is committed: use another
-subscription name for the topic, or make the call while no consumer of the name
-is connected. A subscription that has a position on every partition is ensured
-whoever is connected, and one whose topic has gained partitions since is
-refused until its own consumer has them assigned or has gone. It used to return
-nil having committed nothing, so what was published before the subscription's
-first consumer opened was skipped.
+`Admin.EnsureSubscription` returns every failure to save the subscription's
+position, and reports none of them to the health. A coordinator that is loading,
+or a partition with no leader, is asked again until the call's bound ends, and
+is `CodeUnavailable` and retryable then. A broker that does not know the topic
+once the wait above has seen it is `ErrTopicNotFound` and retryable: it has yet
+to learn of a new topic, which a later call finds, or the topic has been
+deleted, which a call made once the client's metadata has dropped it
+(`Config.MetadataTTL`, 1 s by default) reports for good. An error does not mean
+that nothing was saved: each partition whose position could be committed has it,
+and a second call finishes the rest. The call used to return nil when the commit
+was refused or a position could not be read, and to report that to the health
+instead. A deployment that makes the call once went on without the position it
+had asked for, and what was published before the subscription's first consumer
+opened was skipped.
+
+The commit comes from outside the group, which Kafka refuses while a consumer of
+the same name is connected, on this topic or another. That is `CodeConflict` and
+not retryable, and nothing is committed. Open a consumer of the topic, which
+commits its own start position; or use another subscription name for the topic;
+or make the call while no consumer of the name is connected. A name that belongs
+to a group of another type, such as a share group or Kafka Connect's, is
+`CodeConflict` too, and needs another subscription name.
+
+A subscription that has a position on every partition is ensured whoever is
+connected. When its topic has gained partitions since, there are two cases:
+
+- **A connected consumer consumes the topic.** The call returns nil and commits
+  nothing, because the group's consumers take the new partitions up at its next
+  rebalance and commit their starts. A consumer that was open before the topic
+  grew starts a new partition at its beginning. One opened since starts it where
+  it was asked to, and the next rebalance is often that consumer's own arrival,
+  which can give it the partition: with `StartLatest` it then skips what the
+  partition already held. Open it with `StartEarliest` to read that. It moves no
+  partition that has a position.
+- **No consumer of the name is connected.** The call commits the end of each new
+  partition, as it does for a new subscription, so what a new partition already
+  held is skipped, by a consumer opened with `StartEarliest` too. To read it,
+  open that consumer without making the call first.
+
+For the first case the group must have a position on at least one of the topic's
+partitions. A topic that was deleted and made again has none until a consumer
+commits one. With no position, or when the connected consumers consume other
+topics alone, the call is the `CodeConflict` above.
+
+The driver asks the group's coordinator what the connected consumers consume.
+Kafka does not say while the group rebalances, so the driver asks again, and the
+call is `CodeUnavailable` and retryable when its bound ends first. That is
+common after a consumer has died without leaving its group: the next rebalance
+waits for it until its session ends, 45 s by default (`Config.SessionTimeout`),
+and the call's bound is 30 s. A partition with no leader can take up the bound
+as well.
+
+Some groups never say, and the call is then the `CodeConflict` above: one the
+client may not describe, and one with a consumer of Kafka's newer group protocol
+(`group.protocol=consumer`, KIP-848). Beside a consumer of the newer protocol,
+ensuring a grown topic succeeds once that consumer has committed a position on
+each new partition. Kafka refuses this driver's consumers in its group, so a
+topic the group has no position on needs another subscription name.
 
 ## Publish path & confirmation boundary
 
@@ -724,12 +773,6 @@ dial loop. So the events this driver reports are the ones it drives itself:
       partitions of those start positions to other consumers;
     - a topic that does not exist, from the open of its consumer, or from a
       generation that finds it gone, until a generation finds it there;
-    - a start position `EnsureSubscription` could not commit, until that
-      subscription works (its next clean `EnsureSubscription`, a consumer of
-      it opening with a clean start position, or a commit by any consumer of
-      it) or is deleted. A commit the same subscription name makes on another
-      topic clears nothing here. The refusal of a live group is its caller's
-      error and is not reported;
     - a refused record, until that publisher's next successful publication
       (a `PublishBatch` with one message accepted is one) or its `Close`; a
       refusal that arrives after the `Close`, which does not flush, clears

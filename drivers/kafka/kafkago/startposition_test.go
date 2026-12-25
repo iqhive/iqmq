@@ -343,31 +343,28 @@ func TestAStartSequenceBeyondTheOffsetRangeStartsAtTheEnd(t *testing.T) {
 // the group had, with health Ready, and the records between the two were never
 // delivered. The topic's other partition truly has no position, and still has
 // its start committed. The position is asked for once more before it is taken
-// as unread, so an error that passes leaves nothing to report.
+// as unread, so an error that passes leaves nothing to report. EnsureSubscription
+// returns one that stays, and a consumer has it in its health.
 func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
 	const sub = "g-position-unread"
-	ensure := func(t *testing.T, c *mq.Client, topic string) {
+	ensure := func(t *testing.T, c *mq.Client, topic string) error {
 		t.Helper()
-		admin, err := c.Admin()
-		if err != nil {
-			t.Fatalf("Admin: %v", err)
-		}
-		if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub}); err != nil {
-			t.Fatalf("EnsureSubscription: %v", err)
-		}
+		return adminFor(t, c).EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub})
 	}
 	for _, tc := range []struct {
 		name   string
-		open   func(t *testing.T, c *mq.Client, topic string)
+		open   func(t *testing.T, c *mq.Client, topic string) error
 		passes bool
+		fails  bool
 		health mq.HealthState
 	}{
-		{"EnsureSubscription", ensure, false, mq.HealthDegraded},
-		{"EnsureSubscription with an error that passes", ensure, true, mq.HealthReady},
-		{"a consumer", func(t *testing.T, c *mq.Client, topic string) {
+		{"EnsureSubscription", ensure, false, true, mq.HealthReady},
+		{"EnsureSubscription with an error that passes", ensure, true, false, mq.HealthReady},
+		{"a consumer", func(t *testing.T, c *mq.Client, topic string) error {
 			t.Helper()
 			consumerOn(t, c, topic, sub)
-		}, false, mq.HealthDegraded},
+			return nil
+		}, false, false, mq.HealthDegraded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			topic := newTopic("position-unread")
@@ -400,7 +397,9 @@ func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
 			// The member is held until the health has been read: it commits the
 			// other partition's start itself, which clears the failure.
 			release := holdAssignment(t, cl)
-			tc.open(t, c, topic)
+			if err := tc.open(t, c, topic); (err != nil) != tc.fails || mq.IsRetryable(err) {
+				t.Errorf("the open = %v (retryable %v), want a failure that no retry cures: %v", err, mq.IsRetryable(err), tc.fails)
+			}
 			opened.Store(true)
 			if unread.Load() == 0 {
 				t.Fatal("the open never met the injected error, so the test proves nothing")

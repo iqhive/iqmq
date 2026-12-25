@@ -66,22 +66,11 @@ type paths struct {
 	// failures numbers the failures, under healthMu, so that the reason the
 	// health reports is the latest failure of a path still failing.
 	failures uint64
-	// subPaths are EnsureSubscription's start-position paths, one for each
-	// subscription whose start position is failing
-	// ([Backend.subscriptionFailed]), under healthMu.
-	subPaths map[subscription]*healthPath
 }
 
-// subscription is one subscription: a consumer group, and the Kafka topic its
-// position is on. A group spans topics, so its name alone names every
-// subscription that shares it, and a failure kept by the name was cleared by a
-// commit on another topic.
-type subscription struct{ topic, group string }
-
 // healthPath is one background path: a sink's unconfirmed publications, a
-// source's generations, its commits, its decoding or its topic, a partition
-// reader's fetches, or one subscription's start position as EnsureSubscription
-// left it.
+// source's generations, its commits, its decoding or its topic, or a partition
+// reader's fetches.
 type healthPath struct {
 	// failing is set while the path's latest outcome is a failure. It is
 	// written under healthMu, and read without it, so that a success on a
@@ -149,48 +138,6 @@ func (b *Backend) opened() {
 	defer b.healthMu.Unlock()
 	if len(b.failingPaths) == 0 {
 		b.health.Ready()
-	}
-}
-
-// subscriptionFailed makes p, the path an EnsureSubscription run reported
-// sub's start position on, the subscription's path when the run failed, in
-// place of an earlier run's. It is one per subscription, so that what clears
-// it is that subscription working ([Backend.subscriptionWorks]).
-//
-// A run reports on a path of its own and leaves nothing behind when it is
-// clean: a path made for every subscription name ensured, and kept until the
-// subscription was deleted, grew the map for the life of a backend that
-// ensures generated names.
-func (b *Backend) subscriptionFailed(sub subscription, p *healthPath) {
-	if !p.failing.Load() {
-		return
-	}
-	b.healthMu.Lock()
-	if b.subPaths == nil {
-		b.subPaths = map[subscription]*healthPath{}
-	}
-	old := b.subPaths[sub]
-	b.subPaths[sub] = p
-	b.healthMu.Unlock()
-	if old != nil {
-		b.recovered(old)
-	}
-}
-
-// subscriptionWorks clears and forgets an EnsureSubscription failure of
-// sub's start position, if one is outstanding: the subscription works,
-// because a consumer of it has committed, or its start position has been
-// resolved cleanly since by EnsureSubscription or a consumer opening
-// ([Backend.ensureGroupPosition]), or it has been deleted, after which
-// nothing could clear it the other ways and its start position is nobody's
-// concern.
-func (b *Backend) subscriptionWorks(sub subscription) {
-	b.healthMu.Lock()
-	p := b.subPaths[sub]
-	delete(b.subPaths, sub)
-	b.healthMu.Unlock()
-	if p != nil {
-		b.recovered(p)
 	}
 }
 

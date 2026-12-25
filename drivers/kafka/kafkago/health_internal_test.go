@@ -139,14 +139,12 @@ func TestAQuietRoundClearsNoDecodeFailureThatLandedDuringIt(t *testing.T) {
 	})
 }
 
-// TestEnsureSubscriptionKeepsAPathOnlyWhileTheSubscriptionFails:
-// EnsureSubscription made a health path for every subscription name it
-// ensured, clean runs and runs on a topic that does not exist included, and
-// only DeleteSubscription forgot one, so a long-lived backend that ensures
-// generated names grew the map for its whole life. A subscription's path is
-// kept only while its start position is failing, and forgotten once the
-// subscription works.
-func TestEnsureSubscriptionKeepsAPathOnlyWhileTheSubscriptionFails(t *testing.T) {
+// TestEnsureSubscriptionKeepsNoHealthPath: EnsureSubscription made a health
+// path for every subscription name it ensured, and only DeleteSubscription
+// forgot one, so a long-lived backend that ensures generated names grew the map
+// for its whole life. Its failures are returned and not reported, so the health
+// has nothing of it to keep, whether it succeeds or fails.
+func TestEnsureSubscriptionKeepsNoHealthPath(t *testing.T) {
 	t.Parallel()
 	const topic = "subpaths"
 	c, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
@@ -163,10 +161,14 @@ func TestEnsureSubscriptionKeepsAPathOnlyWhileTheSubscriptionFails(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	kept := func() int {
+	clean := func(after string) {
+		t.Helper()
 		b.healthMu.Lock()
-		defer b.healthMu.Unlock()
-		return len(b.subPaths)
+		kept, failures := len(b.failingPaths), b.failures
+		b.healthMu.Unlock()
+		if h := b.Health(); h.State != mq.HealthReady || kept != 0 || failures != 0 {
+			t.Errorf("after %s: Health = %v (%v), %d failing paths kept, %d failures reported, want Ready, none and none", after, h.State, h.Err, kept, failures)
+		}
 	}
 	const n = 200
 	for i := range n {
@@ -174,54 +176,22 @@ func TestEnsureSubscriptionKeepsAPathOnlyWhileTheSubscriptionFails(t *testing.T)
 			t.Fatalf("EnsureSubscription %d: %v", i, err)
 		}
 	}
-	// A topic that does not exist is refused, and keeps no path either.
+	clean(strconv.Itoa(n) + " subscriptions ensured")
 	if err := adm.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "no-such-topic", Name: "tenant-missing"}); !errors.Is(err, mq.ErrTopicNotFound) {
 		t.Fatalf("EnsureSubscription on a topic that does not exist = %v, want ErrTopicNotFound", err)
 	}
-	if h := b.Health(); h.State != mq.HealthReady {
-		t.Fatalf("Health = %v (%v), want Ready: every run was clean", h.State, h.Err)
-	}
-	if k := kept(); k != 0 {
-		t.Errorf("after %d EnsureSubscription calls with distinct names, clean or refused, %d subscription paths are kept, want 0", n+1, k)
-	}
+	clean("one on a topic that does not exist")
 
-	// The next start-position commit is refused, and only that one.
-	c.ControlKey(int16(kmsg.OffsetCommit), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		r := req.(*kmsg.OffsetCommitRequest)
-		resp := r.ResponseKind().(*kmsg.OffsetCommitResponse)
-		resp.Version = r.Version
-		for _, rt := range r.Topics {
-			st := kmsg.NewOffsetCommitResponseTopic()
-			st.Topic = rt.Topic
-			for _, rp := range rt.Partitions {
-				sp := kmsg.NewOffsetCommitResponseTopicPartition()
-				sp.Partition = rp.Partition
-				sp.ErrorCode = kerr.UnknownServerError.Code
-				st.Partitions = append(st.Partitions, sp)
-			}
-			resp.Topics = append(resp.Topics, st)
-		}
-		return resp, nil, true
-	})
+	refusal := c.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetCommit}, Topic: topic, Err: kerr.UnknownServerError})
 	spec := mq.SubscriptionSpec{Topic: topic, Name: "tenant-refused"}
-	if err := adm.EnsureSubscription(t.Context(), spec); err != nil {
-		t.Fatalf("EnsureSubscription with its commit refused: %v", err)
+	if err := adm.EnsureSubscription(t.Context(), spec); err == nil || mq.CodeOf(err) != mq.CodeUnknown || refusal.Hits() == 0 {
+		t.Fatalf("EnsureSubscription = %v (code %v, %d commits refused), want the refusal of its commit", err, mq.CodeOf(err), refusal.Hits())
 	}
-	if h := b.Health(); h.State != mq.HealthDegraded {
-		t.Fatalf("Health after a refused start position = %v, want Degraded", h.State)
-	}
-	if k := kept(); k != 1 {
-		t.Errorf("%d subscription paths are kept while one subscription fails, want 1", k)
-	}
+	clean("one whose commit was refused")
 	if err := adm.EnsureSubscription(t.Context(), spec); err != nil {
 		t.Fatalf("EnsureSubscription again: %v", err)
 	}
-	if h := b.Health(); h.State != mq.HealthReady {
-		t.Errorf("Health after the subscription's next clean run = %v (%v), want Ready", h.State, h.Err)
-	}
-	if k := kept(); k != 0 {
-		t.Errorf("%d subscription paths are kept once the failing subscription works, want 0", k)
-	}
+	clean("its next run")
 }
 
 // TestAQuietCommitRoundLeavesAnUnsavedStartInHealth: a commit round with

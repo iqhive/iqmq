@@ -3,6 +3,7 @@ package kafkago
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"iter"
@@ -15,6 +16,7 @@ import (
 
 	kgo "github.com/segmentio/kafka-go"
 	"github.com/segmentio/kafka-go/protocol"
+	"github.com/segmentio/kafka-go/protocol/describegroups"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
@@ -170,11 +172,35 @@ func (a *admin) ListTopics(ctx context.Context) iter.Seq2[string, error] {
 // to return nil having committed nothing, so everything published until the
 // subscription's first consumer opened was skipped.
 //
-// A run whose commit a live group refuses did the same, and one consumer of
-// the same name on another topic makes the group live. It is CodeConflict and
-// not retryable: nothing was committed, and nothing will be while that consumer
-// is connected ([errLiveGroup] says what to do instead). A subscription that
-// has its positions already is ensured whoever is connected.
+// Every other failure to save the start is returned as well. It used to be
+// reported to the health and answered nil, and the caller went on without the
+// position it had asked for. An error does not mean that nothing was saved:
+// each partition whose start could be resolved and committed has its position,
+// and a second call finishes the job.
+//
+// A broker that does not know the topic once the wait has seen it is
+// ErrTopicNotFound too, but retryable. It says the same of a topic it has yet to
+// learn of, which a later call finds, as of one deleted meanwhile, which a call
+// made once the client's metadata has dropped it does not see within its wait.
+//
+// A live group takes a position from its members alone, and one consumer of the
+// same name on another topic makes the group live. That is CodeConflict and not
+// retryable ([errLiveGroup] says what to do). A subscription that exists is
+// ensured all the same: one with a position on every partition, whoever is
+// connected, and one whose topic has gained partitions since, while a consumer
+// of the topic is connected. The group's consumers take the new partitions up at
+// its next rebalance, and commit their starts. A group does not say what its
+// consumers consume while it rebalances, and a rebalance waits for a consumer
+// that has died until that one's session ends, which can take longer than the
+// driver's bound. A call whose time is up before the group has said is
+// Unavailable and retryable ([errGroupBusy]).
+//
+// That rebalance is often the one the caller's own consumer causes when it
+// opens next, and the group can give it the new partition. It starts the
+// partition where it was asked to: under StartLatest it skips what the partition
+// already held, and under StartEarliest it reads it all. The same nil needs a
+// position on another partition of the topic: with none, the subscription does
+// not exist yet.
 func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec) error {
 	name, err := Topic(a.b.cfg.TopicPrefix, spec.Topic)
 	if err != nil {
@@ -193,30 +219,45 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 		}
 		return a.fail(spec.Topic, err)
 	}
-	path := &healthPath{}
-	start, err := a.b.ensureGroupPosition(rctx, path, name, spec.Name, mq.StartLatest())
+	start, err := a.b.ensureGroupPosition(rctx, name, spec.Name, mq.StartLatest())
 	if errors.Is(start.refused, kgo.UnknownMemberId) {
-		// Looked at again: a consumer that opened meanwhile, in another
-		// process that is starting as well, committed the positions before it
-		// joined.
-		start, err = a.b.ensureGroupPosition(rctx, path, name, spec.Name, mq.StartLatest())
+		consumed, foreign := a.b.consumed(rctx, spec.Name, name)
+		unsaid := ended(rctx)
+		if !unsaid {
+			// Looked at again: a consumer that opened meanwhile, in another
+			// process that is starting as well, has given the group its
+			// positions, or the group's last member has left.
+			start, err = a.b.ensureGroupPosition(rctx, name, spec.Name, mq.StartLatest())
+		}
+		if errors.Is(start.refused, kgo.UnknownMemberId) {
+			switch exists := len(start.positions) > 0; {
+			case foreign:
+				start.refused = fmt.Errorf("%w: %w", errOtherGroup, start.refused)
+			case exists && consumed:
+				start.refused = nil
+			case exists && unsaid:
+				start.refused = fmt.Errorf("%w: %w", errGroupBusy, cmp.Or(start.unread, start.unresolved, start.refused))
+			default:
+				start.refused = fmt.Errorf("%w: %w", errLiveGroup, start.refused)
+			}
+		}
 	}
-	var refusal error
+	err = cmp.Or(err, start.failure())
+	if err == nil && start.held == 0 {
+		err = kgo.UnknownTopicOrPartition // the metadata has dropped the topic since the wait
+	}
 	switch {
-	case err == nil && start.held <= 0: // the metadata has dropped the topic since the wait
-		refusal = a.fail(spec.Topic, cmp.Or(start.refused, error(kgo.UnknownTopicOrPartition)))
-	case errors.Is(start.refused, kgo.UnknownMemberId):
-		refusal = a.failSub(spec.Topic, spec.Name, fmt.Errorf("%w: %w", errLiveGroup, start.refused))
-	case start.refused != nil:
-		a.b.failed(path, a.b.errs.Map(mq.OpOpen, spec.Topic, spec.Name, start.refused))
+	case err == nil:
+		return nil
+	case ended(ctx):
+		// Whatever it was waiting for, the caller's own context ended first.
+		err = cmp.Or(ctx.Err(), context.DeadlineExceeded)
+	case errors.Is(err, kgo.GroupIdNotFound):
+		err = fmt.Errorf("%w: %w", errOtherGroup, err)
+	case errors.Is(err, kgo.UnknownTopicOrPartition):
+		err = fmt.Errorf("%w: %w", errTopicUnknownToBroker, err)
 	}
-	if refusal != nil {
-		// The caller is told, so the health is not.
-		a.b.recovered(path)
-		return refusal
-	}
-	a.b.subscriptionFailed(subscription{topic: name, group: spec.Name}, path)
-	return err
+	return a.b.startFailed(mq.OpAdmin, spec.Topic, spec.Name, err)
 }
 
 // DeleteSubscription removes a subscription.
@@ -249,11 +290,7 @@ func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error
 		return a.failSub(topic, sub, err)
 	}
 	if positionedElsewhere(positions, name) {
-		if err := a.deleteTopicOffsets(rctx, topic, sub, name, positions[name]); err != nil {
-			return err
-		}
-		a.b.subscriptionWorks(subscription{topic: name, group: sub}) // deleted: its start position is nobody's concern
-		return nil
+		return a.deleteTopicOffsets(rctx, topic, sub, name, positions[name])
 	}
 	resp, err := a.b.cl.DeleteGroups(rctx, &kgo.DeleteGroupsRequest{GroupIDs: []string{sub}})
 	if err != nil {
@@ -262,7 +299,6 @@ func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error
 	if gerr := resp.Errors[sub]; gerr != nil && !errors.Is(gerr, kgo.GroupIdNotFound) {
 		return a.failSub(topic, sub, gerr)
 	}
-	a.b.subscriptionWorks(subscription{topic: name, group: sub}) // deleted: its start position is nobody's concern
 	return nil
 }
 
@@ -530,6 +566,16 @@ func (a *admin) fail(topic string, err error) error {
 // failSub maps an administrative failure that names a subscription.
 func (a *admin) failSub(topic, sub string, err error) error {
 	return a.b.errs.Map(mq.OpAdmin, topic, sub, err)
+}
+
+// startFailed maps why the start position of a subscription was not saved. A
+// topic that does not exist is named without the subscription, which is not
+// what is missing ([github.com/iqhive/iqmq.IsTopicNotFound]).
+func (b *Backend) startFailed(op, topic, sub string, err error) error {
+	if errors.Is(err, kgo.UnknownTopicOrPartition) {
+		sub = ""
+	}
+	return b.errs.Map(op, topic, sub, err)
 }
 
 // logBound is one partition's log range, or err, why the broker would not
@@ -832,20 +878,119 @@ func (b *Backend) commitForGroup(ctx context.Context, group, name string, commit
 	return err
 }
 
+// consumed reports whether a connected member of the group consumes the topic,
+// or whether the group is foreign: one of another type, such as Kafka
+// Connect's, which no consumer can join.
+//
+// The coordinator always tells the group's type, and what the members consume
+// only while the group is stable: during a rebalance it lists them without
+// their topics. So a group of consumers that is neither stable nor gone is asked
+// about again, until ctx ends, and so is a group whose coordinator could not
+// answer yet. It reports neither when nobody can say: ctx ended first, the
+// coordinator refuses the question, or the group is one of the newer consumer
+// protocol (KIP-848), which it describes to this client as a dead one.
+func (b *Backend) consumed(ctx context.Context, group, name string) (consumed, foreign bool) {
+	const backoff = 100 * time.Millisecond
+	for {
+		g, err := retryCoordinator(ctx, func() (describegroups.ResponseGroup, error) { return b.describeGroup(ctx, group) })
+		switch {
+		case err != nil:
+			if !readAgain(err) {
+				return false, false
+			}
+		case g.GroupState == "Empty", g.GroupState == "Dead":
+			return false, false
+		case g.ProtocolType != "consumer":
+			return false, true
+		case g.GroupState == "Stable":
+			return slices.ContainsFunc(g.Members, func(m describegroups.ResponseGroupMember) bool {
+				return subscribes(m.MemberMetadata, name)
+			}), false
+		}
+		select {
+		case <-ctx.Done():
+			return false, false
+		case <-time.After(backoff):
+		}
+	}
+}
+
+// subscribes reports whether the consumer that joined its group with this
+// metadata consumes the topic, and is false when the metadata cannot be read.
+//
+// Every version of the metadata begins with version 0's: the version (int16),
+// how many topics there are (int32), and for each its length (int16) and its
+// name, all big endian.
+//
+// The metadata is whatever bytes the member sent, and the coordinator checks
+// none of them. So it is read here by hand, with every length checked against
+// the bytes that are left. kafka-go's own decoder makes room for as many topics
+// as the bytes say there are before it reads the first: JSON text asked it for
+// 28 GB, and the process that had called EnsureSubscription died.
+func subscribes(metadata []byte, topic string) bool {
+	if len(metadata) < 6 {
+		return false
+	}
+	left, rest := int32(binary.BigEndian.Uint32(metadata[2:])), metadata[6:]
+	found := false
+	for ; left > 0; left-- {
+		if len(rest) < 2 {
+			return false
+		}
+		size := int(int16(binary.BigEndian.Uint16(rest)))
+		rest = rest[2:]
+		if size < 0 || size > len(rest) {
+			return false
+		}
+		found = found || string(rest[:size]) == topic
+		rest = rest[size:]
+	}
+	return found
+}
+
+// describeGroup is the coordinator's description of one group.
+//
+// [kgo.Client.DescribeGroups] cannot give it: it reads each member's metadata
+// as version 0 or 1, and fails on the versions 2 and 3 that the Java client and
+// franz-go send, so one such member hid the whole group.
+func (b *Backend) describeGroup(ctx context.Context, group string) (describegroups.ResponseGroup, error) {
+	m, err := b.roundTrip(ctx, &describegroups.Request{Groups: []string{group}})
+	if err != nil {
+		return describegroups.ResponseGroup{}, err
+	}
+	resp, ok := m.(*describegroups.Response)
+	if !ok || len(resp.Groups) == 0 {
+		return describegroups.ResponseGroup{}, kgo.Unknown
+	}
+	g := resp.Groups[0] // the one group asked for
+	if g.ErrorCode != 0 {
+		return g, kgo.Error(g.ErrorCode)
+	}
+	return g, nil
+}
+
 // groupStart is what [Backend.ensureGroupPosition] found of a subscription's
-// start position.
+// start position, and what kept it from being saved.
 type groupStart struct {
 	// held is how many partitions the topic has: none when it does not exist,
 	// and -1 when nobody could say whether it does.
 	held int
+	// positions are those the group has on them already.
+	positions []kgo.OffsetCommit
 	// offsets is the position resolved for each partition the group was not
 	// found to have one on, whether or not it has been committed.
 	offsets []kgo.OffsetCommit
-	// refused is why the group's coordinator did not take the commit of
-	// them, or why nobody could say whether the topic exists, and nil when
-	// the commit landed or there was nothing to commit.
-	refused error
+	// refused is why the group's coordinator did not take the commit of a
+	// start, unread is why a position the group may have could not be read, and
+	// unresolved is why a start could not be, or why nobody could say whether
+	// the topic exists. Each is the first failure of its kind, unmapped, and
+	// nil when there was none.
+	refused, unread, unresolved error
 }
+
+// failure is why not every partition of the topic has a position, and nil when
+// each has one or the topic does not exist.
+func (s groupStart) failure() error { return cmp.Or(s.refused, s.unread, s.unresolved) }
 
 // ensureGroupPosition commits the resolved start position for every partition
 // of the topic that the group has no committed offset for.
@@ -863,12 +1008,16 @@ type groupStart struct {
 // group configuration at all and this commit is the only place it can be
 // honoured.
 //
-// A commit the coordinator refuses is handed back with the positions, and is
-// the caller's to judge. Committing on behalf of a group is only possible
-// while the group has no live member, so EnsureSubscription, which has none to
-// commit with, is refused, and a consumer that opens commits its start itself
-// once it is a member ([source.owed]). A cluster whose ACLs forbid the commit
-// still works, with the failure in health.
+// What kept a position from being saved is handed back with the positions, and
+// is the caller's to judge: EnsureSubscription returns it, and a consumer opens
+// all the same, with the failure in health. Committing on behalf of a group is
+// only possible while the group has no live member, so EnsureSubscription, which
+// has none to commit with, is refused, and a consumer that opens commits its
+// start itself once it is a member ([source.owed]).
+//
+// Each start is committed as soon as it is resolved. A partition with no leader
+// takes up all the time there is, and the commit of the others used to come
+// after it, on a context that had ended, so none of them was saved.
 //
 // The positions it returns are those it RESOLVED for the partitions the group
 // had no committed offset for, whether or not the commit landed, and the
@@ -888,16 +1037,16 @@ type groupStart struct {
 // already has, and the source applies a kept position only to a partition
 // that turns out to have none. An answer with an error for one partition says
 // the same of that partition alone. A partition whose start could not be read
-// is reported on path, and starts at the group's StartOffset when its reader
-// starts (see [Backend.startOffsets] for what is asked again first).
+// starts at the group's StartOffset when its reader starts (see
+// [Backend.startOffsets] for what is asked again first).
 //
 // A topic that does not exist has nothing to resolve a start against. It is not
 // waited for, so that its consumer opens at once. One that a broker has and the
 // client's metadata does not hold yet is ([Backend.findTopic]).
-func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, name, group string, start mq.StartPosition) (groupStart, error) {
+func (b *Backend) ensureGroupPosition(ctx context.Context, name, group string, start mq.StartPosition) (groupStart, error) {
 	parts, err := b.partitionsOf(ctx, name)
 	if err != nil {
-		return groupStart{}, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, err)
+		return groupStart{}, err
 	}
 	if len(parts) == 0 {
 		parts, err = b.findTopic(ctx, name)
@@ -905,7 +1054,7 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 		case errors.Is(err, kgo.UnknownTopicOrPartition):
 			return groupStart{}, nil
 		case err != nil:
-			return groupStart{held: -1, refused: err}, nil
+			return groupStart{held: -1, unresolved: err}, nil
 		}
 	}
 	// One read of every partition's start comes first, asked once and
@@ -923,56 +1072,35 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 			committed = again
 		}
 	}
-	// unread is why a partition's committed position could not be read, and
-	// none are the partitions the group was found to have no position on.
-	var unread error
+	found := groupStart{held: len(parts)}
 	answered := err == nil || errors.Is(err, kgo.GroupIdNotFound)
 	if !answered {
-		unread, committed = err, nil
+		found.unread, committed = err, nil
 	}
+	// none are the partitions the group was found to have no position on, and
+	// want are those and the ones whose position could not be read.
 	want := make([]int, 0, len(parts))
 	none := make(map[int]bool, len(parts))
 	for _, p := range parts {
 		pos, has := committed[p]
 		switch {
 		case pos.err != nil:
-			unread = cmp.Or(unread, pos.err)
+			found.unread = cmp.Or(found.unread, pos.err)
 		case has && pos.at >= 0:
+			found.positions = append(found.positions, kgo.OffsetCommit{Partition: p, Offset: pos.at})
 			continue
 		case answered:
 			none[p] = true
 		}
 		want = append(want, p)
 	}
-	if len(want) == 0 {
-		b.recovered(path)
-		b.subscriptionWorks(subscription{topic: name, group: group})
-		return groupStart{held: len(parts)}, nil
-	}
-	starts, rerr := b.startOffsets(ctx, name, want, start, early)
-	if unread != nil {
-		b.failed(path, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), group, unread))
-	}
-	if rerr != nil {
-		b.failed(path, rerr)
-	}
-	commits := make([]kgo.OffsetCommit, 0, len(none))
-	for _, c := range starts {
-		if none[c.Partition] {
-			commits = append(commits, c)
+	found.unresolved = b.startOffsets(ctx, name, want, start, early, func(starts []kgo.OffsetCommit) {
+		found.offsets = append(found.offsets, starts...)
+		commits := slices.DeleteFunc(slices.Clone(starts), func(c kgo.OffsetCommit) bool { return !none[c.Partition] })
+		if len(commits) > 0 {
+			found.refused = cmp.Or(found.refused, b.commitForGroup(ctx, group, name, commits))
 		}
-	}
-	found := groupStart{held: len(parts), offsets: starts}
-	if len(commits) == 0 {
-		return found, nil
-	}
-	if found.refused = b.commitForGroup(ctx, group, name, commits); found.refused != nil {
-		return found, nil
-	}
-	if rerr == nil && unread == nil {
-		b.recovered(path)
-		b.subscriptionWorks(subscription{topic: name, group: group})
-	}
+	})
 	return found, nil
 }
 
@@ -987,45 +1115,52 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, path *healthPath, nam
 // what makes StartAtSequence and StartAt mean something on a topic that is
 // empty or has been compacted.
 //
-// What it returns is every partition it resolved, and the failure that left
-// the rest unresolved: one partition the broker would not give bounds for
-// used to leave every partition unresolved, and for a start by time a failed
-// lookup resolved to the end of the log. A partition early already holds is
-// taken from it, and the rest are read. A read that failed in a way asking
-// again can cure ([readAgain]) is asked again for the partitions still
-// unresolved, every 100 ms until ctx ends: right after a topic is created, or
-// while a partition elects a new leader, the broker answers
-// LEADER_NOT_AVAILABLE or OFFSET_NOT_AVAILABLE for a moment, and a consumer
-// opened then started at its assignment instead.
-func (b *Backend) startOffsets(ctx context.Context, name string, parts []int, start mq.StartPosition, early []kgo.OffsetCommit) ([]kgo.OffsetCommit, error) {
+// It hands resolved the partitions it resolves, those of each read as soon as
+// they are read, and returns the failure that left the rest unresolved: one
+// partition the broker would not give bounds for used to leave every partition
+// unresolved, and for a start by time a failed lookup resolved to the end of
+// the log. A partition early already holds is taken from it, and the rest are
+// read. A read that failed in a way asking again can cure ([readAgain]) is
+// asked again for the partitions still unresolved, every 100 ms until ctx ends:
+// right after a topic is created, or while a partition elects a new leader, the
+// broker answers LEADER_NOT_AVAILABLE or OFFSET_NOT_AVAILABLE for a moment, and
+// a consumer opened then started at its assignment instead.
+func (b *Backend) startOffsets(ctx context.Context, name string, parts []int, start mq.StartPosition, early []kgo.OffsetCommit, resolved func([]kgo.OffsetCommit)) error {
 	const backoff = 100 * time.Millisecond
-	out := make([]kgo.OffsetCommit, 0, len(parts))
-	unread := make([]int, 0, len(parts))
+	got := make([]kgo.OffsetCommit, 0, len(parts))
+	left := make([]int, 0, len(parts))
 	for _, p := range parts {
 		if i := slices.IndexFunc(early, func(c kgo.OffsetCommit) bool { return c.Partition == p }); i >= 0 {
-			out = append(out, early[i])
+			got = append(got, early[i])
 			continue
 		}
-		unread = append(unread, p)
+		left = append(left, p)
 	}
-	parts = unread
-	for len(parts) > 0 {
-		got, left, err := b.readStartOffsets(ctx, name, parts, start)
-		out = append(out, got...)
-		if err == nil {
-			return out, nil
+	if len(got) > 0 {
+		resolved(got)
+	}
+	var last error
+	for len(left) > 0 {
+		var err error
+		if got, left, err = b.readStartOffsets(ctx, name, left, start); len(got) > 0 {
+			resolved(got)
 		}
-		if !readAgain(err) {
-			return out, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), "", err)
+		switch {
+		case err == nil:
+			return nil
+		case ended(ctx):
+			return cmp.Or(last, err)
+		case !readAgain(err):
+			return err
 		}
+		last = err
 		select {
 		case <-ctx.Done():
-			return out, b.errs.Map(mq.OpOpen, TopicOf(b.cfg.TopicPrefix, name), "", err)
+			return err
 		case <-time.After(backoff):
 		}
-		parts = left
 	}
-	return out, nil
+	return nil
 }
 
 // readStartOffsets is one read of the start position of parts. It returns the
@@ -1148,24 +1283,36 @@ func clamp(at, lo, hi int64) int64 {
 // is what made the franz-go driver envelope scenario flake under a
 // full suite's load while passing on its own.
 //
-// The bound is the context's, so a caller's own deadline ends it.
+// The bound is the context's, so a caller's own deadline ends it. What the
+// coordinator last answered is returned then, and not that the time was up.
 func retryCoordinator[T any](ctx context.Context, fn func() (T, error)) (T, error) {
 	const backoff = 100 * time.Millisecond
-	var (
-		resp T
-		err  error
-	)
+	var last error
 	for {
-		resp, err = fn()
-		if err == nil || !coordinatorNotReady(err) {
+		resp, err := fn()
+		switch {
+		case err == nil:
+			return resp, nil
+		case ended(ctx):
+			return resp, cmp.Or(last, err)
+		case !coordinatorNotReady(err):
 			return resp, err
 		}
+		last = err
 		select {
 		case <-ctx.Done():
 			return resp, err
 		case <-time.After(backoff):
 		}
 	}
+}
+
+// ended reports whether ctx is over: it has ended, or its deadline has passed
+// and it is about to. The transport gives its connections ctx's deadline as
+// well, and a request can be told of it first.
+func ended(ctx context.Context) bool {
+	deadline, bounded := ctx.Deadline()
+	return ctx.Err() != nil || bounded && !time.Now().Before(deadline)
 }
 
 // coordinatorNotReady reports whether err is the group coordinator saying "not

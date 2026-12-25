@@ -238,11 +238,11 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	// their context ends, so under the caller's own context with no deadline
 	// they could hold the open for ever.
 	rctx, release := b.bound(ctx)
-	start, err := b.ensureGroupPosition(rctx, &s.commitPath, topic, cfg.Subscription, cfg.Start.Resolve())
+	start, err := b.ensureGroupPosition(rctx, topic, cfg.Subscription, cfg.Start.Resolve())
 	release()
 	if err != nil {
 		s.cancel()
-		return nil, err
+		return nil, b.startFailed(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
 	s.held, s.startAt = start.held, make(map[int]int64, len(start.offsets))
 	for _, c := range start.offsets {
@@ -251,8 +251,8 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	if start.held == 0 {
 		s.topicMissing()
 	}
-	if start.refused != nil {
-		b.failed(&s.commitPath, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, start.refused))
+	if err := start.failure(); err != nil {
+		b.failed(&s.commitPath, b.startFailed(mq.OpOpen, cfg.Topic, cfg.Subscription, err))
 	}
 	gcfg := kgo.ConsumerGroupConfig{
 		ID:                cfg.Subscription,
@@ -1015,7 +1015,6 @@ func (s *source) commit(gen *kgo.Generation, offsets map[string]map[int]int64) e
 	if !owing {
 		s.b.recovered(&s.commitPath)
 	}
-	s.b.subscriptionWorks(subscription{topic: s.topic, group: s.groupID})
 	return nil
 }
 

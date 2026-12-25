@@ -359,10 +359,18 @@ func TestEnsureSubscriptionOnALiveGroupIsRefused(t *testing.T) {
 		t.Fatalf("EnsureSubscription while a consumer of the name is connected = %v (code %v, retryable %v), want CodeConflict, not retryable",
 			err, mq.CodeOf(err), mq.IsRetryable(err))
 	}
-	for _, remedy := range []string{"another subscription name", "while no consumer of the name is connected"} {
-		if !strings.Contains(err.Error(), remedy) {
-			t.Errorf("the refusal %q does not name the remedy %q", err, remedy)
+	// The first is the one that always works. The text names no Go method,
+	// because `iqmq topology apply` prints it.
+	after := 0
+	for _, remedy := range []string{"open a consumer of this topic", "another subscription name", "while no consumer of the name is connected"} {
+		at := strings.Index(err.Error(), remedy)
+		if at < after {
+			t.Errorf("the refusal %q does not name the remedy %q, or not in its turn", err, remedy)
 		}
+		after = at
+	}
+	if strings.Contains(err.Error(), "EnsureSubscription") {
+		t.Errorf("the refusal %q names a Go method", err)
 	}
 	if h := b.Health(); h.State != mq.HealthReady || b.DegradedTransitions() != 0 {
 		t.Errorf("Health after a refusal its caller was told of = %v (%v), %d Degraded transitions, want Ready and none", h.State, h.Err, b.DegradedTransitions())

@@ -26,21 +26,11 @@ const abortMarker = 0
 // committed. Everything else matches Client.Fetch: the same transport, the
 // same address, the same wait bounded by half the client timeout.
 func (s *source) fetchPartition(ctx context.Context, partition int, off int64) (*kgo.FetchResponse, []fetchapi.ResponseTransaction, error) {
-	cl := s.b.cl
 	wait := s.b.cfg.FetchMaxWait
-	if half := halfBudget(ctx, cl.Timeout); half > 0 && half < wait {
+	if half := halfBudget(ctx, s.b.cl.Timeout); half > 0 && half < wait {
 		wait = half
 	}
-	if cl.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, cl.Timeout)
-		defer cancel()
-	}
-	tr := cl.Transport
-	if tr == nil {
-		tr = kgo.DefaultTransport
-	}
-	m, err := tr.RoundTrip(ctx, cl.Addr, &fetchapi.Request{
+	m, err := s.b.roundTrip(ctx, &fetchapi.Request{
 		ReplicaID:      -1,
 		MaxWaitTime:    int32(wait / time.Millisecond),
 		MinBytes:       int32(s.b.cfg.FetchMinBytes),
@@ -86,6 +76,21 @@ func (s *source) fetchPartition(ctx context.Context, partition int, off int64) (
 		resp.Error = kgo.Error(res.ErrorCode)
 	}
 	return resp, p.AbortedTransactions, nil
+}
+
+// roundTrip sends one request as [kgo.Client] sends its own, for a caller that
+// needs more of the answer than the Client's method gives.
+func (b *Backend) roundTrip(ctx context.Context, req kgo.Request) (kgo.Response, error) {
+	if b.cl.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, b.cl.Timeout)
+		defer cancel()
+	}
+	tr := b.cl.Transport
+	if tr == nil {
+		tr = kgo.DefaultTransport
+	}
+	return tr.RoundTrip(ctx, b.cl.Addr, req)
 }
 
 // halfBudget is the server-side wait kafka-go's Client allows a request: half
