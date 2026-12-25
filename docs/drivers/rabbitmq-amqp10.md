@@ -198,7 +198,7 @@ Up to v1.1.6 the driver issued it with its next fetch only, so a handler that fa
 after the timeout could leave a waiting consumer without another message.
 
 **A program that takes a few messages and exits needs a small `Prefetch`, such as
-the number it takes.** For `iqmq sub --max 1` that is `--prefetch 1`. RabbitMQ
+the number it takes.** `iqmq sub --max 1` asks for one by itself. RabbitMQ
 hands a consumer up to 100 messages ahead of its handler, and a consumer that
 closes gives back those it has not handled. RabbitMQ 4.0 to 4.2 counts that
 towards a quorum queue's delivery limit, 20 by default. A message that more than

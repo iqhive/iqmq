@@ -77,6 +77,14 @@ type driverEntry struct {
 	// for every driver whose consumer creates its subscription, which it
 	// does with the start position tail asks for.
 	tailEnsures func(string) bool
+	// countsReturns reports that a message given back can cost it a delivery:
+	// the broker counts it towards a limit, past which it drops or dead-letters
+	// the message, or [mq.Run] counts it towards MaxAttempts. Over STOMP the
+	// first return also takes back every other message the run holds. So a run
+	// with --max asks for no more than that at a time ([prefetchFor]). JetStream
+	// has such a limit too, MaxDeliver, and is left out: the durable a consumer
+	// creates keeps that consumer's prefetch for every later one.
+	countsReturns bool
 }
 
 // rabbitPartialTopics is why drivers/rabbitmq's listing is partial: AMQP
@@ -187,44 +195,44 @@ func drivers() []driverEntry {
 		{
 			name: gcppubsub.DriverName, module: "github.com/iqhive/iqmq/drivers/gcppubsub",
 			schemes: []string{gcppubsub.Scheme}, register: gcppubsub.Register,
-			describe: describeFunc(gcppubsub.ParseDSN),
+			describe: describeFunc(gcppubsub.ParseDSN), countsReturns: true,
 		},
 		{
 			name: sqs.DriverName, module: "github.com/iqhive/iqmq/drivers/sqs",
 			schemes: []string{sqs.Scheme}, register: sqs.Register,
-			describe: describeFunc(sqs.ParseDSN), resolved: sqsKinds,
+			describe: describeFunc(sqs.ParseDSN), resolved: sqsKinds, countsReturns: true,
 		},
 		{
 			name: snssqs.DriverName, module: "github.com/iqhive/iqmq/drivers/snssqs",
 			schemes: []string{snssqs.Scheme}, register: snssqs.Register,
-			describe: describeFunc(snssqs.ParseDSN), resolved: snssqsKinds,
+			describe: describeFunc(snssqs.ParseDSN), resolved: snssqsKinds, countsReturns: true,
 		},
 		{
 			name: rabbitmq.DriverName, module: "github.com/iqhive/iqmq/drivers/rabbitmq",
 			schemes: []string{rabbitmq.Scheme}, register: rabbitmq.Register,
 			describe: describeFunc(rabbitmq.ParseDSN), resolved: rabbitKinds,
-			partialTopics: rabbitPartialTopics,
+			partialTopics: rabbitPartialTopics, countsReturns: true,
 		},
 		{
 			name: "rabbitmq+amqp10", module: "github.com/iqhive/iqmq/drivers/rabbitmq/amqp10",
 			schemes: []string{rabbitamqp10.Scheme}, register: rabbitamqp10.Register,
-			describe: describeFunc(rabbitamqp10.ParseDSN),
+			describe: describeFunc(rabbitamqp10.ParseDSN), countsReturns: true,
 		},
 		{
 			name: activemq.DriverName, module: "github.com/iqhive/iqmq/drivers/activemq",
 			schemes: []string{activemq.Scheme}, register: activemq.Register,
-			describe: describeFunc(activemq.ParseDSN), partialTopics: activemqPartialTopics,
+			describe: describeFunc(activemq.ParseDSN), countsReturns: true, partialTopics: activemqPartialTopics,
 			tailEnsures: activemqTailEnsures,
 		},
 		{
 			name: "activemq+stomp", module: "github.com/iqhive/iqmq/drivers/activemq/stomp",
 			schemes: []string{stomp.Scheme}, register: stomp.Register,
-			describe: describeFunc(stomp.ParseDSN),
+			describe: describeFunc(stomp.ParseDSN), countsReturns: true,
 		},
 		{
 			name: redis.DriverName, module: "github.com/iqhive/iqmq/drivers/redis",
 			schemes: []string{redis.Scheme}, register: redis.Register,
-			describe: describeFunc(redis.ParseDSN), resolved: redisKinds,
+			describe: describeFunc(redis.ParseDSN), resolved: redisKinds, countsReturns: true,
 		},
 		{
 			name: pulsar.DriverName, module: "github.com/iqhive/iqmq/drivers/pulsar",

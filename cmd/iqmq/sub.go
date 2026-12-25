@@ -5,10 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/drivers/snssqs"
+	"github.com/iqhive/iqmq/drivers/sqs"
+	"github.com/iqhive/iqmq/dsn"
 )
 
 const subUsage = `usage: iqmq sub [flags] <dsn> <topic> <subscription>
@@ -25,7 +29,9 @@ flags:
       --timeout DURATION stop after DURATION (0 = no bound)
       --idle DURATION    stop after DURATION with no delivery (default 0)
       --concurrency N    settle and print on N goroutines (default 1)
-      --prefetch N       how many messages the driver may hold (default 128)
+      --prefetch N       how many messages the driver may hold (default 128;
+                         on RabbitMQ, SQS, Pub/Sub, Redis and ActiveMQ the
+                         --max if it is less)
       --start POSITION   latest|earliest, for a subscription with no position
       --ack-deadline D   ask for this lease duration
       --settle ACTION    ack|nack|reject|none (default ack)
@@ -299,7 +305,7 @@ func (e *cliEnv) consume(o *consumeOptions, cmd, target, topic, sub string) int 
 
 	ctx, cancel, _ := e.expiring(e.ctx, o.timeout, timeoutBound(o.timeout))
 	defer cancel()
-	client, code := e.open(ctx, cmd, target)
+	client, code := e.open(ctx, cmd, receiveSizeFor(target, o.prefetch, o.maxN))
 	if code >= 0 {
 		return code
 	}
@@ -309,6 +315,7 @@ func (e *cliEnv) consume(o *consumeOptions, cmd, target, topic, sub string) int 
 	if err != nil {
 		return fail(e, cmd, err)
 	}
+	o.prefetch = prefetchFor(target, o.prefetch, o.maxN)
 	cfg := mq.ConsumerConfig{
 		Topic: topic, Subscription: sub, Start: start,
 		Prefetch: o.prefetch, AckDeadline: o.ackDeadline,
@@ -488,6 +495,45 @@ func (e *cliEnv) removeOwnSubscription(
 	_, _ = io.WriteString(prose, line)
 }
 
+// prefetchFor is the prefetch a run opens its consumer with: --prefetch when it
+// is given, and otherwise --max, when that is less than the default and target's
+// broker may count a message given back (driverEntry.countsReturns).
+//
+// The default is 128, so `sub --max 1` took 128 messages, handled one and gave 127
+// back, and after some twenty such runs a RabbitMQ quorum queue dropped messages
+// nobody had seen. On SQS the prefetch is not enough ([receiveSizeFor]).
+func prefetchFor(target string, prefetch, maxN int) int {
+	if prefetch != 0 || maxN == 0 {
+		return prefetch
+	}
+	scheme, err := dsn.Scheme(target)
+	if err != nil {
+		return prefetch
+	}
+	if d, ok := entryForScheme(scheme); !ok || !d.countsReturns {
+		return prefetch
+	}
+	return min(maxN, mq.DefaultPrefetch)
+}
+
+// receiveSizeFor is the DSN a run opens its source with: target, and for SQS with
+// a --max below ten maxmessages=--max as well. A request to a standard queue asks
+// for ten messages whatever the prefetch, and each message in the answer counts
+// towards the queue's maxReceiveCount, handled or not. A DSN that has maxmessages
+// keeps its own, and a run with --prefetch keeps the driver's default.
+func receiveSizeFor(target string, prefetch, maxN int) string {
+	cfg, err := dsn.Parse(target)
+	if err != nil || (cfg.Scheme != sqs.Scheme && cfg.Scheme != snssqs.Scheme) ||
+		prefetch != 0 || maxN == 0 || maxN >= sqs.MaxBatchEntries || cfg.Params.Has("maxmessages") {
+		return target
+	}
+	sep := "?"
+	if strings.Contains(target, "?") {
+		sep = "&"
+	}
+	return target + sep + "maxmessages=" + itoa(maxN)
+}
+
 // receiveLoop is the fetch-print-settle loop.
 //
 // The deterministic part of shutdown lives here: when the run stops -- because
@@ -519,7 +565,8 @@ func (e *cliEnv) receiveLoop(
 	// Capping the slice at --max would also not reduce what is taken from the
 	// broker: prefetch is the DRIVER's buffer, so the messages are already in
 	// flight either way. Capping would only hide them from this loop and
-	// leave them to Close, which reports nothing.
+	// leave them to Close, which reports nothing. What does reduce it is a
+	// smaller prefetch, and prefetchFor asks for one where it matters.
 	batch := o.prefetch
 	if batch <= 0 {
 		batch = mq.DefaultPrefetch

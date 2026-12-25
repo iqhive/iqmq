@@ -53,6 +53,8 @@ flags:
       --timeout DURATION bound the whole run (0 = no bound)
       --idle DURATION    stop after DURATION with no delivery (default 0)
       --prefetch N       how many messages the source driver may hold
+                         (default 128; on RabbitMQ, SQS, Pub/Sub, Redis and
+                         ActiveMQ the --max if it is less)
       --start POSITION   latest|earliest, for a source subscription with no
                          position (default latest). A
                          subscription that already has a position is
@@ -365,7 +367,7 @@ func (e *cliEnv) bridge(o *bridgeOptions, confirm mq.ConfirmationMode, args []st
 		return code
 	}
 
-	src, code := e.open(ctx, "bridge (source)", srcTarget)
+	src, code := e.open(ctx, "bridge (source)", receiveSizeFor(srcTarget, o.prefetch, o.maxN))
 	if code >= 0 {
 		return abort(code)
 	}
@@ -388,6 +390,7 @@ func (e *cliEnv) bridge(o *bridgeOptions, confirm mq.ConfirmationMode, args []st
 	if o.start == "earliest" {
 		reqs = append(reqs, mq.RequireAtLeast(mq.FeatureReplay, mq.Conditional))
 	}
+	o.prefetch = prefetchFor(srcTarget, o.prefetch, o.maxN)
 	con, err := src.Consumer(ctx, mq.ConsumerConfig{
 		Topic: srcTopic, Subscription: srcSub, Start: start,
 		Prefetch: o.prefetch, Requirements: reqs,

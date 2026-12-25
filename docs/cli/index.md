@@ -267,9 +267,9 @@ Settlement is never implicit:
 
 - `--settle ack|nack|reject|none` is what a handled delivery is settled with.
 - `--on-stop ack|nack|reject|none` is what a delivery **still in flight when the
-  run ends** is settled with, and it defaults to `nack`. `--max 1` against a
-  batch of ten gives one delivery back to you and returns nine, rather than
-  holding them until their leases expire with nothing in the output saying so.
+  run ends** is settled with, and it defaults to `nack`. `--max 1` with
+  `--prefetch 10` gives you one delivery and returns nine, rather than holding
+  them until their leases expire with nothing in the output saying so.
   That nack is a requeue whatever `--nack-action` says: `--nack-action` and
   `--nack-delay` apply to the deliveries `--settle nack` handled, and a drop or
   dead-letter would destroy messages the run never printed. The summary counts
@@ -277,6 +277,23 @@ Settlement is never implicit:
   those a run fetched as Ctrl-C or `--timeout` stopped it.
 - Every disposition is counted and printed, and `abandoned` is not spelled the
   same as `acked`.
+
+`--prefetch` is how many messages the driver may hold, 128 by default. What it
+still holds when the run ends goes back to the broker, and that can count as a
+delivery on RabbitMQ (quorum queues), SQS, Pub/Sub (with a dead-letter policy),
+Redis and ActiveMQ. So on those a run with `--max` asks for no more than that
+many at a time, unless you give `--prefetch`. Two brokers need a word more:
+
+- A standard SQS queue is asked for up to ten messages whatever the prefetch.
+  With a `--max` below ten the run asks for that many in each request, unless
+  you give `--prefetch` or the DSN has `maxmessages`. A run with `--max 1` still
+  takes about two messages more than it prints. On a queue with a
+  `maxReceiveCount` of 3, several such runs can dead-letter a message that none
+  of them printed, so print what you need in one run there.
+- JetStream counts deliveries too, where the durable has a `MaxDeliver`. The
+  default stays 128 there, because a durable the run creates keeps the run's
+  prefetch for every later consumer. If the durable is already there, give
+  `--prefetch` yourself.
 
 The settlement flags are capability requirements, checked before the consumer is
 opened: `--settle nack` needs `FeatureNack`, `--settle reject` needs
@@ -614,8 +631,9 @@ The run counts what the guarantee cost, and the counters are the point:
 | `returned` | handed back unpublished: each delivery of a `--dry-run` with `--on-stop`; with a requeue, each one a run that publishes fetched after a failed publication or after it was stopped |
 | `return-failed` | the source refused the settlement that hands a delivery back, so it stays with the run's consumer until its lease runs out; the run exits 1 |
 
-`--max N` receives at most N deliveries, so a run that reaches it takes nothing
-from the source that it would only hand back.
+`--max N` receives at most N deliveries. What the source driver holds beyond
+them goes back unprinted, and `--prefetch` bounds it as it does for
+[`sub`](#sub).
 
 `--on-stop` is how a dry run hands each delivery back. It takes `nack` or
 `none` there and refuses `ack` and `reject`, because a dry run must leave the

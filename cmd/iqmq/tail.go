@@ -32,7 +32,9 @@ flags:
       --max N            stop after N deliveries (0 = until interrupted)
       --timeout DURATION stop after DURATION (0 = no bound)
       --idle DURATION    stop after DURATION with no delivery
-      --prefetch N       how many messages the driver may hold
+      --prefetch N       how many messages the driver may hold (default 128;
+                         on RabbitMQ, SQS, Pub/Sub, Redis and ActiveMQ the
+                         --max if it is less)
       --consume          proceed even though tailing this driver consumes
       --from-earliest    start at the oldest retained message instead of latest
       --subscription N   use this subscription name instead of a generated one;
