@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -482,6 +483,76 @@ func TestReceiptCarriesTheStreamSequence(t *testing.T) {
 	}
 	if receipt.MessageID == "" {
 		t.Error("the receipt carries no identifier")
+	}
+}
+
+// heldClock is a wall clock whose next reading, once it is armed, waits until
+// the test releases it.
+type heldClock struct {
+	armed             atomic.Bool
+	reached, released chan struct{}
+}
+
+// Now is the time, after the wait when this reading is the armed one.
+func (c *heldClock) Now() time.Time {
+	if c.armed.CompareAndSwap(true, false) {
+		close(c.reached)
+		<-c.released
+	}
+	return time.Now()
+}
+
+// NewTimer is a timer of the wall clock.
+func (c *heldClock) NewTimer(d time.Duration) mq.Timer { return wallTimer{time.NewTimer(d)} }
+
+// wallTimer is a time.Timer as an mq.Timer.
+type wallTimer struct{ *time.Timer }
+
+// C is the timer's channel.
+func (t wallTimer) C() <-chan time.Time { return t.Timer.C }
+
+// TestCloseWaitsForAReceiptBeingFilledIn holds up the goroutine that fills a
+// receipt in, as the scheduler may, while the publisher closes.
+//
+// A caller has its message back, the receipt with it, once the callback has
+// run, and closing a publisher runs every callback still outstanding. The
+// PubAck took its publication off the list before it filled the receipt in, so
+// Close found nothing to wait for, the callback ran, and the driver then wrote
+// into a receipt its caller was using for something else.
+func TestCloseWaitsForAReceiptBeingFilledIn(t *testing.T) {
+	clk := &heldClock{reached: make(chan struct{}), released: make(chan struct{})}
+	c := openClient(t, func(cfg *nq.Config) { cfg.Clock = clk })
+	p, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: newTopic("receipt-close"), Receipts: true})
+	if err != nil {
+		t.Fatalf("opening a publisher with receipts: %v", err)
+	}
+	reused := mq.PublishReceipt{MessageID: "the next publication's"}
+	m := &mq.Message{Body: []byte("x"), Receipt: &mq.PublishReceipt{}}
+	done := make(chan struct{})
+	clk.armed.Store(true)
+	if err := p.PublishAsync(t.Context(), m, func(mq.PublishResult) {
+		*m.Receipt = reused
+		close(done)
+	}); err != nil {
+		t.Fatalf("PublishAsync: %v", err)
+	}
+	<-clk.reached
+
+	closed := make(chan error, 1)
+	go func() { closed <- p.Close() }()
+	select {
+	case err := <-closed:
+		t.Errorf("Close returned (%v) while the driver was filling a receipt in", err)
+		closed <- err
+	case <-time.After(250 * time.Millisecond):
+	}
+	close(clk.released)
+	if err := <-closed; err != nil {
+		t.Errorf("Close: %v", err)
+	}
+	<-done
+	if *m.Receipt != reused {
+		t.Errorf("the driver wrote %+v into a receipt its caller had back", *m.Receipt)
 	}
 }
 

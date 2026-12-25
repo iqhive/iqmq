@@ -68,13 +68,22 @@ func (b *Backend) takeAsync(native *natsgo.Msg) *asyncPub {
 }
 
 // onAsyncAck resolves one asynchronous publication the stream accepted.
+//
+// It fills the receipt in under the lock, before the publication leaves the
+// map. A sink's Close resolves what the map holds and waits for nothing else,
+// and once it has returned the core runs the callbacks still outstanding, after
+// which the message and its receipt are the caller's again.
 func (b *Backend) onAsyncAck(_ js.JetStream, native *natsgo.Msg, ack *js.PubAck) {
-	pub := b.takeAsync(native)
-	if pub == nil {
-		return
+	b.amu.Lock()
+	pub := b.async[native]
+	if pub != nil {
+		pub.sink.fillReceipt(pub.msg, ack, pub.schedule)
+		delete(b.async, native)
 	}
-	pub.sink.fillReceipt(pub.msg, ack, pub.schedule)
-	pub.done(nil)
+	b.amu.Unlock()
+	if pub != nil {
+		pub.done(nil)
+	}
 }
 
 // onAsyncErr resolves one asynchronous publication that failed.
