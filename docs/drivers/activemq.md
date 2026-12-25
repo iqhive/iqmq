@@ -832,6 +832,10 @@ because Classic cannot be told not to auto-create.
   unless `Config.Prioritised` says the policy is there, and the driver cannot
   read the policy to check it. Artemis's queues are priority-ordered and the
   field is ignored there.
+- **A message without `mq.Priority` counts as a 4** on Artemis and on a Classic
+  queue that goes by priority, as another producer's without one does. One with
+  `mq.Priority(3)` or lower comes after it. Up to v1.1.6 the driver sent 0, the
+  lowest, so every message of such a producer came first.
 - **`Config.DeadLetter` is true by default**, because both pinned images
   configure a dead-letter address for every address. It is an **assertion about
   the broker** that the driver cannot check: neither product reports a queue's

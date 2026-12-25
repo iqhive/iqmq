@@ -647,6 +647,13 @@ capability this driver advertises.
   `x-max-priority` on a quorum queue, so a prioritised subscription gives up
   the quorum queue's durable confirmation boundary and its attempt count. The
   conformance harness makes that trade explicitly for the priority scenario.
+- **What a message without a priority counts as depends on the queue.** A classic
+  queue with `x-max-priority` takes it for a 0, the lowest. go-amqp leaves the
+  field out at 4, so `mq.Priority(4)` is a 0 there as well. A quorum queue takes
+  it for a 4: RabbitMQ 4.3 goes strictly by the number, and 4.0 to 4.2 only prefer
+  what is above 4 (measured on 4.0.9, 4.2.9 and 4.3.5). Up to v1.1.6 the driver
+  sent 0, so on a 4.3 quorum queue every message of a producer that names no
+  priority came before its own.
 - **The conformance suite needs the topology created first.** This profile
   declares nothing, so a run against an empty broker fails at the first attach.
   `ConformanceHarnessWithProvisioner` takes the step that creates each

@@ -425,10 +425,19 @@ func (m *Mapper) encodeBody(b *Buf, out *amqp.Message, src *mq.Message) {
 	out.Data = b.data[:1]
 }
 
+// defaultPriority is the priority of a message whose header names none (AMQP 1.0,
+// section 3.2.1). go-amqp leaves the field out at that value.
+const defaultPriority = 4
+
 // encodeHeader writes the AMQP message header: durability, priority and the
 // relative time to live.
+//
+// Without a priority from the caller the message has the default, as another
+// producer's without one does, and a broker that goes by priority keeps the two in
+// line. A zero is a priority of its own, the lowest.
 func (m *Mapper) encodeHeader(b *Buf, out *amqp.Message, o *mq.PublishOptions) error {
 	b.hdr.Durable = m.durable
+	b.hdr.Priority = defaultPriority
 	if o != nil {
 		if o.PrioritySet {
 			b.hdr.Priority = o.Priority

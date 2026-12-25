@@ -166,6 +166,35 @@ func TestMappingRoundTrip(t *testing.T) {
 	}
 }
 
+// TestAMessageWithoutAPriorityGoesOutWithTheDefault encodes a message whose
+// publisher names no priority, and one with a priority of zero.
+//
+// Both went out with zero, the lowest. A broker that goes by priority takes a
+// message without one for a 4, so it kept iqmq's back for as long as another
+// producer that names none kept its queue busy.
+func TestAMessageWithoutAPriorityGoesOutWithTheDefault(t *testing.T) {
+	m := mapperFor(t, mq.MetadataNativeStrict)
+	buf := aq.NewBuf()
+	for _, tc := range []struct {
+		name string
+		opts *mq.PublishOptions
+		want uint8
+	}{
+		{"no options", nil, 4},
+		{"a priority of zero", &mq.PublishOptions{PrioritySet: true}, 0},
+		{"a time to live alone", &mq.PublishOptions{TTL: time.Minute}, 4},
+	} {
+		buf.Reset()
+		out, err := m.Encode(buf, &mq.Message{Body: []byte("x")}, tc.opts)
+		if err != nil {
+			t.Fatalf("Encode with %s: %v", tc.name, err)
+		}
+		if out.Header == nil || out.Header.Priority != tc.want {
+			t.Errorf("with %s the header is %+v, want priority %d", tc.name, out.Header, tc.want)
+		}
+	}
+}
+
 // TestMappingNilAndEmptyBody holds the one distinction
 // [github.com/iqhive/iqmq.Message] promises and that a body mapping is most
 // likely to lose: a nil Body is "no body" and an empty non-nil Body is "an

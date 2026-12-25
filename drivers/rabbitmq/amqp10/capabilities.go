@@ -96,13 +96,14 @@ func (c Config) claims(f core.Facts) []core.Claim {
 			"PublishOptions.TTL travels as the AMQP message header's `ttl` in milliseconds, which RabbitMQ reads as the message's own expiry; whether the expiry survives a dead-letter hop into `<queue>.dlq`, and whether the AMQP 1.0 view carries the `x-death` record of one, is not verified here"),
 	)
 	if c.MaxPriority == 0 {
-		// The broker ACCEPTS a priority on a message to a queue that was not
-		// declared with `x-max-priority` and ignores it, which is the worst
-		// kind of unsupported: the publication succeeds and the ordering is
-		// not what the caller asked for. Advertising it Unsupported is what
-		// makes the core refuse the publication instead.
+		// A classic queue that was not declared with `x-max-priority` ACCEPTS a
+		// message with a priority and ignores it, which is the worst kind of
+		// unsupported: the publication succeeds and the ordering is not what
+		// the caller asked for. A quorum queue goes by it, and how depends on
+		// RabbitMQ's version. Advertising it Unsupported is what makes the core
+		// refuse the publication instead.
 		add(withdrawn(mq.FeaturePriority,
-			"the subscription's queue was not declared with x-max-priority (Config.MaxPriority is zero), and RabbitMQ accepts the AMQP header's `priority` on such a queue and ignores it"))
+			"the subscription's queue was not declared with x-max-priority (Config.MaxPriority is zero): a classic queue then ignores the AMQP header's `priority`, and what a quorum queue makes of it depends on RabbitMQ's version"))
 	} else {
 		add(core.Conditional(mq.FeaturePriority, mq.ScopeGroup,
 			"the subscription's queue was declared with x-max-priority, so a priority above the ceiling is clamped by the broker; RabbitMQ refuses x-max-priority on a quorum queue, so a prioritised subscription is a classic queue and the delivery attempt count goes with it"))

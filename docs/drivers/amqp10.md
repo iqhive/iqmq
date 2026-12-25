@@ -135,6 +135,14 @@ until the callback runs. A synchronous publication's body is not
 copied; an asynchronous one's is, because the library holds the message until
 its disposition.
 
+**A message without `mq.Priority` has AMQP's default priority of 4.** On a
+broker that goes by priority it stands in line with those of other producers
+that name none, behind `mq.Priority(5)` and higher and before `mq.Priority(3)`
+and lower. Up to v1.1.6 it went out with 0, the lowest: such a producer's
+messages all came before it, and so did `mq.Priority(1)` to `(3)`. go-amqp
+leaves the field out at 4, and RabbitMQ
+[reads that as 0](rabbitmq-amqp10.md#smaller-ones) on one type of queue.
+
 **A publish whose context ends part-way costs its link, not the connection.**
 go-amqp sends a message larger than the peer's max-frame-size (128 KiB on
 RabbitMQ 4, Artemis and Classic) in several frames, and stops between two of
