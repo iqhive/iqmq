@@ -507,6 +507,7 @@ func (s *FakeSession) NewReceiver(ctx context.Context, source string, opts *amqp
 		return nil, s.err
 	}
 	rcv := &FakeReceiver{sess: s, addr: source, wake: make(chan struct{}, 1)}
+	rcv.undecodable = opts != nil && opts.DeliverUndecodable
 	if opts != nil && opts.SettlementMode != nil {
 		rcv.second = *opts.SettlementMode == amqp.ReceiverSettleModeSecond
 	}
@@ -852,16 +853,22 @@ type FakeReceiver struct {
 	// second is a link attached ReceiverSettleModeSecond, on which go-amqp
 	// writes a disposition and then waits for the peer's confirmation.
 	second bool
+	// undecodable is a link attached with DeliverUndecodable. See
+	// [FakeReceiver.DeliverEncoded].
+	undecodable bool
 
-	mu       sync.Mutex
-	queued   []*amqp.Message
-	ready    []*amqp.Message
-	disposed []Dispositioned
-	credit   uint32
-	granted  uint32
-	drains   int
-	err      error
-	detached bool
+	mu     sync.Mutex
+	queued []*amqp.Message
+	ready  []*amqp.Message
+	// unreadable are the ones go-amqp cannot decode. See
+	// [FakeReceiver.DeliverEncoded].
+	unreadable map[*amqp.Message]bool
+	disposed   []Dispositioned
+	credit     uint32
+	granted    uint32
+	drains     int
+	err        error
+	detached   bool
 	// refuse is what every Dispose answers while it is non-nil. See
 	// [FakeReceiver.RefuseDispositions].
 	refuse error
@@ -901,6 +908,31 @@ func (r *FakeReceiver) Deliver(msgs ...*amqp.Message) {
 	r.signal()
 }
 
+// DeliverEncoded is [FakeReceiver.Deliver] for one message by its encoding, as a
+// peer sends it. go-amqp closes the link over one it cannot decode, unless the
+// link was attached with DeliverUndecodable. Then it hands over the sections in
+// front of what it cannot decode, from Receive alone and in an
+// [amqp.DecodeError], and Prefetched returns nil while such a message is the
+// next one.
+func (r *FakeReceiver) DeliverEncoded(tag string, payload []byte) {
+	m := &amqp.Message{}
+	err := m.UnmarshalBinary(payload)
+	m.DeliveryTag = []byte(tag)
+	if err != nil && !r.undecodable {
+		r.Detach(&amqp.LinkError{})
+		return
+	}
+	if err != nil {
+		r.mu.Lock()
+		if r.unreadable == nil {
+			r.unreadable = make(map[*amqp.Message]bool)
+		}
+		r.unreadable[m] = true
+		r.mu.Unlock()
+	}
+	r.Deliver(m)
+}
+
 // pumpLocked moves as many queued messages into the ready list as there is
 // credit for.
 func (r *FakeReceiver) pumpLocked() {
@@ -923,10 +955,16 @@ func (r *FakeReceiver) signal() {
 // dies.
 func (r *FakeReceiver) Receive(ctx context.Context, _ *amqp.ReceiveOptions) (*amqp.Message, error) {
 	for {
-		if m := r.Prefetched(); m != nil {
+		r.mu.Lock()
+		if len(r.ready) > 0 {
+			m := r.takeLocked()
+			unreadable := r.unreadable[m]
+			r.mu.Unlock()
+			if unreadable {
+				return nil, &amqp.DecodeError{Message: m}
+			}
 			return m, nil
 		}
-		r.mu.Lock()
 		err := r.err
 		r.mu.Unlock()
 		if err != nil {
@@ -944,9 +982,14 @@ func (r *FakeReceiver) Receive(ctx context.Context, _ *amqp.ReceiveOptions) (*am
 func (r *FakeReceiver) Prefetched() *amqp.Message {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.ready) == 0 {
+	if len(r.ready) == 0 || r.unreadable[r.ready[0]] {
 		return nil
 	}
+	return r.takeLocked()
+}
+
+// takeLocked takes the first message the link holds.
+func (r *FakeReceiver) takeLocked() *amqp.Message {
 	m := r.ready[0]
 	r.ready = r.ready[1:]
 	return m

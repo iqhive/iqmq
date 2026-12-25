@@ -84,7 +84,7 @@ require (
 	github.com/googleapis/gax-go/v2 v2.27.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.33.0 // indirect
 	github.com/hamba/avro/v2 v2.31.0 // indirect
-	github.com/iqhive/go-amqp v1.8.0 // indirect
+	github.com/iqhive/go-amqp v1.9.0 // indirect
 	github.com/iqhive/go-nsq v1.2.0 // indirect
 	github.com/iqhive/iqmq/drivers/amqp10 v1.1.6 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect

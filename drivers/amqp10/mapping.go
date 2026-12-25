@@ -43,7 +43,9 @@ const (
 	// that checks the property ([Profile.ChecksUserID]), and a move to the
 	// back of the queue ([UndecodableToBack]). It is an application property
 	// and not the AMQP one, so publishing the copy again keeps it, and a later
-	// copy does not replace it.
+	// copy does not replace it. On a move of a message whose application
+	// properties go-amqp cannot decode it is a message annotation instead, with
+	// "x-" in front.
 	//
 	// Nothing verifies it. Any producer can set it, so it is a hint for
 	// whoever reads a dead-letter topic and not a proof of who sent the
@@ -1350,6 +1352,14 @@ func valueBytes(v any) ([]byte, bool) {
 		return []byte(x.Format(time.RFC3339Nano)), true
 	case amqp.UUID:
 		return []byte(uuidString(x)), true
+	case amqp.Char:
+		return []byte(x.String()), true
+	case amqp.Decimal32:
+		return []byte(x.String()), true
+	case amqp.Decimal64:
+		return []byte(x.String()), true
+	case amqp.Decimal128:
+		return []byte(x.String()), true
 	default:
 		return nil, false
 	}

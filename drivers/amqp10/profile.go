@@ -254,8 +254,8 @@ type Profile struct {
 	// mechanism, or on a connection the caller opened, no copy keeps it.
 	ChecksUserID bool
 
-	// Undecodable says what the core does with a delivery its mapper cannot
-	// represent, which no caller ever sees ([UndecodableRule]).
+	// Undecodable says what the core does with a delivery it cannot decode,
+	// which no caller ever sees ([UndecodableRule]).
 	//
 	// The zero value settles it `modified` with `delivery-failed` and
 	// `undeliverable-here`, which Artemis reads as "count the attempt and
@@ -607,10 +607,11 @@ type AttemptRule struct {
 	FirstIsOne bool
 }
 
-// UndecodableRule is what the core does with a delivery its mapper cannot
-// represent: a body shape iqmq has no field for, or under an envelope mode a
-// body that is not an envelope. Every rule counts it in Source.Undecodable,
-// and none of them destroys the message unless the broker's own policy does.
+// UndecodableRule is what the core does with a delivery it cannot decode: a
+// message go-amqp has no Go value for, a body shape iqmq has no field for, or
+// under an envelope mode a body that is not an envelope. Every rule counts it in
+// Source.Undecodable, and none of them destroys the message unless the broker's
+// own policy does.
 type UndecodableRule uint8
 
 // The undecodable rules.
@@ -638,6 +639,10 @@ const (
 	// meanwhile, with a prefetch of 1 too. At most 256 deliveries of a source
 	// wait at a time, and any more are moved at once, as is one that the broker
 	// has taken back 10 times.
+	//
+	// The copy has what go-amqp could not decode as it came, with two
+	// exceptions. Annotations are left out, because the count goes there, and a
+	// header is replaced by one that says durable.
 	UndecodableToBack
 	// UndecodableRejected settles the delivery `rejected`, for a broker
 	// whose own dead-letter policy routes a rejection.

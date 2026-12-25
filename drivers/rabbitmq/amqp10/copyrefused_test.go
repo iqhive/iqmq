@@ -45,20 +45,10 @@ func userOn(t *testing.T, container, name string) {
 // consumerAs opens a consumer of orders.workers under prefix as user.
 func consumerAs(t *testing.T, addr, prefix, user string, prefetch int) (*core.Backend, *mq.ConsumerHandle) {
 	t.Helper()
-	b, err := rmq10.OpenBackend(t.Context(), rmq10.Config{
+	return consumerWith(t, rmq10.Config{
 		Addrs: []string{addr}, Username: user, Password: dsn.Secret(user),
 		InsecurePlainSASL: true, Prefix: prefix,
-	})
-	if err != nil {
-		t.Fatalf("OpenBackend: %v", err)
-	}
-	cl := mq.NewClient(b)
-	t.Cleanup(func() { _ = cl.Close() })
-	cons, err := cl.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders", Subscription: "workers", Prefetch: prefetch})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b, cons
+	}, prefetch)
 }
 
 // receiveWithin receives one delivery within 10 s.

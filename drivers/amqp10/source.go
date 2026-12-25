@@ -1,7 +1,9 @@
 package amqp10
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -289,6 +291,11 @@ func (s *Source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 			continue
 		}
 		m, err := link.rcv.Receive(ctx, nil)
+		if bad, ok := errors.AsType[*amqp.DecodeError](err); ok {
+			// go-amqp could not decode the message, and the link goes on.
+			s.takeUnread(link, epoch, bad.Message) //nolint:contextcheck // as for take below
+			continue
+		}
 		if err != nil {
 			if s.isClosing() {
 				// The specification: a Close unblocks a parked operation, and what it
@@ -431,9 +438,7 @@ func (s *Source) take(link *receiverLink, epoch uint64, m *amqp.Message) (mq.Dri
 		// shape iqmq has no field for.
 		_ = s.table.Release(token)
 		s.forget(h)
-		s.undecodable.Add(1)
-		s.b.undecodable.Add(1)
-		s.giveBackUndecodable(link.rcv, m, epoch)
+		s.giveBackUndecodable(undecoded{msg: m, rcv: link.rcv, epoch: epoch})
 		return mq.DriverDelivery{}, false
 	}
 	if lossy > 0 {
@@ -450,6 +455,17 @@ func (s *Source) take(link *receiverLink, epoch uint64, m *amqp.Message) (mq.Dri
 		// link the delivery came from (links.go).
 		Gen: link.gen,
 	}, true
+}
+
+// takeUnread is [Source.take] for a message that go-amqp could not decode,
+// which is given back like one the mapper cannot represent. No caller settles
+// it, so it needs no token.
+func (s *Source) takeUnread(link *receiverLink, epoch uint64, m *amqp.Message) {
+	if !s.window.took(epoch) {
+		// The link has gone, and the broker has the message back.
+		return
+	}
+	s.giveBackUndecodable(undecoded{msg: m, rcv: link.rcv, epoch: epoch, partial: true})
 }
 
 // deliveryInfo is the delivery metadata.
@@ -584,10 +600,130 @@ func nonNegative(n int64) (uint64, bool) {
 	return uint64(n), true
 }
 
-// giveBackUndecodable settles a delivery the mapper could not represent as the
-// profile's [Profile.Undecodable] says, and frees its slot in the credit
-// window. Like [Source.release] it is best effort: a disposition that fails is
-// a delivery the broker holds unsettled, and detaching the link returns it.
+// undecoded is a delivery this source gives back because it has no iqmq message
+// for it.
+type undecoded struct {
+	msg   *amqp.Message
+	rcv   client.Receiver
+	epoch uint64
+	// partial is set when go-amqp could not decode the message either. msg then
+	// has the sections in front of the first one it could not decode, and the
+	// rest goes out behind them as it came when a copy is sent.
+	partial bool
+}
+
+// hides reports whether the part of the message that go-amqp could not decode
+// can have a section of its own that msg lacks: has says whether msg has it.
+func (u undecoded) hides(has bool) bool { return u.partial && !has }
+
+// movable is u as a copy of it is made: without a header or annotations that
+// go-amqp cannot decode.
+//
+// The rest that it cannot decode goes out with the copy as it came. Annotations
+// among that left the copy without a count of its moves, and with the original's
+// [annotationCC], which RabbitMQ routes a copy to again: one message became more
+// of them with every move.
+func (u undecoded) movable() (undecoded, error) {
+	if !u.partial {
+		return u, nil
+	}
+	b, err := u.msg.MarshalBinary()
+	if err != nil {
+		return u, err
+	}
+	var (
+		front, rest []byte
+		header      *amqp.MessageHeader
+	)
+	for len(b) > 0 {
+		code, s := firstSection(b)
+		b = b[len(s):]
+		switch {
+		case code < sectionHeader || code > sectionAnnotations:
+			rest = append(rest, s...)
+		case new(amqp.Message).UnmarshalBinary(s) == nil:
+			front = append(front, s...)
+		case code == sectionHeader:
+			// It says whether the message is durable, so the copy is. Without a
+			// priority to go by the copy has the default.
+			header = &amqp.MessageHeader{Durable: true, Priority: defaultPriority}
+		}
+	}
+	m := &amqp.Message{Format: u.msg.Format}
+	u.partial = m.UnmarshalBinary(append(front, rest...)) != nil
+	if m.Header == nil {
+		m.Header = header
+	}
+	u.msg = m
+	return u, nil
+}
+
+// The codes of the first and the last of the sections in front of a message's
+// properties. The delivery annotations are between them.
+const (
+	sectionHeader      = 0x70
+	sectionAnnotations = 0x72
+)
+
+// firstSection is the first section of b, a message in its encoding, and the code
+// of its kind. One it cannot measure is the whole of b, with code 0: a section
+// that is malformed, or a body whose value is of a fixed width, which can have
+// only the footer behind it.
+func firstSection(b []byte) (code byte, s []byte) {
+	at := 0
+	switch {
+	case bytes.HasPrefix(b, []byte("\x00\x53")):
+		at = 3
+	case bytes.HasPrefix(b, []byte("\x00\x80\x00\x00\x00\x00\x00\x00\x00")):
+		at = 10
+	}
+	if at == 0 || len(b) <= at {
+		return 0, b
+	}
+	width := 0
+	switch b[at] >> 4 {
+	case 0x4: // an empty list, or null
+	case 0xa, 0xc, 0xe:
+		width = 1
+	case 0xb, 0xd, 0xf:
+		width = 4
+	default:
+		return 0, b
+	}
+	value := b[at+1:]
+	if len(value) < width {
+		return 0, b
+	}
+	var size uint64
+	for _, c := range value[:width] {
+		size = size<<8 | uint64(c)
+	}
+	if size > uint64(len(value)-width) {
+		return 0, b
+	}
+	return b[at-1], b[:at+1+width+int(size)]
+}
+
+// annotateOrigin moves the name of the producer that out, a copy of u, has in its
+// application properties to [annotationOriginUserID] when go-amqp could not
+// decode those of u. The copy has them as they came, and a message has one such
+// section.
+func (u undecoded) annotateOrigin(out *amqp.Message) {
+	from, ok := out.ApplicationProperties[HeaderOriginUserID]
+	if !ok || !u.hides(u.msg.ApplicationProperties != nil) {
+		return
+	}
+	out.ApplicationProperties = nil
+	if _, ok := out.Annotations[annotationOriginUserID]; !ok {
+		out.Annotations[annotationOriginUserID] = from
+	}
+}
+
+// giveBackUndecodable settles a delivery this source could not decode as the
+// profile's [Profile.Undecodable] says, counts it, and frees its slot in the
+// credit window. Like [Source.release] it is best effort: a disposition that
+// fails is a delivery the broker holds unsettled, and detaching the link returns
+// it.
 //
 // Every rule settles off the fetch ([Source.offFetch]) and frees the slot
 // when its disposition has gone, so the give-backs under way are bounded by
@@ -596,35 +732,37 @@ func nonNegative(n int64) (uint64, bool) {
 // disposition sent nothing. Once the broker has refused a move to the back on
 // this source, the delivery is settled as the zero rule settles it instead,
 // and counted in Stats.MovesAbandoned.
-func (s *Source) giveBackUndecodable(rcv client.Receiver, m *amqp.Message, epoch uint64) {
+func (s *Source) giveBackUndecodable(u undecoded) {
+	s.undecodable.Add(1)
+	s.b.undecodable.Add(1)
 	rule := s.b.profile.Undecodable
 	if rule == UndecodableToBack && s.unmovable.Load() {
 		rule = UndecodableNotHere
 		s.b.movesAbandoned.Add(1)
 	}
-	if rule == UndecodableToBack && s.moveLater(rcv, m, epoch) {
+	if rule == UndecodableToBack && s.moveLater(u) {
 		return
 	}
 	if s.offFetch(func() {
-		defer s.gaveBack(rcv, epoch)
+		defer s.gaveBack(u.rcv, u.epoch)
 		switch rule {
 		case UndecodableToBack:
-			s.toBack(rcv, m)
+			s.toBack(u)
 		case UndecodableRejected:
 			ctx, cancel := s.b.bound(s.b.superCtx)
 			defer cancel()
-			_ = rcv.Dispose(ctx, m, client.Disposition{
+			_ = u.rcv.Dispose(ctx, u.msg, client.Disposition{
 				Outcome: client.OutcomeRejected,
 				Error:   &amqp.Error{Condition: deadLetterCondition, Description: undecodableDescription},
 			})
 		default:
-			s.release(s.b.superCtx, rcv, m, true)
+			s.release(s.b.superCtx, u.rcv, u.msg, true)
 		}
 	}) {
 		return
 	}
 	// The source is closing, and its close's detach gives the delivery back.
-	s.window.freed(epoch)
+	s.window.freed(u.epoch)
 }
 
 // gaveBack frees the slot of a delivery that has gone back to its queue. When the
@@ -663,13 +801,13 @@ func (s *Source) gaveBack(rcv client.Receiver, epoch uint64) {
 // to 4.2 counts towards a quorum queue's delivery limit. Consumers that all close
 // early would use the limit up, so a delivery that has come back often does not
 // wait. Its copy is counted from zero.
-func (s *Source) moveLater(rcv client.Receiver, m *amqp.Message, epoch uint64) bool {
-	pause := movePause(movesBefore(m))
+func (s *Source) moveLater(u undecoded) bool {
+	pause := movePause(movesBefore(u.msg))
 	if pause == 0 {
 		return false
 	}
 	s.b.movesRepeated.Add(1)
-	if returnsOf(m) >= returnsBeforeMove {
+	if returnsOf(u.msg) >= returnsBeforeMove {
 		return false
 	}
 	select {
@@ -677,7 +815,7 @@ func (s *Source) moveLater(rcv client.Receiver, m *amqp.Message, epoch uint64) b
 	default:
 		return false
 	}
-	s.window.freed(epoch)
+	s.window.freed(u.epoch)
 	if !s.offFetch(func() {
 		defer func() { <-s.paused }()
 		t := s.b.clock.NewTimer(pause)
@@ -685,14 +823,14 @@ func (s *Source) moveLater(rcv client.Receiver, m *amqp.Message, epoch uint64) b
 		select {
 		case <-t.C():
 		case <-s.closing:
-			s.release(s.b.superCtx, rcv, m, false)
+			s.release(s.b.superCtx, u.rcv, u.msg, false)
 			return
 		}
-		if s.window.current() != epoch {
+		if s.window.current() != u.epoch {
 			// The link went meanwhile, and the broker has the delivery back.
 			return
 		}
-		s.toBack(rcv, m)
+		s.toBack(u)
 	}) {
 		<-s.paused
 	}
@@ -779,12 +917,12 @@ func (s *Source) offFetch(give func()) bool {
 	return true
 }
 
-// toBack moves a delivery the mapper could not represent to the back of this
-// source's own address, under the backend's lifetime and the driver's bound.
-// The copy goes first and waits for the broker's `accepted`, and only then is
-// the original accepted, which is [Source.deadLetter]'s order for its reason:
-// a failure in between leaves the message where it was, or in the queue
-// twice, and never nowhere.
+// toBack moves a delivery this source could not decode to the back of its own
+// address, under the backend's lifetime and the driver's bound. The copy goes
+// first and waits for the broker's `accepted`, and only then is the original
+// accepted, which is [Source.deadLetter]'s order for its reason: a failure in
+// between leaves the message where it was, or in the queue twice, and never
+// nowhere.
 //
 // A move the broker refused as unauthorised ([moveForbidden]) is final for
 // this source: the original is settled as UndecodableNotHere settles it, which
@@ -802,19 +940,27 @@ func (s *Source) offFetch(give func()) bool {
 // source. A classic queue at its length under Prefetch 1 never ends the
 // failures on its own: taking the delivery frees the place a publisher fills,
 // and the delivery given back is the only one the consumer gets.
-func (s *Source) toBack(rcv client.Receiver, m *amqp.Message) {
+//
+// Nor is the refusal of an unauthorised copy final when go-amqp could not decode
+// its properties. They may name another user, which says nothing about the next
+// message.
+func (s *Source) toBack(u undecoded) {
 	ctx, cancel := s.b.bound(s.b.superCtx)
 	defer cancel()
 	d := client.Disposition{Outcome: client.OutcomeModified, DeliveryFailed: true}
-	switch err := s.moved(ctx, m); {
+	from, err := u.movable()
+	if err == nil {
+		err = s.moved(ctx, from)
+	}
+	switch {
 	case err == nil:
 		d = client.Disposition{Outcome: client.OutcomeAccepted}
-	case moveForbidden(err):
+	case moveForbidden(err) && !from.hides(from.msg.Properties != nil):
 		s.unmovable.Store(true)
 		s.b.movesAbandoned.Add(1)
 		d.UndeliverableHere = true
 	default:
-		if s.givenBackTooOften(m) {
+		if s.givenBackTooOften(u.msg) {
 			s.b.movesAbandoned.Add(1)
 			d.UndeliverableHere = true
 		}
@@ -824,7 +970,7 @@ func (s *Source) toBack(rcv client.Receiver, m *amqp.Message) {
 	// left the broker with a delivery nobody held.
 	dctx, dcancel := s.b.bound(s.b.superCtx)
 	defer dcancel()
-	_ = rcv.Dispose(dctx, m, d)
+	_ = u.rcv.Dispose(dctx, u.msg, d)
 }
 
 // moveAttempts is how many times a delivery whose move failed is given back
@@ -841,7 +987,7 @@ func (s *Source) givenBackTooOften(m *amqp.Message) bool {
 	return ok && n > moveAttempts
 }
 
-// moved publishes a copy of m to the back of this source's own address and
+// moved publishes a copy of u to the back of this source's own address and
 // returns nil once the broker has accepted it.
 //
 // The copy names another user's `user-id` in [HeaderOriginUserID]
@@ -852,21 +998,22 @@ func (s *Source) givenBackTooOften(m *amqp.Message) bool {
 // know that user by another name, so a copy refused with it is sent again
 // without it. After that nothing a message carries is left for a broker to
 // refuse that way, and the refusal is about the address.
-func (s *Source) moved(ctx context.Context, m *amqp.Message) error {
+func (s *Source) moved(ctx context.Context, u undecoded) error {
 	user := s.b.ownUser()
-	err := s.sendToBack(ctx, m, user)
-	if moveForbidden(err) && m.Properties != nil && isUser(m.Properties.UserID, user) {
-		return s.sendToBack(ctx, m, "")
+	err := s.sendToBack(ctx, u, user)
+	if moveForbidden(err) && u.msg.Properties != nil && isUser(u.msg.Properties.UserID, user) {
+		return s.sendToBack(ctx, u, "")
 	}
 	return err
 }
 
 // sendToBack is one try at [Source.moved], with user as the one name the copy
 // may keep in its user-id.
-func (s *Source) sendToBack(ctx context.Context, m *amqp.Message, user string) error {
-	out := backCopy(m, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
-	out.Annotations[annotationUndecodableMoves] = int64(clampAttempt(movesBefore(m))) + 1
+func (s *Source) sendToBack(ctx context.Context, u undecoded, user string) error {
+	out := backCopy(u.msg, s.b.profile.Dedup, s.b.profile.Delay, s.b.profile.Attempt)
+	out.Annotations[annotationUndecodableMoves] = int64(clampAttempt(movesBefore(u.msg))) + 1
 	restateUserID(out, user)
+	u.annotateOrigin(out)
 	link, err := s.back.take(ctx, s.address)
 	if err != nil {
 		return err
@@ -1031,7 +1178,7 @@ func (s *Source) outstanding() []*held {
 // a round trip, and is left out when there is no credit or nothing to give back.
 // Artemis and Classic count neither, and do not answer go-amqp's drain.
 func (s *Source) releaseAll(ctx context.Context, rcv client.Receiver) {
-	unseen := prefetched(nil, rcv)
+	unseen := prefetched(ctx, nil, rcv)
 	w := s.window.stats()
 	if w.Held+len(unseen) > 0 && w.Issued > len(unseen) && strings.EqualFold(s.b.facts.Product, "RabbitMQ") {
 		// go-amqp sends nothing under a context that has ended, so an answer
@@ -1039,7 +1186,7 @@ func (s *Source) releaseAll(ctx context.Context, rcv client.Receiver) {
 		dctx, cancel := context.WithTimeout(ctx, min(time.Second, s.b.cfg.OperationTimeout/2))
 		_ = rcv.DrainCredit(dctx, nil)
 		cancel()
-		unseen = prefetched(unseen, rcv)
+		unseen = prefetched(ctx, unseen, rcv)
 	}
 	s.releaseOutstanding(ctx, rcv)
 	for _, m := range unseen {
@@ -1048,11 +1195,21 @@ func (s *Source) releaseAll(ctx context.Context, rcv client.Receiver) {
 }
 
 // prefetched appends the messages the library holds and no fetch has taken.
-func prefetched(to []*amqp.Message, rcv client.Receiver) []*amqp.Message {
-	for m := rcv.Prefetched(); m != nil; m = rcv.Prefetched() {
+// Receive returns them under a context that has ended too, and those go-amqp could
+// not decode with them, which Prefetched stops in front of.
+func prefetched(ctx context.Context, to []*amqp.Message, rcv client.Receiver) []*amqp.Message {
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+	for {
+		m, err := rcv.Receive(ended, nil)
+		if bad, ok := errors.AsType[*amqp.DecodeError](err); ok {
+			m = bad.Message
+		}
+		if m == nil {
+			return to
+		}
 		to = append(to, m)
 	}
-	return to
 }
 
 // releaseOutstanding hands back every delivery this source has handed out and
@@ -1312,6 +1469,7 @@ func (s *Source) receiverOptions() *amqp.ReceiverOptions {
 		Credit:                    -1,
 		SettlementMode:            s.b.cfg.ReceiverSettle.amqpMode(),
 		RequestedSenderSettleMode: SenderSettleUnsettled.amqpMode(),
+		DeliverUndecodable:        true,
 	}
 	s.b.cfg.Consumer.apply(opts)
 	return opts

@@ -179,8 +179,8 @@ github.com/hashicorp/go-uuid v1.0.2/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/b
 github.com/hashicorp/go-uuid v1.0.3/go.mod h1:6SBZvOh/SIDV7/2o3Jml5SYk/TvGqwFJ/bN7x4byOro=
 github.com/hashicorp/go-uuid v1.0.4 h1:ZrN80XjMzpRYk+2FxMDy2A2zz0d5QjJ7GMFSkZLj12A=
 github.com/hashicorp/go-uuid v1.0.4/go.mod h1:x2Ds7vSkQ2n/yQj8Synnxmt0zt1l26uCAjxIhChisLU=
-github.com/iqhive/go-amqp v1.8.0 h1:T7o6FNrNqCuX06Sz3rHIiCx2e2jlpNdpN+riQQMxylc=
-github.com/iqhive/go-amqp v1.8.0/go.mod h1:GJqBoEIfKXnzxWLTQfmnG5wRxLacc0YZZZmcmT1OzuY=
+github.com/iqhive/go-amqp v1.9.0 h1:xzsIHAO8CiKCr8IL+ELUhu36sBm6hpFM36fF0UWjMMo=
+github.com/iqhive/go-amqp v1.9.0/go.mod h1:GJqBoEIfKXnzxWLTQfmnG5wRxLacc0YZZZmcmT1OzuY=
 github.com/iqhive/go-nsq v1.2.0 h1:1LtIlfs436u+wuzcnzH3UUF8cLmWh87drMxNbfj9H3s=
 github.com/iqhive/go-nsq v1.2.0/go.mod h1:lEdjwACdbvBwUr5YIlye6FDsgvxrP6f/NO8wyS39vq4=
 github.com/jcmturner/aescts/v2 v2.0.0 h1:9YKLH6ey7H4eDBXW8khjYslgyqG2xZikXP0EQFKrle8=

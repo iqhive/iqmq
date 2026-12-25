@@ -925,6 +925,16 @@ func TestSettlerDeadLetterCopyOfACopyCarriesOnlyItsOwnAttempt(t *testing.T) {
 	}
 }
 
+// TestADeadLetterCopyKeepsTheFooter: the footer is a part of the message, and
+// what a producer signs it with goes there. The copy used to lose it.
+func TestADeadLetterCopyKeepsTheFooter(t *testing.T) {
+	m := message("tag-1", "signed")
+	m.Footer = amqp.Annotations{"x-opt-signature": "s"}
+	if cp := deadLetteredCopy(t, testProfile(), m); cp.Footer["x-opt-signature"] != "s" {
+		t.Errorf("the copy's footer is %v, want the original's", cp.Footer)
+	}
+}
+
 // deadLetteredCopy delivers m to a source of a profile p with a dead-letter
 // address, dead-letters it, and returns the one copy the address received.
 func deadLetteredCopy(t *testing.T, p aq.Profile, m *amqp.Message) *amqp.Message {

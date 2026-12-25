@@ -32,7 +32,7 @@ the settlement boundary it measures as well.
 
 | Baseline | Client | Pinned version | Confirmation boundary |
 |---|---|---|---|
-| `goamqp` | github.com/iqhive/go-amqp | `github.com/iqhive/go-amqp@v1.8.0` | AMQP 1.0 settled disposition from the broker (Sender.Send) |
+| `goamqp` | github.com/iqhive/go-amqp | `github.com/iqhive/go-amqp@v1.9.0` | AMQP 1.0 settled disposition from the broker (Sender.Send) |
 
 The configured harness images are
 **`apache/activemq-artemis:2.44.0-alpine`** and
@@ -65,7 +65,7 @@ Checked while building the native baselines and then re-checked against the
 pinned containers; re-verify when a pin moves. Three of the rows below changed
 when the measurements came in — see "What the measurements changed" underneath.
 
-- **Clients.** github.com/iqhive/go-amqp, a fork of the actively maintained MIT-licensed AMQP 1.0 client github.com/Azure/go-amqp carrying one decoding fix, is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
+- **Clients.** github.com/iqhive/go-amqp, a fork of the actively maintained MIT-licensed AMQP 1.0 client github.com/Azure/go-amqp carrying fixes of its own, is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
   _Verified against: go-amqp v1.7.0 README.md and LICENSE; internal/activemq/protocol/stomp.go's measured FeatureServerFilter row._
 - **Routing type.** Artemis decides the routing type of an auto-created address from the link's capabilities: a sender or receiver that declares the "queue" capability gets an ANYCAST address and queue, and without it the broker falls back to its default-address-routing-type. That is how the goamqp baseline gets a queue to measure and it is not how this driver works: this driver creates no topology at all, expects auto-creation to be off, and states the routing type explicitly, because a multicast address with a durable queue per subscription is what fan-out needs and an anycast address is not.
   _Verified against: Artemis AMQP documentation; verified by the goamqp baseline's link options; drivers/activemq/admin.go's queueConfiguration._
@@ -269,14 +269,14 @@ Classic moves it to the dead-letter queue, `ActiveMQ.DLQ` by default, if it was
 published as persistent and discards it if not, which is Classic's default for
 any message it dead-letters (measured on 2.44.0 and 6.2.0).
 
-**A message go-amqp cannot read stops the consumer.** go-amqp v1.8.0 closes the
-link when a message holds a `char` or a decimal anywhere, such as a JMS
-`MapMessage` with a `char` entry, a map with a binary, a list or a map as a
-key, or values nested more than 64 levels deep. The driver never sees that
-message to settle it. The broker offers it again on the next link, so every
-`Receive` fails with `Unavailable`, and a consumer alone on its queue gets
-nothing from behind it until another client takes it off. Neither broker's
-redelivery limit ends that: one consumer met the same message 11,384 times in
+The same goes for a message that go-amqp, the client library, cannot decode: a
+map with a binary, a list or a map as a key, an array of lists, of chars or of
+decimals, or values nested more than 64 levels deep. Up to v1.1.6 such a message
+stopped the consumer, and so did one that holds a `char` or a decimal anywhere,
+such as a JMS `MapMessage` with a `char` entry. go-amqp closed the link without
+settling the message, the broker offered it again on the next link, and a
+consumer alone on its queue got nothing from behind it. Neither broker's
+redelivery limit ended that: one consumer met the same message 11,384 times in
 10 seconds on Artemis 2.44.0 and 227 times on Classic 6.2.0.
 
 ## Ack / nack / extend mapping

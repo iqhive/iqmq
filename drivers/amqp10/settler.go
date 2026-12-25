@@ -695,14 +695,12 @@ func backCopy(src *amqp.Message, dedup SlotRule, delay DelayRule, attempt Attemp
 		{Slot: SlotMessageAnnotation, Key: annotationDeliveryCount},
 		{Slot: SlotMessageAnnotation, Key: annotationUndecodableMoves},
 	}
-	out := &amqp.Message{
-		Header:                freshHeader(src.Header),
-		Properties:            src.Properties,
-		ApplicationProperties: withoutKeys(src.ApplicationProperties, SlotApplicationProperty, drop[:]),
-		Data:                  src.Data,
-		Value:                 src.Value,
-		Sequence:              src.Sequence,
-	}
+	// A copy of the message itself, because what go-amqp could not decode of it
+	// is kept where only go-amqp sees it.
+	out := *src
+	out.DeliveryTag, out.DeliveryAnnotations = nil, nil
+	out.Header = freshHeader(src.Header)
+	out.ApplicationProperties = withoutKeys(src.ApplicationProperties, SlotApplicationProperty, drop[:])
 	annos := make(amqp.Annotations, len(src.Annotations)+2)
 	for k, v := range src.Annotations {
 		if !droppedAnnotation(k, drop[:]) {
@@ -710,7 +708,7 @@ func backCopy(src *amqp.Message, dedup SlotRule, delay DelayRule, attempt Attemp
 		}
 	}
 	out.Annotations = annos
-	return out
+	return &out
 }
 
 // restateUserID moves the `user-id` of out, a copy of another message, to
@@ -853,6 +851,12 @@ const annotationDeliveryCount = "x-delivery-count"
 // It is the drivers' own: no handler is given it, and a caller's header of that
 // name is reserved ([Profile.brokerHeader]).
 const annotationUndecodableMoves = "x-iqmq-undecodable-moves"
+
+// annotationOriginUserID is where a move to the back puts [HeaderOriginUserID]
+// when go-amqp could not decode the message's application properties, which the
+// copy has as they came and cannot have twice. RabbitMQ takes no annotation
+// whose name does not start with "x-".
+const annotationOriginUserID = "x-" + HeaderOriginUserID
 
 // The settler's refusals.
 var (

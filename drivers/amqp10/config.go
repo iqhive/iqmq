@@ -31,7 +31,7 @@ const (
 	// is a constant rather than a build-info lookup because a driver's own
 	// report must not depend on whether it was built with module
 	// information.
-	ClientVersion = "v1.8.0"
+	ClientVersion = "v1.9.0"
 )
 
 // DefaultPort is the port an address that names none is dialled on: 5672 for

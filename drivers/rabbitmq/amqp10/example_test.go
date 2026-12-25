@@ -174,10 +174,10 @@ func ExampleConformanceHarness() {
 	cfg := rmq10.Config{Addrs: []string{"amqp://127.0.0.1:5672"}, DeadLetter: true}
 	h := rmq10.ConformanceHarness(cfg, testkit.EvidenceContainer, testkit.Broker{Image: "rabbitmq:4.1-management"})
 	fmt.Println(h.Driver + "/" + h.Profile)
-	fmt.Println("client:", core.ClientModule, core.ClientVersion)
+	fmt.Println("client:", core.ClientModule)
 	fmt.Println("fidelity:", h.Fidelity)
 	// Output:
 	// rabbitmq/amqp10
-	// client: github.com/iqhive/go-amqp v1.8.0
+	// client: github.com/iqhive/go-amqp
 	// fidelity: 5000
 }

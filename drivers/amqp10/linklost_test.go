@@ -788,7 +788,7 @@ type pausingReceiver struct {
 // Receive receives from the peer, then stops if the pause is armed.
 func (r *pausingReceiver) Receive(ctx context.Context, opts *amqp.ReceiveOptions) (*amqp.Message, error) {
 	m, err := r.Receiver.Receive(ctx, opts)
-	if err == nil {
+	if _, undecodable := errors.AsType[*amqp.DecodeError](err); err == nil || undecodable {
 		r.d.park(&r.d.receive)
 	}
 	return m, err

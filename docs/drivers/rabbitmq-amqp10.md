@@ -21,7 +21,7 @@ boundary is reached by a different mechanism.
 
 | Baseline | Client | Pinned version | Confirmation boundary |
 |---|---|---|---|
-| (none yet) | github.com/iqhive/go-amqp | `github.com/iqhive/go-amqp@v1.8.0` | would be: the peer's `accepted` disposition on a durable quorum queue |
+| (none yet) | github.com/iqhive/go-amqp | `github.com/iqhive/go-amqp@v1.9.0` | would be: the peer's `accepted` disposition on a durable quorum queue |
 
 **The version gate is this driver's headline behaviour.** `Open` refuses a
 broker that reports anything below **RabbitMQ 4.0** with `mq.ErrUnsupported`
@@ -261,16 +261,24 @@ in the queue twice. With `Config.DeadLetter` the delivery is rejected instead,
 and the queue's dead-letter exchange takes it. `Source.Undecodable` counts
 both.
 
-**A message go-amqp cannot read is not covered, and stops the consumer.**
-go-amqp v1.8.0 closes the link when a message holds a `char` or a decimal
-anywhere, such as a JMS `MapMessage` with a `char` entry, a map with a binary, a
-list or a map as a key, or values nested more than 64 levels deep. The driver
-never sees that message to settle it, with or without `Config.DeadLetter`.
-RabbitMQ offers it again on the next link, so every `Receive` fails with
-`Unavailable`, and a consumer alone on its queue gets nothing from behind it
-until another client takes it off. A quorum queue's delivery limit does not end
-that: one consumer met the same message 2,033 times in 10 seconds there, and
-5,854 times on a classic queue (measured on 4.3.5).
+It also covers a message that go-amqp, the client library, cannot decode: a map
+with a binary, a list or a map as a key, an array of lists, of chars or of
+decimals, or values nested more than 64 levels deep. The copy has the part
+go-amqp could not decode byte for byte, but for the annotations. Up to v1.1.6
+such a message stopped the consumer, and so did one that holds a `char` or a
+decimal anywhere, such as a JMS `MapMessage` with a `char` entry. go-amqp closed
+the link without settling the message, RabbitMQ offered it again on the next
+link, and a consumer alone on its queue got nothing from behind it. One met the
+same message 2,033 times in 10 seconds on a quorum queue, whose delivery limit
+did not end it, and 5,854 times on a classic one (measured on 4.3.5).
+
+**A message whose annotations go-amqp cannot decode loses them all in the
+move.** They can name more routing keys, and the copy needs them for its number
+of moves, as the next paragraphs say. The consumer receives the message on its
+next round, with its properties, headers and body, if go-amqp can decode those.
+An AMQP 0-9-1 producer makes such a message with an `x-` header nested more than
+64 levels deep. With `Config.DeadLetter` it goes to the dead-letter exchange as
+it came.
 
 The copy leaves out the `x-cc` annotation, the more routing keys the
 original's producer chose: an AMQP 1.0 producer's, or the `CC` header of an
@@ -312,10 +320,11 @@ it first. A client closed under a move can leave one extra copy behind.
 The copy leaves out a `user-id` that is not the consumer's own user too, because
 RabbitMQ refuses a transfer that names anybody but the one logged in, and names
 the original producer in the `iqmq-amqp-origin-user-id` application property,
-which nothing verifies (see [AMQP 1.0](amqp10.md#dead-letter-queue)). An
-early build of this move kept the property. One message from another user was
-then refused as unauthorised, and the consumer dropped it and every later
-message it could not decode.
+which nothing verifies (see [AMQP 1.0](amqp10.md#dead-letter-queue)). Where
+go-amqp cannot decode the application properties the name is in the
+`x-iqmq-amqp-origin-user-id` annotation. An early build of this move kept the
+property. One message from another user was then refused as unauthorised, and the
+consumer dropped it and every later message it could not decode.
 
 **Moving it takes publish access to the queue.** A consumer whose user may
 read the queue and not write to it is refused the move. That refusal is final
@@ -327,10 +336,12 @@ core's `Backend.Stats().MovesAbandoned` counts each one.
 
 A copy the broker rejects for another reason is not final, because the reason
 can pass: a queue at its `max-length` with `overflow: reject-publish` rejects
-the copy as `amqp:resource-limit-exceeded` until it has room. The original
-comes back with its attempt counted, `Undecodable` counts the round, and the
-move is tried again on the next round. A move that fails for any other
-reason, a link that went, gives the original back the same way.
+the copy as `amqp:resource-limit-exceeded` until it has room. Nor is the
+refusal of a copy whose properties go-amqp could not decode, because they may
+name another user. The original comes back with its attempt counted,
+`Undecodable` counts the round, and the move is tried again on the next round. A
+move that fails for any other reason, a link that went, gives the original back
+the same way.
 
 **A delivery whose move keeps failing is given back 20 times, then dropped or
 dead-lettered.** The bound is the delivery's own `delivery-count`, which

@@ -23,29 +23,51 @@ wire.
 | github.com/iqhive/go-amqp | see `drivers/amqp10/go.mod` | connection, session, sender and receiver links, dispositions, manual credit |
 
 The client is iqhive's fork of github.com/Azure/go-amqp, under its own module
-path. Its v1.8.0 is upstream's main at 50f41d0 plus one fix: upstream's
-v1.7.0, the latest release, stores a decoded map key in a Go map without
-checking that Go can hash it, so a message whose annotations, footer or body
-map has a list, a binary, or a described type holding one as a key panicked in
-the client's receiver goroutine, which no caller can recover, and one such
-message from any producer the broker relays ended the consumer's process. The
-fork refuses such a key as a decoding error, which closes the link. The fix is
-offered upstream (Azure/go-amqp#390), and the driver moves back to upstream once
-a release carries it.
+path. Its v1.9.0 is upstream's main at 99c560a, without Azure/go-amqp#397, plus
+four fixes.
 
-Upstream's main also brings three changes v1.7.0 did not have. A received frame
+- Upstream's v1.7.0, the latest release, stores a decoded map key in a Go map
+  without checking that Go can hash it, so a message whose annotations, footer
+  or body map has a list, a binary, or a described type holding one as a key
+  panicked in the client's receiver goroutine, which no caller can recover, and
+  one such message from any producer the broker relays ended the consumer's
+  process. The fork refuses such a key as a decoding error. The fix is offered
+  upstream (Azure/go-amqp#390).
+- Upstream closes the link over a message it cannot decode, without settling
+  it. The broker offers the message again on the next link, so the consumer
+  never gets past it. With `ReceiverOptions.DeliverUndecodable`, which this
+  driver sets, the fork hands the message over with the error and keeps the
+  sections it could not decode as they came. The driver settles it as
+  [`Profile.Undecodable`](#ack-nack-extend-mapping) says. The fork also
+  decodes a `char` and the three decimals, which upstream does not.
+- Upstream closes the connection, with every link on it, when a client begins
+  more sessions than the peer allows, and can hang for good over it. The fork
+  refuses that session alone, and what needed it fails with
+  `ResourceExhausted`.
+- Upstream marks a pre-settled message of several frames as settled in the last
+  one only. RabbitMQ
+  [drops a message sent that way](rabbitmq-amqp10.md#publish-path-confirmation-boundary).
+  The fork marks every frame.
+
+The driver moves back to upstream once a release carries them all.
+
+Azure/go-amqp#397 has the client abort a message whose publish gave up part-way
+when the next one is sent. ActiveMQ Classic 6.2.0 answers nothing that comes on
+the link after that and does not close it either, so the publisher stops for
+good. This driver [replaces the link](#publish-path-confirmation-boundary)
+instead.
+
+Upstream's main also brings changes v1.7.0 did not have. A received frame
 larger than the connection's `Config.MaxFrameSize` (64 KiB by default) is a
 connection error; a conforming peer never sends one, and a large message still
 arrives split across frames of that size. A value nested more than 64 levels
-deep (lists, maps, arrays, described types) is a decoding error, which closes
-the link, where it used to be decoded however deep it went. And a receiver's
-own message size limit is kept when the peer advertises none, which changes
-nothing here, since the driver sets none. A delivery go-amqp cannot decode,
-for either reason, for an unhashable key, or because it holds a `char` or a
-decimal, is given back by the link's close and offered again. This driver never
-sees it to settle it. A consumer alone on the queue gets nothing from behind it
-until another client takes it off, and several get past it only at a small
-`Prefetch`.
+deep (lists, maps, arrays, described types) is a decoding error, where it used
+to be decoded however deep it went. A publish whose context ends as its
+connection is lost returns, where up to v1.1.6 it could hang for good (7 times
+in about 5,100 lost connections, with 64 publishers). A `Config.MaxFrameSize` of
+512, the smallest the protocol allows, is used and not replaced by the default.
+And a receiver's own message size limit is kept when the peer advertises none,
+which changes nothing here, since the driver sets none.
 
 The native baseline for AMQP 1.0 lives with the profile that has a broker to
 measure against; this module measures the protocol mapping, which is variant
@@ -216,15 +238,15 @@ back first and waits for the answer: a round trip, for a second at most.
 | `Nack(drop)` | `rejected` with `amqp:not-allowed` |
 | `ExtendLease` | **unsupported**: a delivery is this receiver's for as long as the link lives, so there is no deadline to extend |
 
-A message the mapper cannot represent never reaches a caller, and
-`Profile.Undecodable` says what happens to it. `Source.Undecodable` counts
-them all. The default answers it with `modified`, the attempt counted and the
-link marked as one not to redeliver to, rather than released or rejected:
-releasing it would have the broker hand it straight back for ever, and
-rejecting it would destroy or dead-letter a message whose only fault is a body
-shape iqmq has no field for. That is what Artemis does with it. A broker can
-read the same outcome differently, and RabbitMQ 4 reads `undeliverable-here`
-as a rejection, so a profile can choose instead:
+A message that go-amqp cannot decode, or that the mapper cannot represent, never
+reaches a caller, and `Profile.Undecodable` says what happens to it.
+`Source.Undecodable` counts them all. The default answers it with `modified`,
+the attempt counted and the link marked as one not to redeliver to, rather than
+released or rejected: releasing it would have the broker hand it straight back
+for ever, and rejecting it would destroy or dead-letter a message whose only
+fault is a value this client cannot read. That is what Artemis does with it. A
+broker can read the same outcome differently, and RabbitMQ 4 reads
+`undeliverable-here` as a rejection, so a profile can choose instead:
 
 - `UndecodableToBack` publishes a copy to the back of the source's own address
   and accepts the original once the broker has accepted the copy. The move runs
@@ -254,6 +276,12 @@ as a rejection, so a profile can choose instead:
   `Stats.MovesRepeated` counts the deliveries that had been moved before. Up to
   v1.1.6 there was no wait, and such a message went round an otherwise empty
   queue at the broker's speed.
+
+  A copy has the sections go-amqp could not decode byte for byte, behind the
+  ones it could. Message annotations it could not decode are left out, because
+  the count goes there and because a broker can act on them again. The next
+  consumer receives the message without them if go-amqp can decode the rest. A
+  copy of a message whose header it could not decode is durable.
 - `UndecodableRejected` rejects it, for a broker whose dead-letter policy
   routes a rejection.
 
@@ -338,7 +366,9 @@ broker knows the user by. Under another mechanism, or on a connection you opened
 yourself, no copy keeps the property, because a property the broker refuses
 would cost the message. The same goes for a user with RabbitMQ's `impersonator`
 tag, who may send any `user-id`. An `iqmq-amqp-origin-user-id` that is already
-there stays as it is.
+there stays as it is. A copy `UndecodableToBack` makes of a message whose
+application properties go-amqp cannot decode has the name in the message
+annotation `x-iqmq-amqp-origin-user-id` instead.
 
 Treat `iqmq-amqp-origin-user-id` as a hint. Any producer can set it and nothing
 verifies it, unlike a `user-id` RabbitMQ has accepted.
@@ -395,7 +425,9 @@ second costs one more copy and one more ambiguity window.
 
 `Message.Headers` become **application properties**, typed: a value that is
 valid UTF-8 travels as an AMQP string and one that is not travels as binary and
-comes back byte for byte. A duplicate key cannot exist, because
+comes back byte for byte. A value of another type, which only another client
+sends, arrives as text: a number, a decimal or a `char` as it is written, a
+timestamp in RFC 3339. A duplicate key cannot exist, because
 application-properties is a map — `MetadataPortableEnvelope` and
 `MetadataAdaptive` carry a repeated key in the envelope instead.
 

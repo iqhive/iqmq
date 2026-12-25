@@ -1129,6 +1129,10 @@ func TestMappingRendersForeignSimpleValues(t *testing.T) {
 			"sym":  amqp.Symbol("symbolic"),
 			"time": when,
 			"uuid": uuid,
+			"char": amqp.Char('é'),
+			"d32":  amqp.Decimal32(0x32800007),
+			"d64":  amqp.Decimal64(0xb180000000003039),
+			"d128": amqp.Decimal128{0: 0x30, 1: 0x3c, 15: 0x7b},
 			"null": nil,
 		},
 	}
@@ -1138,7 +1142,7 @@ func TestMappingRendersForeignSimpleValues(t *testing.T) {
 		t.Fatalf("Decode: %v", err)
 	}
 	if lossy != 0 {
-		t.Fatalf("the decode could not represent %d of nine simple AMQP values", lossy)
+		t.Fatalf("the decode could not represent %d of the simple AMQP values", lossy)
 	}
 	for _, want := range []struct{ key, val string }{
 		{"i64", "-7"},
@@ -1149,6 +1153,10 @@ func TestMappingRendersForeignSimpleValues(t *testing.T) {
 		{"sym", "symbolic"},
 		{"time", when.Format(time.RFC3339Nano)},
 		{"uuid", "01234567-89ab-cdef-0123-456789abcdef"},
+		{"char", "é"},
+		{"d32", "7"},
+		{"d64", "-123.45"},
+		{"d128", "1.23"},
 	} {
 		v, ok := got.Headers.Get(want.key)
 		if !ok || string(v) != want.val {

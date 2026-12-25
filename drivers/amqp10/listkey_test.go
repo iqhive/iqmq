@@ -30,10 +30,9 @@ var unhashableKeyMessages = map[string]string{
 // consumer process that receives it, measured through ActiveMQ Classic 6.2.0
 // with a STOMP producer sending JMS_AMQP_NATIVE. The decode here is that same
 // function, Message.Unmarshal, run on the test's goroutine so the panic can be
-// caught. A fixed client refuses the message with an error, which closes the
-// link, and the process survives: github.com/iqhive/go-amqp v1.8.0, the fork
-// drivers/amqp10 requires, is upstream's main with that fix (offered upstream
-// as Azure/go-amqp#390).
+// caught. A fixed client refuses the message with an error, and the process
+// survives: github.com/iqhive/go-amqp, the fork drivers/amqp10 requires, has
+// that fix since v1.8.0 (offered upstream as Azure/go-amqp#390).
 //
 // It skips, saying so, if the module links a go-amqp known to panic, after
 // checking that it still does, which is how it guards a move back to upstream

@@ -145,10 +145,13 @@ type Receipt interface {
 // is built out of: one blocking wait followed by a non-blocking drain, so that a
 // fetch of a batch costs one wait rather than one per message.
 type Receiver interface {
-	// Receive blocks until a message arrives, ctx is done or the link dies.
+	// Receive blocks until a message arrives, ctx is done or the link dies. On
+	// a link attached with DeliverUndecodable a message the library cannot
+	// decode is in an [amqp.DecodeError], and the link goes on.
 	Receive(ctx context.Context, opts *amqp.ReceiveOptions) (*amqp.Message, error)
 	// Prefetched returns a message the library already holds, or nil. It never
-	// blocks and never waits on the peer.
+	// blocks and never waits on the peer. It returns nil in front of a message
+	// the library cannot decode as well, which only Receive takes.
 	Prefetched() *amqp.Message
 	// IssueCredit adds link credit, which is how a manually credited receiver
 	// asks the peer for more messages.
