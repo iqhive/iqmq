@@ -1792,13 +1792,33 @@ func (s *Source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 	}
 }
 
-// errBufferReplaced is [Source.fetchOnce]'s answer when the buffer it waited
-// on was replaced with no reason recorded and the source still open, which is
-// a reset; [Source.Fetch] then waits on the new buffer. It never leaves Fetch.
-var errBufferReplaced = errors.New("iqmq/activemq/stomp: the buffer was replaced under a parked fetch")
+// errBufferReplaced is [Source.fetchOnce]'s answer when its buffer was replaced
+// before it waited, or while it waited with no reason recorded and the source
+// still open, which is a reset; [Source.Fetch] then starts again with the new
+// buffer. It never leaves Fetch.
+var errBufferReplaced = errors.New("iqmq/activemq/stomp: the buffer was replaced under a fetch")
 
 // fetchOnce is one wait on the live buffer.
+//
+// It takes the buffer before it asks whether the source is subscribed. Whatever
+// ends a subscription records that first and closes the buffer after
+// ([Source.swapBuffer]), so the fetch either gets the answer or holds the
+// buffer that is closed. Taken after the question, the buffer could be the
+// fresh one that an end had just put there. Nothing fills or closes that one
+// until a fetch subscribes again, and the fetch that would have was waiting on
+// it: Run gives its fetch no deadline, so the consumer received nothing more
+// while Run went on and the client reported itself Ready. Measured, with busy
+// consumers whose connections the server dropped again and again:
+//
+//	401847 drops, 22 consumers stopped for good
+//
+// A buffer that has been replaced by the time the question is answered belongs
+// to a subscription that has gone, and this fetch may have replaced it itself
+// to subscribe again. What it still holds and the error its pump recorded are
+// not this fetch's answer, so the fetch starts again. It cannot spin: every new
+// start takes another replacement.
 func (s *Source) fetchOnce(ctx context.Context, dst []mq.DriverDelivery) (int, error) {
+	buf := s.buffer()
 	// A subscription whose connection died is re-established here rather
 	// than by the supervisor, for the reason `drivers/amqp10` gives: the
 	// generation bump and the invalidation are EAGER because they are the
@@ -1817,7 +1837,9 @@ func (s *Source) fetchOnce(ctx context.Context, dst []mq.DriverDelivery) (int, e
 		}
 		return 0, err
 	}
-	buf := s.buffer()
+	if s.buffer() != buf {
+		return 0, errBufferReplaced
+	}
 	n, err := buf.Fetch(ctx, dst)
 	if n > 0 {
 		return n, nil
@@ -2453,6 +2475,10 @@ func (s *Source) buffer() *driverkit.PushAdapter {
 // whatever it held, which is correct -- those deliveries were never handed to
 // a caller and are still the broker's, unacknowledged -- and the fresh buffer
 // is what the re-subscription fills.
+//
+// The caller has already recorded what makes [Source.ensureSubscribed] refuse
+// the old subscription or replace it. A fetch that has not parked yet finds
+// that or holds the buffer closed here ([Source.fetchOnce]).
 //
 // The replacement is skipped once the source is closing, so that a close
 // cannot be undone by a racing failure.
