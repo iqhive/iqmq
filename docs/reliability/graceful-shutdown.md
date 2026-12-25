@@ -190,7 +190,20 @@ Its context is cancelled when the drain timeout expires — or earlier, if you
 passed `Shutdown` a context with a nearer deadline. A prompt `Close` does not
 drain, so it cancels the context at once, as it closes the source under the
 handler. A handler that respects its context stops; a handler that does not
-is abandoned, its delivery is unsettled, and the message comes back.
+is abandoned, its delivery is unsettled, and the message comes back. What the
+run still holds behind it goes back to the broker, and no handler is called for
+it. Two kinds of message are still handed to the handler, with the context that has
+ended: one that the broker would drop instead of delivering it again, as JetStream
+does after `MaxDeliver` deliveries (from `RunBatch` with the rest of its batch), and any
+that a run without an order holds on a driver that cannot extend a lease. One that a
+middleware had postponed is not among them. It goes back as soon as the run is told to
+stop.
+
+On SQS and Redis, what goes back that way can take up to a lease to reach another
+consumer. Those drivers cannot return a message once its source has closed, which
+it has after a `Close` and after a `Shutdown` that ran out of time. End `Run`'s
+context and wait for `Run` to return before you close anything, and the messages go
+back while the source is still open.
 
 The error a handler returns once its context has been cancelled for the
 shutdown is not counted against the message. The runner gives the delivery

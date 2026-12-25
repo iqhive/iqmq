@@ -211,10 +211,48 @@ HTTP client sets no timeout of its own, so the poller waited for ever while
 Health stayed `Ready` and the consumer received nothing. `drivers/snssqs`
 consumes through this poller and has the same bound.
 
-The bound is the backpressure. A poller blocked pushing into a full ring stops
-asking the service for messages, which is the only flow control a long poll
-has; a push adapter that buffered without bound would turn a slow consumer
-into unbounded memory, which the specification forbids.
+The bound is the backpressure. A poller asks the service for messages once the
+ring has room for them, which is the only flow control a long poll has. The ring
+takes one answer for each poller, so the driver holds up to `Pollers` ×
+`MaxMessages` messages, 10 by default, ahead of the `Prefetch` your consumer asked
+for. A poller asks again when the ring has room for a whole answer.
+
+Two things are different for a consumer that takes several messages at once, as
+`RunBatch` and `Receive` do, or that finds fewer than it has room for:
+
+- The ring takes four times what the consumer took at once lately, up to the
+  `Prefetch` and one answer. A batch is what one fetch finds in the ring, and with
+  less there the batches would be smaller. What a run takes first, to fill its
+  `Prefetch`, does not count.
+- A poller asks again when the ring has room for as many messages as the last
+  answers brought. The service often sends fewer than it was asked for. One message
+  in the ring would otherwise keep the poller from asking, and your consumer would
+  get that one. A full answer after short ones can take the ring over its size, by
+  less than one answer.
+
+In one case that costs `Run` some throughput: one poller, a `Prefetch` equal to the
+concurrency, and handlers quicker than two round trips to the service. The run
+then waits a round trip for some of the answers. With 10 ms for a round trip it
+handled up to 18% fewer messages than under v1.1.6, and up to 5% fewer with two
+pollers. With a `Prefetch` of twice the concurrency there was no difference. A
+program with one poller that takes one message at a time with `Receive`, and does
+not wait for the acknowledgement, gets about half: 526 messages a second and not
+997, at one millisecond a message and 10 ms for a round trip. With two pollers there
+was no difference there either.
+
+The visibility windows run while the messages are in the ring. The driver keeps them
+open for as long as the consumer goes on fetching or settling: it extends those with
+less than half of a window left, in one `ChangeMessageVisibilityBatch` per 10. It
+lets go of them once the consumer has done neither for a window longer than its
+longest pause of late, and the messages go to the other consumers of the queue. Its
+handlers hang then, or the program has stopped. A long pause counts for two windows
+after it: a consumer that stops again within that time keeps its messages for as
+long as the pause took, and up to two windows more. `DeliveryInfo.ReceivedAt` of
+a message that was extended in the ring is when that was asked for, so that
+`LeaseExpires` is still one window later. Up to v1.1.6 the ring took as many
+messages as the `Prefetch` and each poller held one more answer, nothing extended
+any of them, and behind a slow run their windows closed before anybody fetched
+them.
 
 A received message whose MD5 digest is not the digest of its body may not
 carry the body that was stored. It is left on the queue and comes back when
@@ -231,8 +269,8 @@ a FIFO queue the later messages of its group in the same answer are left on
 the queue with it, as for an undecodable message (see
 [Ordering](#ordering)).
 
-`Close` makes visible again what the ring holds and what a parked poller was
-still admitting, in one `ChangeMessageVisibilityBatch` per 10. It leaves
+`Close` makes visible again what the ring holds and what a poller was still
+admitting, in one `ChangeMessageVisibilityBatch` per 10. It leaves
 alone a message whose window has closed, or is within `Config.LeaseGuard` of
 closing: that message is visible already and may be another consumer's, and
 on the reading of the service the driver plans for, a release naming its
@@ -366,6 +404,10 @@ is the holder's to order, so a caller that fetches several of a group with
 `Receive` and requeues one of them requeues the rest too, or settles them in
 order.
 
+A message whose window closes before it is settled takes the later ones of its
+group that are still in the driver with it. They come again behind it, and each
+counts one more receive.
+
 **What giving a message back costs.** A message given back is received again,
 and the service counts every receive, so its count rises once for each failure
 of the message ahead of it, though it never failed itself. Nothing can undo
@@ -422,6 +464,11 @@ Give a consumer of the first three kinds the `Prefetch` it takes at a time (one,
 under `OrderingStopOnFailure`). Only `Config.MaxMessages = 1`, or a `Prefetch`
 of one, gives nothing back whatever else the consumer holds.
 
+A small `Prefetch` costs time when the queue has few groups. `Run` gives each group
+to one worker and fetches no more while the next message is for a worker that has
+enough to do, so others stand idle. 600 messages of one second in 10 groups took 16
+workers 320 seconds with a `Prefetch` of 32, and 146 with the default of 128.
+
 `Config.MaxMessages = 1` makes every receive one message, so a group never has
 two messages in flight, nothing is ever given back, and the counts stay exact;
 order holds as well. Its cost, measured through `Run` against the pinned
@@ -447,30 +494,39 @@ the FIFO profile alone, and a unique group per message would silently turn the
 profile a caller chose for its ordering into an unordered one. The cost is
 throughput, because one group is serial.
 
-### What an ordered run costs
+### What the extensions cost
 
-`Run` under `mq.OrderingStrict` or `mq.OrderingStopOnFailure` extends the window
-of every message it has fetched and still holds after three quarters of the
-visibility timeout ([ordering](../concepts/ordering.md#what-ordering-does-to-a-failure)).
-Each extension is a `ChangeMessageVisibility` call for one message, and AWS bills
-it as a request. With 128 messages held at a 30 second timeout that is 5.7 calls
-a second.
+A run extends the visibility window of a message that waits for a worker [for
+longer than five eighths of
+it](../concepts/acks-and-leases.md#the-wait-for-a-worker-counts-too), and `Run`
+under `mq.OrderingStrict` or `mq.OrderingStopOnFailure` that of every message it
+still holds after three quarters of it
+([ordering](../concepts/ordering.md#what-ordering-does-to-a-failure)). Each of
+these extensions is a `ChangeMessageVisibility` call for one message, and AWS bills
+it as a request. With 128 messages held at a 30 second timeout that is up to 6.8
+calls a second on average, and 5.7 in an ordered run.
 
-A run with a backlog makes them all the time, because each message waits on its
-lane for longer than its timeout: one worker with handlers of one second made
-four to six calls for every message it handled. A longer `AckDeadline` makes
-fewer, and so does a lower `Prefetch`, which leaves more of the backlog in the
-queue.
+A run with a backlog and slow handlers makes them all the time, because each
+message waits for longer than its timeout: one worker with handlers of one second
+makes three to six calls for every message it handles. A longer `AckDeadline`
+makes fewer, and so does a lower `Prefetch`, which leaves more of the backlog in
+the queue. A run that gets through what it holds in half of the timeout makes
+none.
 
-They need the `sqs:ChangeMessageVisibility` permission. A consumer without it [loses
-the order](../concepts/ordering.md#what-ordering-does-to-a-failure) of messages
-that wait for longer than their timeout.
-
-The driver receives ahead of the run as well, up to another `Prefetch` of
-messages, and nothing extends the windows of those. When the run is full they
-close in the driver, and the queue counts one more receive of each, which a
-redrive policy's `maxReceiveCount` reads. A FIFO queue keeps each group in order
-all the same.
+They need the `sqs:ChangeMessageVisibility` permission. A consumer without it runs
+much as it did up to v1.1.6: messages that wait for longer than their timeout are
+handled although their windows have closed, the service hands them out again, and
+each time counts towards a redrive policy's `maxReceiveCount`. In most settings
+fewer of them reach the dead-letter queue than did then, and in some more of those
+have never been with a handler. With 500 messages, four workers, one second for
+each message and a `maxReceiveCount` of three, 270 went there instead of 305. No
+handler had seen 32 of those, and under v1.1.6 it was 9. An ordered run [loses
+their order](../concepts/ordering.md#what-ordering-does-to-a-failure) as well. Keep
+(`Prefetch` + 10) × handler time ÷ concurrency at half of the timeout or less there.
+The 10 are the messages that the driver holds with one poller. With keys, as on a
+FIFO queue, leave out the division: one worker can have nearly all of the messages.
+At 30 seconds and handlers of one second that leaves a `Prefetch` of five, with keys
+or with one worker.
 
 ## Delays
 
@@ -755,9 +811,9 @@ again early. Both handles are valid at the service. The source marks the
 earlier delivery superseded the moment the later one arrives, so a settlement
 for the earlier handle reports `ErrLeaseLost` rather than deleting the message
 the later delivery owns. Earlier means the earlier receive, which the window
-tells apart, and not the earlier admission: with more than one poller, a
-poller parked on a full ring can admit its copy after another poller has
-received the message again. Earlier versions let the copy admitted last win,
+tells apart, and not the earlier admission: with more than one poller, one that
+a slow dead-letter queue holds up can admit its copy after another has received
+the message again. Earlier versions let the copy admitted last win,
 so that stale copy marked the fresh delivery lost: the message sat invisible
 under the fresh receipt with nobody working on it, or the fresh delivery's
 `Ack` was refused and the message was processed twice.
@@ -779,13 +835,12 @@ An extension whose sum passes the service's twelve hours is refused with
 `CodeInvalidArgument` rather than clamped to the ceiling and reported as a
 success, because a clamp moves the deadline by less than was promised.
 
-A run that extends its leases (`mq.WithLeaseExtension`, or an ordered `Run`)
-does not add. It asks for the window to close no sooner than one visibility
-timeout from now, so the window keeps its length however long the run holds the
-message. Up to v1.1.6 such a run went through `Extend`, and what was left each
-time stayed on top. The window of a message held for an hour was then 22 minutes
-long, and when the process died nobody received the message until all of that
-had passed.
+A run that extends leases does not add. It asks for the window to close no sooner
+than one visibility timeout from now, so the window keeps its length however long
+the run holds the message. Up to v1.1.6 such a run went through `Extend`, and
+what was left each time stayed on top. The window of a message held for an hour
+was then 22 minutes long, and when the process died nobody received the message
+until all of that had passed.
 
 An extension and a settlement of the same delivery reach the service one after
 the other. Both set the visibility window from the moment the service reads
@@ -801,10 +856,11 @@ delivery settleable; earlier versions waited for the extension's whole round
 trip, up to `Config.APITimeout`, and every delivery after it in the same batch
 waited too.
 
-Nothing in the portable API reports what an extension bought: `DeliveryInfo` is
-the snapshot the receive handed over, so `LeaseExpires` still names the original
-deadline and the SPI's `Extend` returns only an error. A caller has to assume
-the documented minimum, which on this driver is now true.
+Nothing in the portable API reports what your own `Extend` bought:
+`DeliveryInfo` is the snapshot your handler was given, so `LeaseExpires` still
+names the deadline from before and `Extend` returns only an error. A caller has to
+assume the documented minimum, which on this driver is now true. What a run did
+while the message waited for the handler is in the snapshot.
 
 ## Config & DSN
 

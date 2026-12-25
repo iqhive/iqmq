@@ -188,6 +188,14 @@ delayed `Nack` row below), and `WithLeaseDeadline` ends a handler's context at
 it. Up to v1.1.2 no lease was reported. `Config.Credit` (default 100) caps what
 one source may hold whatever prefetch the core resolved.
 
+The timeout runs for each of those messages while it waits for the handlers of
+the ones ahead of it, so keep the number of messages held × handler time ÷
+concurrency under half of the timeout, without the division if your messages have
+keys, because one worker can have nearly all of them. With one worker, 100 messages
+and 30 minutes that is handlers of up to 9 seconds. Past it the broker takes
+messages back that the run has not come to, and their settlement fails, for as long
+as the handlers stay that slow. A smaller `Prefetch` or a higher concurrency avoids that.
+
 **A handler that runs past the consumer timeout stops its whole consumer until it
 returns.** RabbitMQ 4.3 sends that consumer nothing more until every delivery it
 took back is settled, while `Health` stays Ready (measured on 4.3.5). The timeout

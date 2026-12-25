@@ -84,6 +84,12 @@ sources is a quantity that double-counts.
 `iqmq_settle_failures_total` has no `kind="extend"` series: an extension is
 not a settlement, and its outcome is `iqmq_lease_extensions_total`.
 
+That counter rises without `mq.WithLeaseExtension` too, because a run [keeps the
+leases of messages that wait for a
+worker](../concepts/acks-and-leases.md#the-wait-for-a-worker-counts-too). A steady
+rate means that your handlers need more than about half a lease for the messages
+one run holds: raise the concurrency, or lower the `Prefetch`.
+
 `iqmq_handler_duration_seconds` observes handler calls. Through
 `middleware.Metrics`, a delivery that a middleware postponed (`mq.Postpone`,
 as a rate limit or an open circuit does) never reached the handler and adds

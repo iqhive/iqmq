@@ -190,6 +190,20 @@ wait begins or during it. A held delivery keeps its in-flight slot and its
 worker, so the deliveries queued behind it on its lane wait too, as they would
 behind a slow handler.
 
+On a driver that can extend a lease, the runner keeps the leases of what waits for a
+worker, so a message normally reaches the chain with a quarter of its lease or more.
+Up to v1.1.6 it often had less, and the wait went to the broker. More waits are held
+now, and that makes a run with few workers slower when the chain turns single
+messages away for seconds, as a limit for each customer does. 1,000 messages of
+100 ms, one in 25 of them turned away for 10 seconds, took one worker 138 seconds
+and take it 378 now. With four workers it is 132 seconds, up from 102. A limit that
+all messages share loses nothing, because the ones behind the held one would be
+turned away as well.
+
+Where that is too slow, raise the concurrency, or return `mq.RetryAfter` in place of
+`mq.Postpone`: the message goes back to the broker for the delay, and that uses an
+attempt. A wait of more than half a lease goes back in any case, as described below.
+
 Under `mq.OrderingStrict` and `mq.OrderingStopOnFailure` it is held so that
 nothing overtakes it, and the runner extends the leases of the deliveries on
 its lane while it waits. Where the driver cannot extend a lease, the wait is cut
@@ -205,9 +219,10 @@ may overtake it. On a driver that cannot make the delay, the runner holds the
 delivery for it when the driver's negative settlement is native, and requeues
 it at once when it is emulated, as described under "A delay the driver cannot
 make" above. A broker that counts deliveries counts that one, so
-`Delivery.Attempt`, and the bound a later failure meets, includes it.
-`mq.WithLeaseExtension` keeps the long waits of a circuit breaker's cooldown
-out of the bound as well.
+`Delivery.Attempt`, and the bound a later failure meets, includes it. If it was the
+last that the broker makes, as with JetStream's `MaxDeliver`, the message is dropped
+there and no handler gets it. `mq.WithLeaseExtension` keeps the long waits of a circuit
+breaker's cooldown out of the bound as well.
 
 `middleware.Retry` holds a delivery across its own waits by the rule a relaxed
 run holds a postponed delivery to, whatever the run options. Under

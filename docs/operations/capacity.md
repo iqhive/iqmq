@@ -75,7 +75,19 @@ for that reason.
    matrix's `ExtendLease` row says which do. `Run` under `mq.OrderingStrict`
    extends its leases without the option, and [each extension is a call to the
    broker](../concepts/ordering.md#what-ordering-does-to-a-failure).
-4. **What happens when the broker slows down?** That is the backpressure mode,
+4. **How long does a message wait for a worker?** A run holds up to `Prefetch`
+   messages, and each waits for the ones ahead of it, which comes to `Prefetch` ×
+   handler time ÷ concurrency for the last. Where the driver can extend a lease
+   the runner [keeps the leases of what
+   waits](../concepts/acks-and-leases.md#the-wait-for-a-worker-counts-too), and a
+   smaller `Prefetch` is only there to leave messages to your other consumers.
+   Where it cannot, keep that wait under half of the lease, and if your messages
+   have keys, count it without the division: one worker can have nearly all of them.
+   RabbitMQ takes a message back after 30 minutes by default, so 128 messages and one
+   worker leave 7 seconds for each handler. The [Pub/Sub](../drivers/gcppubsub.md#why-extend-sends-nothing)
+   driver holds more messages than the run does, for 10 minutes by default, and
+   leaves 0.7.
+5. **What happens when the broker slows down?** That is the backpressure mode,
    and it is the question most people answer last and should answer first.
 
 ## Measured numbers

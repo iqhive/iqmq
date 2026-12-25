@@ -10,7 +10,10 @@ is the portable layer.
 hold. Raising it buys throughput by hiding the fetch round trip, and costs
 memory (`Prefetch × message size`) and duplicates after a crash (every
 unsettled delivery comes back). Start at your concurrency and raise it while
-watching `ConsumerStats.InFlight`.
+watching `ConsumerStats.InFlight`. The round trip matters less the slower your
+handlers are, and a large `Prefetch` then costs more than it buys: messages wait
+in one run while another consumer has nothing to do, and [the runner has to keep
+their leases](../concepts/acks-and-leases.md#the-wait-for-a-worker-counts-too).
 
 **`mq.WithConcurrency(n)`.** How many handlers run at once. The default is one
 serial worker per assigned lane, which

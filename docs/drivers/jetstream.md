@@ -179,7 +179,7 @@ settings:
 | `MaxRequestBatch` | each pull asks for no more messages than it, when it is below the prefetch. The ring and the token table keep their sizes |
 | `MaxRequestExpires` | each pull waits no longer than it, when it is below the client library's 30s. The library's heartbeat is half the expiry, so after a reconnection a callback held up by a full ring re-pulls more often, and each re-pull widens the window the consume path counts against the leases (see [Consume path](#consume-path)) |
 | `MaxRequestMaxBytes` | nothing: a pull asks for no byte limit, which it never refuses |
-| `MaxDeliver` | messages the consumer cannot decode never hold its window for good, because the server gives each one up after that many deliveries (see [Dead-letter queue](#dead-letter-queue)) |
+| `MaxDeliver` | the delivery with that number is a message's last. The consumer hands it out even when its lease is over, unless it closes first (see [Consume path](#consume-path)). Messages the consumer cannot decode never hold its window for good, because the server gives each one up after that many deliveries (see [Dead-letter queue](#dead-letter-queue)) |
 | `DeliverPolicy`, `ReplayPolicy`, `InactiveThreshold`, `Description`, `Metadata`, a pause | nothing: they are the server's to act on |
 
 Before the pull limits were followed, a durable with a `MaxRequestBatch`
@@ -330,11 +330,22 @@ because it is three numbers at once: the ring's capacity, the client's
 `PullMaxMessages`, and the consumer's `MaxAckPending`. Blocking in the callback
 therefore stops the **server**, not just the client.
 
-The callback blocks only for live deliveries. When nobody has fetched for a
-lease, the server sends every record again, and each redelivery supersedes the
-copy waiting in the ring. A ring full of copies that were superseded, or whose
-lease ran out there, is emptied of them before the callback waits for room, so
-the redeliveries take their place.
+All consumers of one subscription share its durable, and so that one
+`MaxAckPending`. A consumer that holds as many messages as it allows leaves the
+others with nothing: with slow handlers until it has worked through them, and with
+a handler that hangs until the server takes the messages back, which is after one
+`AckWait` for the handler's own and [later for those waiting behind
+it](../concepts/acks-and-leases.md#the-wait-for-a-worker-counts-too). Where several
+consumers share a subscription, raise the durable's `MaxAckPending` to the sum of
+their `Prefetch` ([Durable consumer names](#durable-consumer-names) has the
+command).
+
+The callback blocks only for deliveries that are still live or a message's last.
+When nobody has fetched for a lease, the server sends every record again, and
+each redelivery supersedes the copy waiting in the ring. A ring full of copies
+that were superseded, or whose lease ran out there, is emptied of them before the
+callback waits for room, so the redeliveries take their place. Last deliveries
+stay in the ring, because no redelivery follows them.
 
 The callback also waits when the token table is full, which happens on a
 durable with an unlimited `MaxAckPending` once the caller holds the prefetch.
@@ -342,10 +353,11 @@ It used to nak the delivery, and the server sent it straight back, tens of
 thousands of times a second. The client library counts a message off only once
 the callback returns, so a waiting callback stops it pulling, unless it
 reconnects or its consume loop pulls again (see the stale-ack guard below). The
-wait ends when a slot is freed, when the source closes (the message is naked),
-or when the message's lease reaches the stale-ack guard. A message given up
-that way is not naked, because the server may already have sent it to another
-consumer, and it counts in `Backend.SupersededDeliveries`.
+wait ends when a slot is freed, when the source closes (the message is naked if
+its lease still runs), or when the message's lease reaches the stale-ack guard,
+unless this is its last delivery. A message given up that way is not naked,
+because the server may already have sent it to another consumer, and it counts in
+`Backend.SupersededDeliveries`.
 
 `Fetch` is one blocking wait, then a non-blocking take of everything the ring
 holds — which is what makes `FeatureBatchReceive` true — and then one filter.
@@ -358,6 +370,25 @@ A delivery whose token went stale while it waited is dropped here, and
 `Backend.SupersededDeliveries` counts them. So is one whose lease ran out while
 it waited, because the settler would refuse it for the same reason. A deployment
 that sees that counter climb raises `AckWait`.
+
+**The last delivery of a message is handed out late instead.** After `MaxDeliver`
+deliveries the server sends a message to nobody, so without this copy it would be
+lost. Your handler, or your `Receive`, may then get a message whose `LeaseExpires`
+is in the past. `Ack`, `Nack()` and `Extend` fail with `mq.ErrLeaseLost` then, but
+`Reject` still copies it to `Config.DeadLetterTopic`, unless an `Ack` or a `Nack()`
+of the same delivery has failed first. The server does not send it again, so what
+your handler does with it is final. On a stream with work-queue or interest
+retention the original stays in the stream. One that still waits here when the
+consumer closes reaches no handler.
+
+A handler that hangs for longer than `MaxDeliver` leases can leave many of these
+behind. The server no longer counts them and sends others in their place, so about
+three prefetches wait in the consumer, or about five if its connection comes back
+meanwhile. What comes after them is late as well, until the backlog is gone or the
+handlers have caught up. They catch up where `Prefetch` × the time a handler takes ÷
+the concurrency stays below `MaxDeliver` × `AckWait`. With the default prefetch and
+lease, a `MaxDeliver` of 1 and 1 worker, that is anything faster than 230ms a
+message. `mq.WithLeaseExtension` avoids all this on a durable the driver made.
 
 All four start positions exist: `StartLatest` is `DeliverNew`, `StartEarliest` is
 `DeliverAll`, `StartAt` is `DeliverByStartTime` and `StartAtSequence` is
@@ -427,9 +458,9 @@ active — which is the ring's leftovers *and* everything the source handed the
 core that was never settled. None of these naks a message whose lease has
 reached the stale-ack guard, because the server may already have sent the
 record to another consumer and the nak would make it deliverable again under
-that consumer's handler. It comes back when the server's lease ends instead.
-The sweep of the token table counts it in `Backend.StaleSettlements`, and the
-callback counts one it drops before the ring in
+that consumer's handler. It comes back when the server's lease ends instead,
+unless that was its last delivery. The sweep of the token table counts it in
+`Backend.StaleSettlements`, and the callback counts one it drops before the ring in
 `Backend.SupersededDeliveries`. Abandoning instead would lose nothing, because
 the server redelivers after `AckWait`, but on a thirty-second default it is the
 difference between a restart that resumes and one that appears to hang.
@@ -522,11 +553,14 @@ message is gone. So every delivery also carries a local lease: the durable's
 `AckWait` (or its `BackOff` step for the delivery) from its arrival, moved by
 each successful `Extend`. An ack, a nak, a
 `+TERM` or the `+TERM` after a dead-letter copy is refused with `ErrLeaseLost`,
-and nothing is written, once the lease is within a guard of ending. The guard is
-a fifth of the lease and never more than 500ms. It covers the time the delivery
-took to arrive and the time the settlement will take to reach the server:
-refusing a little early costs a redelivery, and accepting late costs the
-message. A delivery whose lease runs out in the fetch ring is dropped there.
+and nothing is written, once the lease is within a guard of ending. The copy that
+a `Reject` makes of a message's last delivery is the exception ([Dead-letter
+queue](#dead-letter-queue)). The guard is a fifth of the lease and never more than
+500ms. It covers the time the delivery took to arrive and the time the settlement
+will take to reach the server: refusing a little early costs a redelivery, and
+accepting late costs the message. A delivery whose lease runs out in the fetch ring
+is dropped there, unless it is the message's last ([Consume
+path](#consume-path)).
 
 The arrival is the earliest moment the message can have reached the client
 library, which is not always when the consume callback is handed it. nats.go
@@ -545,8 +579,9 @@ than the server's by as long as the callbacks before the pause took. In a test
 that stopped the process for 60ms at random moments, about one stop in 25
 landed there. Losing a message this way takes a long block, a throttle at that
 moment, and an ack that arrives after the server's lease has ended while
-another consumer holds the redelivery. A delivery whose lease ran out in the library is dropped before
-it reaches the ring, and counted with the superseded ones.
+another consumer holds the redelivery. A delivery whose lease ran out in the
+library is dropped before it reaches the ring and counted with the superseded ones,
+unless it is the message's last.
 
 How many can have been ahead of it is nats.go's pull accounting. The library
 asks for at most a prefetch more than it has counted off, and counts a message
@@ -572,15 +607,15 @@ what the request still wanted. So the count stays up for as long as the consume
 loop runs, and a long callback (a wait for a token slot, a dead-letter PubAck)
 can cut the lease of more messages than it held up.
 
-On a durable the driver made, that is all it costs. The `MaxAckPending` there is
-the prefetch, so the server sends no more however much the library asks for. On
-a durable whose `MaxAckPending` is above the consumer's prefetch (an operator
-made it, or the prefetch has been lowered since) or has no limit, the extra
-messages queue in the library with their leases running. Two reconnections used
-to stop a consumer there, with the default lease and prefetch, a
-`MaxAckPending` of 1000 and a handler that takes 50ms: every message reached its
-handler with its lease spent, every ack was refused, and the backlog stood still
-until the source was reopened.
+On a durable that the driver made and that has no `MaxDeliver`, that is all it
+costs. The `MaxAckPending` there is the prefetch, so the server sends no more
+however much the library asks for. On a durable whose `MaxAckPending` is above the
+consumer's prefetch (an operator made it, or the prefetch has been lowered since)
+or has no limit, the extra messages queue in the library with their leases running.
+Two reconnections used to stop a consumer there, with the default lease and
+prefetch, a `MaxAckPending` of 1000 and a handler that takes 50ms: every message
+reached its handler with its lease spent, every ack was refused, and the backlog
+stood still until the source was reopened.
 
 So on such a durable the driver starts a new consume loop once messages have
 waited in the library for half a lease. After a single event it waits until a
@@ -607,17 +642,18 @@ had already received stays in order. It has a cost of its own:
   to two seconds. While somebody subscribes to every inbox (`nats sub ">"` does),
   the server goes on answering the old loop's requests until they expire, for up
   to 30 seconds.
-- **With a `MaxDeliver` of 1, a message is lost if its lease ends before its
-  handler has it, or if it reaches nobody.** It has used its one attempt, so the
-  server does not send it again. The same tests lost about 590 of the 3,000 that
-  way, about 1,160 while somebody subscribed to every inbox, and about 2,300 with
-  no `MaxAckPending`. Leave `MaxDeliver` unlimited, which is the default, or set
-  it to two or more.
+- **With a `MaxDeliver` of 1, a message that reaches nobody is lost.** It has used
+  its one attempt, so the server does not send it again. In the same tests that
+  was one of the 3,000 at most, and up to about 590 while somebody subscribed to
+  every inbox. What the old loop held is not lost, but it can reach your handler
+  too late to be acknowledged ([Consume path](#consume-path)): up to about 580 of
+  the 3,000, or about 2,300 with no `MaxAckPending`. Leave `MaxDeliver` unlimited,
+  which is the default, or set it to two or more.
 
-Reconnections while a backlog is being handled cost less. In 1,000 tests with a
+Reconnections while a backlog is being handled cost less. In 2,000 tests with a
 backlog of 3,000, handlers that took 40ms to 60ms and a reconnection every 5 to
-20 seconds, 928 had no late or lost message. The others had 86 on average, and at
-most 328.
+20 seconds, 1,890 had no late or lost message. The others had 82 on average, and at
+most 363.
 
 A `MaxAckPending` of at most twice a consumer's `Prefetch` avoids all of this for
 that consumer, however many others share the durable, because `Run` and the ring
@@ -633,14 +669,24 @@ of the others' share. In tests with three to eight consumers of 128, about 710 o
 3,000 messages were late at worst, and about 820 while somebody subscribed to
 every inbox. A smaller `Prefetch` makes that rarer.
 
+A handler that hangs is another reason for a new loop. After a reconnection the
+library asks for a prefetch every 30 seconds while the callback stays blocked, and
+the server has one for it each time: the same messages again once their leases are
+over or, after their last delivery, others. So the driver starts a new loop, at the
+same cost, if the callback still waits with the same message as such a request runs
+out. With a `MaxDeliver` it does so on its own durables too. A consumer then holds
+about five prefetches at most, however long the handler hangs, and one more for
+each time its connection comes back again within those 30 seconds.
+
 Slow handlers cost deliveries with no reconnection at all, wherever the
 `MaxAckPending` is above one consumer's prefetch. That includes the sum for
 several consumers. The server sends a consumer more than it has fetched, and the
 rest waits ahead of it in the library and the ring, where nobody extends the
-leases. Every lease that ends there uses up a delivery. With a `MaxDeliver`, the
-server can then give up messages that no handler has seen: 246 of 600 in a test
-with a `MaxAckPending` of 1000, a `MaxDeliver` of 5 and 1 worker that took a
-second for each.
+leases. Every lease that ends there uses up a delivery. With a `MaxDeliver`, your
+handler can then see a message for the first time when the lease of its last
+delivery is over, and can no longer acknowledge it: 293 of 600 in a test with a
+`MaxAckPending` of 1000, a `MaxDeliver` of 5 and 1 worker that took a second for
+each.
 
 Without a reconnection or a `Close`, every message reaches its handler in `Run`
 on its first delivery while *ahead* × the time a handler takes ÷ the concurrency
@@ -667,6 +713,12 @@ concurrency or lengthen the durable's `AckWait`. Two things still use up a
 delivery. A consumer that closes gives back what it holds. And each reconnection
 can cost one for what was on its way to the consumer or waited in the library,
 which is seldom more than a `Prefetch`.
+
+A message on its last delivery is lost if it still waits in the consumer when that
+closes, or if the connection breaks while the message is on its way. In a test
+with a `MaxDeliver` of 1, a consumer that ended its run and then closed lost 128 of
+600 messages, which had arrived while the run finished. With a `MaxDeliver` of 2 it
+lost none.
 
 The count costs no memory of its own. The source keeps one duration (8 bytes)
 for each callback it is counting, never more than the count, and drops the
@@ -802,6 +854,10 @@ terminates the original. The order is the whole of it:
    returns from the write buffer;
 2. only once that PubAck is in hand, `+TERM` on the original.
 
+Once the lease of a message's last delivery is over, the server has given the
+message up, and there is nothing left to terminate. A `Reject` that comes later
+still makes the copy, and sends no `+TERM`.
+
 A backend with **no** dead-letter subject configured answers `Reject` with
 `ErrUnsupported` and settles nothing, which is the rule. `FeatureDeadLetter`
 is therefore **conditional** on every client, and the note says which side of the
@@ -855,6 +911,13 @@ reason a message stays away until a second after the end of a pull where its
 lease and the second would bring it back in the pull's last five seconds: with
 a lease of 28 or 29 seconds it comes back after 31 seconds, and with 59
 after 61.
+
+**A message's last delivery is copied however late it is**, because the original
+does not come back. No `+TERM` follows a late copy, and `Backend.DeadLettered`
+counts it. The callback waits for the PubAck for `Config.PublishTimeout` or for a
+whole lease, whichever is shorter. So while the dead-letter stream does not answer,
+each of these messages holds up the ones behind it, for 10 seconds at the defaults.
+If the copy cannot be stored, the message is lost.
 
 **Messages a consumer cannot decode add up against any prefetch.** JetStream
 keeps a naked message pending while it waits, so each one holds a slot of the
@@ -1353,13 +1416,14 @@ custom dialler or a websocket URL is reached through `OpenWithClient`: build the
     finishes there gets `ErrLeaseLost` and the message comes back. Extend the
     lease, or give `mq.WithLeaseExtension` a lead longer than the guard.
 14. **An open source does not see a later change to its durable.** It reads
-    `AckWait`, `BackOff` and `MaxAckPending` when it opens. An open never
+    `AckWait`, `BackOff`, `MaxAckPending` and `MaxDeliver` when it opens. An open never
     changes a durable that is already there, so a new `AckDeadline` or
     `Config.AckWait` in a deployment reaches only the durables it makes. Once
     an edit shortens a durable's `AckWait`, the consumers opened before it
     still guard the longer lease, and a late ack from one of them can settle a
     redelivery another consumer holds. Edit the durable with the
-    subscription's consumers stopped.
+    subscription's consumers stopped. After you set or lower a `MaxDeliver`,
+    reopen the consumers too. Until then they drop a last delivery that comes late.
 15. **`Config.ConnectTimeout` is for each server, not for `Open`.** It bounds
     the dial, and then again the time the server takes to make the connection,
     its TLS and websocket handshakes included. So `Open` with three servers
@@ -1458,6 +1522,8 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestReconnectionsCostABusyConsumerNothing` | with a `MaxDeliver` of 1, ten reconnections while a backlog drains on such a durable cost no message |
 | `TestALoopIsReplacedOnlyWhenItsMessagesWaitTooLong` / `TestTheLimitsOnALoopsWait` | such an event has the consume loop replaced only on a durable whose `MaxAckPending` is above the prefetch, or unlimited, and only once a message has waited in the library for half a lease, or after a single event would spend its lease there and in the ring, or has waited for a quarter of one while the server is certain to have answered every request; one pull request waits at the server afterwards |
 | `TestABacklogIsInTimeAfterHeartbeatsMissedInAnOutage` | with a `MaxDeliver` of 1, ten missed heartbeats while no server took the library's requests cost the next backlog no message |
+| `TestALastDeliveryReachesItsHandlerHoweverLongItWaited` / `TestNoMessageIsDroppedThatNoHandlerHasSeen` / `TestReceiveGetsALastDeliveryLate` | with a `MaxDeliver`, a message whose last lease ends in the library or the ring still reaches the handler or `Receive`, behind slow handlers and after 8 or 20 reconnections |
+| `TestAHandlerThatHangsBoundsWhatTheSourceTakes` / `TestALoopGoesOnlyWhenTheCallbackHangs` | behind a handler that hangs for many leases, a consumer holds about five prefetches at most, with a `MaxDeliver` or a larger `MaxAckPending`, after one reconnection or 60, and beside a subscriber to every inbox loses none of them; the consume loop stays while the callback gets on, and on a durable like the driver's own with no `MaxDeliver` |
 | `TestAReconnectionLosesNothingToAListenerOnEveryInbox` | with a `MaxDeliver` of 1 and somebody subscribed to everything, a reconnection or a missed heartbeat costs no message on a durable like the driver's own, and nor does one reconnection where the `MaxAckPending` is above the prefetch, with slower handlers, with a limit of three prefetches or with three consumers that share the durable |
 | `TestALoopIsNotReplacedUntilTheServerAnswers` / `TestALateLoopTakesWhatItAskedForLast` / `TestALoopHandsOverWhatItHoldsBeforeTheNext` | no loop is replaced before the server answers, so what it sent over a stalled link does not wait out a lease; what the library asked for last still reaches the loop; and what the library holds reaches the handler in its first delivery before the next loop starts |
 | `TestCloseDuringARenewalGivesEverythingBack` / `TestCloseTakesALoopThatIsStartingDown` | a `Close` at any moment of a replacement gives every message back at once, and takes a new loop that is starting down as well |
@@ -1467,6 +1533,7 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestDeadDeliveriesInAFullRingDoNotHoldUpTheCallback` | a redelivery replaces the dead copies in a full ring instead of waiting behind them |
 | `TestTheDeadLetterCopyOfAnUndecodableMessageKeepsToItsLease` | the messages behind a dead-letter copy's PubAck keep the server's lease, and a copy that outlived the message's lease writes no `+TERM` |
 | `TestTheDeadLetterCopyOfAnUndecodableMessageWaitsNoLongerThanItsLease` | the callback waits for a dead-letter copy's PubAck no longer than the message's lease less its guard, then reports the copy and leaves the original to come back |
+| `TestALateRejectOfALastDeliveryIsCopied` / `TestALateRejectIsCopiedWithoutASlot` / `TestALateRejectOfADeliveryThatComesAgainIsRefused` / `TestAnUndecodableLastDeliveryThatRanOutIsCopied` / `TestACopyOutlivesTheLastLease` | a message's last delivery is copied to the dead-letter subject after its lease too, whether a handler rejects it or the consumer cannot decode it, and nothing else is written for it; a `Reject` of a delivery that comes again is still refused |
 | `TestSupersededDeliveriesAreNotHandedOut` | a delivery the driver knows is dead never reaches a handler |
 | `TestExtendAfterTheLeaseIsLostIsRefused` | the lease guard: no handler keeps working on a delivery someone else owns |
 | `TestExtendLongerThanAckWaitIsRefused` | an extension `+WPI` cannot grant is refused, and the amount the lease scheduler asks for is not |

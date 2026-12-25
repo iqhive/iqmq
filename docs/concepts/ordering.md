@@ -46,13 +46,15 @@ at the default `mq.WithConcurrency(1)` that is *the whole runner* stopped for up
 to the configured 30-second cap. If you ask for order, raise the concurrency.
 
 The lane is never held past the lease of a message on it, except by a consumer
-that may not extend its leases (below). Where the driver can extend a lease (the
+that may not extend its leases, and for a message that the broker would drop (both
+below). Where the driver can extend a lease (the
 matrix's `ExtendLease` row), `Run` extends the lease of every delivery it has
 fetched, the one it is retrying and the ones waiting behind it, a quarter of the
 lease before it runs out. A backoff can then be longer than an SQS visibility
 timeout and each message is still handled once. You do not need
 `mq.WithLeaseExtension` for this; if you give it, its lead replaces the quarter.
-`RunBatch` holds no lane, and extends leases only with that option.
+`RunBatch` holds no lane, and looks after its leases as [a run without an
+order](acks-and-leases.md#the-wait-for-a-worker-counts-too) does.
 
 Where the driver cannot extend a lease, RabbitMQ's consumer timeout say, the
 lane waits for at most half of what is left of it. Where the broker refuses an
@@ -94,6 +96,15 @@ earlier one is on its last attempt when your handler first sees it, and its
 first failure exhausts it. So keep backoffs and cooldowns well below half of a
 lease that cannot be extended, or raise the bound.
 
+**A message that the broker would drop does not go back while the run goes on.**
+JetStream delivers a message `MaxDeliver` times and no more. At the last delivery the
+runner keeps it for your handler, past its lease if need be and, after an outage, ahead
+of an earlier message of its key that has gone back. A run that stops at a failure, as
+under `mq.OrderingStopOnFailure` or for an `mq.Halt`, gives back all that it holds. The
+broker then drops those at their last delivery, whether or not a handler has seen them.
+Each such stop uses a delivery of every message the run holds, so a consumer that you
+restart into the same failure loses the messages behind it after `MaxDeliver` stops.
+
 **The order needs a consumer that may extend its leases.** On SQS that takes the
 `sqs:ChangeMessageVisibility` permission. Without it, the broker hands a message
 out again as soon as that has waited for a lease, behind slow handlers or
@@ -125,8 +136,8 @@ Three things this does not cover:
   consumer's `Prefetch`, which it equals by default, the rest waits in the
   driver. The runner can neither extend the leases of those messages nor give
   them back, and they come again, out of their order, once their leases have run
-  out. The SQS driver always [receives ahead of the
-  run](../drivers/sqs.md#what-an-ordered-run-costs).
+  out. The SQS driver always holds a few messages ahead of the run, and [keeps
+  those itself](../drivers/sqs.md#what-the-extensions-cost).
 * **A lost connection.** On most brokers it takes the leases with it, and the
   messages that were on their way come again.
 
@@ -138,7 +149,7 @@ or JetStream, and half that on NSQ, whose lease is a minute. Messages that were
 fetched together fall due together, so the calls come in bursts, with at most 16
 of them at the broker at a time. A run whose messages are settled within three
 quarters of their lease asks for none. [SQS bills
-each](../drivers/sqs.md#what-an-ordered-run-costs).
+each](../drivers/sqs.md#what-the-extensions-cost).
 
 Up to v1.1.6 the wait did not read the leases. A backoff longer than the
 lease, or a few shorter ones in a row, outlived it. The broker handed the
@@ -210,9 +221,10 @@ one before it, up to the size of the largest fetch so far.
 The run settles the messages of a batch together when your handler returns, so
 their leases have to last for all of it. On a driver that can extend a lease, a
 batch that takes longer and loses messages makes the next ones smaller: your
-handler gets as many at a time as it gets through in three quarters of a lease, and
-each of several workers no more than an even part of `Prefetch`. They grow again as
-they take less time. About one full batch in 40 is larger in any case, to find out
-whether your handler takes any longer for more messages, and comes again if it takes
-too long. With `mq.WithLeaseExtension` the run keeps the leases for as long as your
-handler takes, and the batches stay as large as they come.
+handler gets as many at a time as it gets through in three quarters of a lease. Of
+messages without a key, each of several workers gets no more than an even part of
+`mq.WithMaxInFlight`. They grow again as they take less time. About one full batch in 40
+is larger in any case, to find out whether your handler takes any longer for more
+messages, and comes again if it takes too long. With `mq.WithLeaseExtension` the run
+keeps the leases for as long as your handler takes, and the batches stay as large as
+they come.

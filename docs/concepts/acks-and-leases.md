@@ -16,11 +16,61 @@ visibility timeout (SQS), ack deadline (Pub/Sub, JetStream), in-flight timeout
 (NSQ). Past that instant the broker considers the delivery abandoned and gives
 the message to somebody else — while your handler is still running.
 
-`Delivery.LeaseExpires` is when that happens, where the driver knows.
+`Info().LeaseExpires` is when that happens, where the driver knows.
 `Delivery.Extend(by)` pushes it out. `mq.WithLeaseExtension(d)` asks the runner
 to do it for you while a handler is slow, and `mq.WithLeaseDeadline()` narrows
 the handler's own context to the lease so that a handler cannot keep working
 past the point at which its work no longer counts.
+
+### The wait for a worker counts too
+
+The deadline starts at the fetch and not at your handler. A run fetches up to
+`Prefetch` messages at once, 128 by default, and each of them waits for the ones
+ahead of it. With one worker, handlers of one second and a 30-second lease, the
+last of 128 would be handled more than a minute and a half after the broker had
+given it to somebody else.
+
+So where the driver can extend a lease (the matrix's `ExtendLease` row), `Run`
+and `RunBatch` keep the leases of what waits. While something waits they look
+through it eight times a lease, and extend what has less than three eighths of
+its lease left. If the broker fails to extend a lease, the next looks ask again for
+as long as it lasts. A run that gets through what it holds in half a lease or so
+sends the broker nothing.
+
+The runner stops there. Once your handler starts, it has what is left of the
+lease, which is normally a quarter of a lease more than your handlers took lately,
+or all of it. A handler that needs longer than a lease needs
+`mq.WithLeaseExtension`. `RunBatch` also [makes the next batches
+smaller](ordering.md#batches) when one takes longer than its leases.
+
+A handler that hangs therefore loses its message after one lease. The messages
+stuck behind it are kept until they have waited one lease longer than any other
+message had to lately, and then they go to your other consumers as well. One that
+the broker would drop instead, as JetStream does after `MaxDeliver` deliveries, your
+handler gets late: its `LeaseExpires` is in the past, and acknowledging it fails with
+`mq.ErrLeaseLost`. If you run several consumers with slow handlers, a small
+`Prefetch` still pays: a message waits in the run that fetched it, even when a worker
+elsewhere has nothing to do.
+
+Not every driver can do this. RabbitMQ has no way to extend its consumer timeout,
+over either protocol, and Pub/Sub's client library extends what it holds on its
+own, up to `Config.MaxExtension` and no further. A consumer that its broker does
+not allow to extend, one without `sqs:ChangeMessageVisibility` say, is in the same
+position. Keep `Prefetch` small enough there:
+[capacity](../operations/capacity.md#sizing-in-the-order-the-questions-actually-arrive)
+has the sum. You do not need to restart such a consumer once it has the permission:
+the runner finds out by itself.
+
+The runner looks after what it has fetched. With `mq.WithMaxInFlight` below the
+consumer's `Prefetch` the rest waits in the driver, and only the SQS driver and
+Pub/Sub's client library keep the leases there. Lower the `Prefetch` instead.
+
+Up to v1.1.6 no run read the leases of what waits. One whose messages waited
+longer than a lease handled copies that the broker had handed out again, failed to
+settle them (`mq.ErrLeaseLost`), received them once more behind the others, and
+never caught up.
+
+### Extending while a handler works
 
 `WithLeaseExtension` takes a *lead* — how long before the deadline to ask —
 and there is one scheduler and one timer for the whole runner, never a timer
@@ -43,15 +93,18 @@ as refused. Up to v1.1.6 such a call had no deadline of its own, and one that th
 broker did not answer held up the extension of every lease that came due after
 it.
 
-`Run` under `mq.OrderingStrict` or `mq.OrderingStopOnFailure` extends its leases
-without being asked, with a lead of a quarter of the lease, and it covers the
-deliveries waiting on its lanes as well as the ones your handlers hold.
-`RunBatch` does so only under `mq.WithLeaseExtension`, for the deliveries your
-handlers hold.
-`WithLeaseExtension` changes only the lead there, and `WithLeaseDeadline` still
-applies: each handler call ends with the lease as it stands when the call
-begins. [Ordering](ordering.md#what-ordering-does-to-a-failure) says what
-happens where a lease cannot be extended.
+With the option the runner keeps every lease until it is done with the message,
+the ones that wait included, and no limit applies to those. A handler that hangs
+keeps its message then, and what is stuck behind it, until you stop the run and
+its drain timeout has passed.
+
+`Run` under `mq.OrderingStrict` or `mq.OrderingStopOnFailure` does the same
+without being asked, with a lead of a quarter of the lease. `WithLeaseExtension`
+changes only the lead there. [Ordering](ordering.md#what-ordering-does-to-a-failure)
+says what happens where a lease cannot be extended.
+
+`WithLeaseDeadline` applies to every run without the option: each handler call
+ends with the lease as it stands when the call begins.
 
 A lead longer than the lease cannot be honoured, and the runner extends more
 often instead of asking for more time. Nothing can buy 30 seconds of notice
@@ -62,20 +115,22 @@ delivery alive on shorter notice rather than losing it altogether. The floor
 is half the lease: the deadline is never less than half a lease away, and the
 lead is honoured exactly whenever it is under that.
 
-An extension does not move `d.Info().LeaseExpires`, which stays the lease the
-driver granted. `d.LeaseKept()` reports that the runner is extending the lease
-of the delivery your handler holds, so code that measures a wait against
-`LeaseExpires` knows the measurement no longer applies. `middleware.Retry`
-asks it before and after every wait.
+In a run without an order and without `WithLeaseExtension`,
+`d.Info().LeaseExpires` is when the lease ends that your handler started with. In
+any other run it stays what the driver granted on receipt, however often the runner
+has extended the lease since. `d.LeaseKept()` reports that the runner is still
+extending the lease of the delivery your handler holds, so code that measures a
+wait against `LeaseExpires` knows the measurement no longer applies.
+`middleware.Retry` asks it before and after every wait.
 
-A refused extension is not retried. The lease is either gone — in which case
-the broker has the message and the settlement that follows says so — or the
-driver refused, and asking again on the same interval turns one broken
-delivery into a busy loop. Your handler is not cancelled either. A lost lease
-shows at its own settlement, and the `OnSettle` hook fires for the failed
-extension with kind `SettleExtend` if you want to know sooner. The hook is called
-from up to 16 goroutines at once, so it has to be safe for that. `d.LeaseKept()`
-turns false at the refusal, so `middleware.Retry` and any code that asks it
+With the option, and in an ordered run, a refused extension is not retried. If the
+lease is gone, the broker has the message, and the settlement that follows says so.
+If the driver refused, asking again on the same interval would turn one broken
+delivery into a busy loop. Your handler is not cancelled either. A lost lease shows
+at its own settlement, and the `OnSettle` hook fires for the failed extension with
+kind `SettleExtend` if you want to know sooner. The hook is called from up to 16
+goroutines at once, so it has to be safe for that. `d.LeaseKept()` turns false at
+the refusal, so `middleware.Retry` and any code that asks it
 measure their waits against `LeaseExpires` again. It turns false as well once
 the runner lets the delivery go, for a delivery your handler keeps under
 `mq.SettlementManual`.

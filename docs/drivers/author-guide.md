@@ -64,6 +64,22 @@ for as long if the process died. A driver that counts `by` from now needs no
 `Keep`. The SPI has no name for this method yet, so nothing tells you about a
 mistake in its signature except a test.
 
+A source may have two more methods, for which the SPI has no name yet either:
+
+- `RequeueWithdraws() bool` says that a requeue of one delivery has the source take
+  back others that still wait in it, and that the broker counts one more attempt for
+  each of those, as on an SQS FIFO queue.
+- `DropsAfter() int` says after how many deliveries the broker drops a message for
+  good, as JetStream does at the consumer's `MaxDeliver`. Return zero if it never does,
+  or if it dead-letters the message. A run hands the last delivery of a message to its
+  handler even when the lease is over, because nobody else would get that message. If
+  your source drops deliveries whose lease ran out while they waited in it, have it
+  keep these.
+
+A wrapper around a source has to pass both on. One that embeds `mq.Source` hides
+them, and the run then costs messages an attempt, or loses them, before a handler
+has seen them.
+
 A call to `Extend` or `Keep` that the runner makes ends at its context's
 deadline, which is half of what is left of the lease. Return when it does: the
 runner counts the lease as lost from then on, and has the message go back to the

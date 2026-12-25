@@ -298,8 +298,9 @@ Every one of these acts on **one copy in one queue**.
 | an ambiguous settlement | `ErrSettlementUnknown`, sticky for ever |
 | a settlement whose context is done before its request | a definite failure that leaves the delivery settleable |
 
-An ordered run extends the window of everything it holds, one billed call for
-each message, as it does on [a queue of its own](sqs.md#what-an-ordered-run-costs).
+A run extends the windows of the messages that wait long for a worker, and an
+ordered run those of everything it holds, one billed call for each message, as on
+[a queue of its own](sqs.md#what-the-extensions-cost).
 
 **The local lease check is why a stale settlement is refused at all.** The
 service accepts a `DeleteMessage` for a receipt handle whose message another

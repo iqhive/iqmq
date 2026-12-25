@@ -353,6 +353,23 @@ message go once its extension budget has passed. `Extend(by)` checks that `by`
 fits inside what is **left** of that lease and moves the driver's own view of
 it.
 
+So a run cannot keep the lease of a message that waits for a worker, as it does on
+other brokers ([acks and
+leases](../concepts/acks-and-leases.md#the-wait-for-a-worker-counts-too)). It
+asks when a message has waited for five eighths of its lease, and is refused. From
+then on it asks no more than eight times a lease, and once for each message that had
+waited that long before the run fetched it. Each refusal counts as one
+`ConsumerStats.LeaseExtensionFailures`. A message whose lease has run out before a
+worker came to it is handled all the same, its settlement fails with
+`mq.ErrLeaseLost`, and the service sends it again.
+
+The run holds `Prefetch` messages and the driver up to twice as many, so keep 3 ×
+`Prefetch` × handler time ÷ concurrency under half of the lease, without the division
+if your messages have keys, because one worker can have nearly all of them. With one
+worker, the default `Prefetch` of 128 and the default 10 minutes, that leaves 0.7
+seconds for a handler. For slower ones lower the `Prefetch`, or raise
+`Config.MaxExtension`, to 60 minutes at the most.
+
 It sends no `ModifyAckDeadline` of its own, and it cannot: the acknowledgement
 identifier that request needs is private to the client library's message type
 and there is no accessor for it. The specification says "Extend via ModifyAckDeadline" for
