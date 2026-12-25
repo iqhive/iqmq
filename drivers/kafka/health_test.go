@@ -121,13 +121,19 @@ func TestClosingAConsumerWhileItConnectsLeavesTheClientReady(t *testing.T) {
 // INVALID_RECORD on every partition of topic, which franz-go does not retry.
 // Requests for other topics are the cluster's own. A request names its topic,
 // or from Produce v13 its topic id.
-func refuseNextProduce(cl *kfake.Cluster, topic string) {
+//
+// The answer waits until the caller says that its Publish has returned. A
+// ConfirmNone Publish whose record is refused before that returns the refusal
+// itself, and the health never sees it.
+func refuseNextProduce(cl *kfake.Cluster, topic string) (returned func()) {
+	back := make(chan struct{})
 	id := cl.TopicInfo(topic).TopicID
 	cl.ControlKey(int16(kmsg.Produce), func(req kmsg.Request) (kmsg.Response, error, bool) {
 		r := req.(*kmsg.ProduceRequest)
 		if len(r.Topics) != 1 || r.Topics[0].Topic != topic && r.Topics[0].TopicID != id {
 			return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false)
 		}
+		cl.SleepControl(func() { <-back })
 		resp := r.ResponseKind().(*kmsg.ProduceResponse)
 		resp.Version = r.Version
 		rt := r.Topics[0]
@@ -142,6 +148,7 @@ func refuseNextProduce(cl *kfake.Cluster, topic string) {
 		resp.Topics = append(resp.Topics, st)
 		return resp, nil, true
 	})
+	return sync.OnceFunc(func() { close(back) })
 }
 
 // refusedInHealth publishes one ConfirmNone record on p that the broker
@@ -149,10 +156,12 @@ func refuseNextProduce(cl *kfake.Cluster, topic string) {
 // place it can.
 func refusedInHealth(t *testing.T, cl *kfake.Cluster, b *kq.Backend, p *mq.PublisherHandle, topic string) {
 	t.Helper()
-	refuseNextProduce(cl, topic)
+	returned := refuseNextProduce(cl, topic)
+	defer returned()
 	if err := p.Publish(t.Context(), &mq.Message{Body: []byte("refused")}); err != nil {
 		t.Fatalf("ConfirmNone Publish: %v", err)
 	}
+	returned()
 	waitFor(t, 5*time.Second, "the refusal in health", func() bool { return b.Health().State == mq.HealthDegraded })
 }
 
@@ -318,9 +327,11 @@ func TestHealthStaysDegradedWhileAPathKeepsFailing(t *testing.T) {
 	var samples, ready int
 	commitsBefore := refusedCommits.Load()
 	for stop := time.Now().Add(3 * time.Second); time.Now().Before(stop); {
-		refuseNextProduce(cl, other)
+		returned := refuseNextProduce(cl, other)
 		for _, body := range []string{"refused", "ok"} {
-			if err := pn.Publish(t.Context(), &mq.Message{Body: []byte(body)}); err != nil {
+			err := pn.Publish(t.Context(), &mq.Message{Body: []byte(body)})
+			returned()
+			if err != nil {
 				t.Fatalf("ConfirmNone Publish: %v", err)
 			}
 			if err := pn.Flush(t.Context()); err != nil {
@@ -532,8 +543,10 @@ func TestHealthIsReadyAfterAClosedPublishersLateRefusal(t *testing.T) {
 		t.Fatalf("OpenSink: %v", err)
 	}
 	var degraded atomic.Bool
-	refuseNextProduce(cl, topic)
-	if err := snk.Publish(t.Context(), &mq.Message{Body: []byte("refused after close")}, nil); err != nil {
+	returned := refuseNextProduce(cl, topic)
+	err = snk.Publish(t.Context(), &mq.Message{Body: []byte("refused after close")}, nil)
+	returned()
+	if err != nil {
 		t.Fatalf("ConfirmNone Publish: %v", err)
 	}
 	if err := snk.Close(); err != nil {
