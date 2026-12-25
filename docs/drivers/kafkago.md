@@ -386,7 +386,40 @@ offset. When that offset is below the lost position, because the topic was
 recreated or the log truncated, the partition starts again the way a new
 assignment does. The new log's records are delivered from its earliest offset,
 and a delivery handed out from the old log reports `ErrLeaseLost` when it is
-settled, because its offset now names a record of the new log.
+settled, because its offset now names a record of the new log. That earliest
+offset is committed as the group's position first. A topic that is deleted takes
+the group's positions with it, and nothing used to give the group one in the new
+log before a record of it was settled, so a rebalance in between could skip the
+records nobody had settled yet.
+
+A rebalance can also come before any reader has seen the new log. The partition
+is then assigned without the position the group had on it. A consumer that knew
+of that position, from its open, an assignment or a commit of its own, starts at
+the beginning of the log, whatever start position it was opened with. It used to
+start at the end of the log, or at an offset of the old one, and skipped the
+records below.
+
+A group that loses its positions while its topic stays looks the same to such a
+consumer, which then reads the whole log again. Kafka deletes or expires a
+group's positions on a topic only while no consumer of the topic is in the
+group, so that takes a consumer that was out of its group and came back: one
+that was cut off for longer than its session, or, for a moment, one whose
+connection broke while it joined (`Config.JoinBackoff`). A broker older than
+Kafka 2.1 also expires a connected group's position on a partition it has
+committed nothing on for `offsets.retention.minutes`.
+
+Records of a topic made again are still lost in two cases:
+
+- **The new log has grown past the old position by the reader's next fetch.**
+  Reading goes on from there, and the records below it are not delivered. A
+  reader knows a topic made again by a log that ends before its position, and by
+  nothing else, because kafka-go gives it no topic ID.
+- **The partition goes to a consumer that knew of no position.** It opened
+  before the group had one, or after the topic was made again and before a
+  reader had fetched from it. It starts where it was asked to: with
+  `StartLatest`, where the log ended when it opened.
+
+Close a topic's consumers before you delete it and make it again.
 
 **Start positions** are read and committed when the consumer opens, as on the
 franz-go driver. The position read then is also the only way a start by time or

@@ -975,10 +975,12 @@ type groupStart struct {
 	// held is how many partitions the topic has: none when it does not exist,
 	// and -1 when nobody could say whether it does.
 	held int
-	// positions are those the group has on them already.
+	// positions are those the group has on them: the ones it was found to have
+	// and the starts that were committed.
 	positions []kgo.OffsetCommit
-	// offsets is the position resolved for each partition the group was not
-	// found to have one on, whether or not it has been committed.
+	// offsets are the starts resolved for the other partitions: those whose
+	// position could not be read, and those of a commit that failed, if only
+	// for one of them.
 	offsets []kgo.OffsetCommit
 	// refused is why the group's coordinator did not take the commit of a
 	// start, unread is why a position the group may have could not be read, and
@@ -1019,16 +1021,16 @@ func (s groupStart) failure() error { return cmp.Or(s.refused, s.unread, s.unres
 // takes up all the time there is, and the commit of the others used to come
 // after it, on a context that had ended, so none of them was saved.
 //
-// The positions it returns are those it RESOLVED for the partitions the group
-// had no committed offset for, whether or not the commit landed, and the
-// source starts there when the commit did not (see [source.readPartition]). A
-// refused commit used to be taken to mean "the group is live, so it already has
-// a position", which does not follow: a Kafka group spans topics and a portable
-// subscription does not, so the same subscription name on a second topic joins
-// a live group that has never committed anything for that topic. The partition
-// then started at LastOffset resolved at ASSIGNMENT, skipping everything
-// published while the member joined -- and a start by time or by sequence,
-// which this commit is the only expression of, was lost outright.
+// The offsets it returns are those it RESOLVED and did not commit, and the
+// source starts there if the group has no position on the partition once it has
+// assigned it (see [source.startLocked]). A refused commit used to be taken
+// to mean "the group is live, so it already has a position", which does not
+// follow: a Kafka group spans topics and a portable subscription does not, so
+// the same subscription name on a second topic joins a live group that has
+// never committed anything for that topic. The partition then started at
+// LastOffset resolved at ASSIGNMENT, skipping everything published while the
+// member joined -- and a start by time or by sequence, which this commit is the
+// only expression of, was lost outright.
 //
 // A position it could not read is the same loss by another road, so a read
 // that fails is not taken for an answer. The group's committed positions that
@@ -1095,11 +1097,23 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, name, group string, s
 		want = append(want, p)
 	}
 	found.unresolved = b.startOffsets(ctx, name, want, start, early, func(starts []kgo.OffsetCommit) {
-		found.offsets = append(found.offsets, starts...)
-		commits := slices.DeleteFunc(slices.Clone(starts), func(c kgo.OffsetCommit) bool { return !none[c.Partition] })
-		if len(commits) > 0 {
-			found.refused = cmp.Or(found.refused, b.commitForGroup(ctx, group, name, commits))
+		var commits []kgo.OffsetCommit
+		for _, c := range starts {
+			if none[c.Partition] {
+				commits = append(commits, c)
+			} else {
+				found.offsets = append(found.offsets, c)
+			}
 		}
+		if len(commits) == 0 {
+			return
+		}
+		if err := b.commitForGroup(ctx, group, name, commits); err != nil {
+			found.refused = cmp.Or(found.refused, err)
+			found.offsets = append(found.offsets, commits...)
+			return
+		}
+		found.positions = append(found.positions, commits...)
 	})
 	return found, nil
 }

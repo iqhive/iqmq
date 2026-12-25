@@ -173,6 +173,16 @@ type source struct {
 	// startAt is where this source starts each partition the group has no
 	// position on: what the open resolved, or, for a partition the open could
 	// not read, what its first reader did ([source.startResolved]).
+	//
+	// That is for a partition the group has yet to have a position on. Once it
+	// has had one, the start is [kgo.FirstOffset], the beginning of the log,
+	// which the partition's reader resolves. A group with a member on the topic
+	// loses a position only with the topic, so a partition assigned without the
+	// position it had is in a topic made again, and nobody has had its records.
+	// The position, and the start before it, are offsets of the old log, and a
+	// reader that went by them skipped every record of the new one below. A
+	// group whose positions go while its topic stays, which takes a moment with
+	// no member on it, pays for this: it reads the whole log again.
 	startAt map[int]int64
 	// held is how many partitions the topic had at the open: none when it did
 	// not exist, and -1 when nobody could say whether it did. The partitions
@@ -183,7 +193,8 @@ type source struct {
 	// ([assignor.AssignGroups]).
 	assignedFrom map[string]int
 	// owed are the starts this source has yet to commit: one for every
-	// partition assigned to it that the group has no position on, until a
+	// partition assigned to it that the group has no position on, or whose log
+	// has been made again under its reader ([source.rewind]), until a
 	// commit of the partition lands. A start its reader has still to resolve
 	// is negative.
 	//
@@ -244,9 +255,12 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 		s.cancel()
 		return nil, b.startFailed(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
-	s.held, s.startAt = start.held, make(map[int]int64, len(start.offsets))
+	s.held, s.startAt = start.held, make(map[int]int64, len(start.offsets)+len(start.positions))
 	for _, c := range start.offsets {
 		s.startAt[c.Partition] = c.Offset
+	}
+	for _, c := range start.positions {
+		s.startAt[c.Partition] = kgo.FirstOffset
 	}
 	if start.held == 0 {
 		s.topicMissing()
@@ -1005,6 +1019,7 @@ func (s *source) commit(gen *kgo.Generation, offsets map[string]map[int]int64) e
 			continue
 		}
 		delete(s.owed, id)
+		s.startAt[id] = kgo.FirstOffset
 		if p := s.parts[id]; p != nil && o > p.committed {
 			p.committed = o
 			p.dirty = p.tr.Watermark() > o

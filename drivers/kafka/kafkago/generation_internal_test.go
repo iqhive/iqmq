@@ -155,7 +155,7 @@ func nackAfterTheGeneration(t *testing.T, kind nack.Kind) (*source, *partState, 
 	b.health = driverkit.NewHealth(b.onHealth)
 	s := &source{
 		b: b, topic: "t", strategy: stall, recs: newRecQueue(1), wake: make(chan struct{}, 1),
-		parts: map[int]*partState{0: p}, order: []*partState{p}, gens: 1,
+		parts: map[int]*partState{0: p}, order: []*partState{p}, gens: 1, startAt: map[int]int64{},
 	}
 	s.cond = sync.NewCond(&s.mu)
 	s.released = make(chan struct{}, 1)

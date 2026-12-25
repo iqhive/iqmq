@@ -30,7 +30,7 @@ func TestRewindDiscardsTheOldLogsQueuedRecords(t *testing.T) {
 		tr.Complete(tr.Gen(), off)
 	}
 	p := &partState{partition: 0, tr: tr, committed: 5, firstAt: map[int64]time.Time{}}
-	s := &source{b: &Backend{}, topic: "t", parts: map[int]*partState{0: p}, order: []*partState{p}, gens: 1}
+	s := &source{b: &Backend{}, topic: "t", parts: map[int]*partState{0: p}, order: []*partState{p}, gens: 1, startAt: map[int]int64{}, owed: map[int]int64{}}
 	s.cond = sync.NewCond(&s.mu)
 
 	rewinds := s.rewind(0, 0)
@@ -66,7 +66,7 @@ func TestABoundaryReadBeforeARewindIsNotCommitted(t *testing.T) {
 		tr.Complete(tr.Gen(), off)
 	}
 	p := &partState{partition: 0, tr: tr, committed: 0, dirty: true, firstAt: map[int64]time.Time{}}
-	s := &source{b: &Backend{}, topic: "t", parts: map[int]*partState{0: p}, order: []*partState{p}, gens: 1}
+	s := &source{b: &Backend{}, topic: "t", parts: map[int]*partState{0: p}, order: []*partState{p}, gens: 1, startAt: map[int]int64{}, owed: map[int]int64{}}
 	s.cond = sync.NewCond(&s.mu)
 
 	// The commit loop's first half: the boundary is 5, and not yet sent.
@@ -88,6 +88,28 @@ func TestABoundaryReadBeforeARewindIsNotCommitted(t *testing.T) {
 	}()
 	if sent {
 		t.Fatal("the old log's boundary was sent after the rewind")
+	}
+}
+
+// TestARewindOwesTheNewLogsStart: the start a source keeps for a partition, and
+// the position the group has for it, are offsets of a log that a rewind leaves.
+// The new log's start replaces them and is owed to the group, whether or not
+// the old one had been committed: the group has lost its position with the old
+// topic, or has one that means nothing in the new.
+func TestARewindOwesTheNewLogsStart(t *testing.T) {
+	s := &source{
+		b: &Backend{}, topic: "t", gens: 1, parts: map[int]*partState{},
+		startAt: map[int]int64{0: 50, 1: 70}, owed: map[int]int64{0: 50},
+	}
+	s.cond = sync.NewCond(&s.mu)
+	s.rewind(0, 0)
+	s.rewind(1, 3)
+	want := map[int]int64{0: 0, 1: 3}
+	if !maps.Equal(s.startAt, want) {
+		t.Errorf("the starts after the rewinds are %v, want the new log's, %v", s.startAt, want)
+	}
+	if got := s.pendingCommits(nil)["t"]; !maps.Equal(got, want) {
+		t.Errorf("the starts still to commit are %v, want %v", got, want)
 	}
 }
 

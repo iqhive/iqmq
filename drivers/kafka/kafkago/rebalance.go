@@ -145,10 +145,15 @@ func (s *source) beginGeneration(ctx context.Context, gen *kgo.Generation) map[i
 	first := s.gens == 1
 	unsaved := first || len(s.owed) > 0
 	s.owed = map[int]int64{}
-	for _, a := range gen.Assignments[s.topic] {
+	for i, a := range gen.Assignments[s.topic] {
 		assigned[a.ID] = true
 		if a.Offset < 0 {
-			s.owed[a.ID] = s.startLocked(a)
+			// The partition's reader goes by the assignment: it begins once
+			// this start has been committed, and startAt is FirstOffset then.
+			start := s.startLocked(a)
+			gen.Assignments[s.topic][i].Offset, s.owed[a.ID] = start, start
+		} else {
+			s.startAt[a.ID] = kgo.FirstOffset
 		}
 		if p := s.parts[a.ID]; p != nil {
 			// The partition is back. Its state is kept so that its generation
@@ -175,7 +180,14 @@ func (s *source) beginGeneration(ctx context.Context, gen *kgo.Generation) map[i
 
 // startLocked is where a partition the group has no position on starts, with
 // s.mu held: where the open, or an earlier reader of the partition, resolved
-// it, or the group's own start offset, which the partition's reader resolves.
+// it, or the beginning of its log once the group has had a position on it
+// ([source.startAt]), or the group's own start offset. The partition's reader
+// resolves the last two.
+//
+// The open's comes first because the commit that normally makes it the group's
+// is refused by a live group (the same subscription name on another topic is
+// enough), and LastOffset resolved at the assignment skips whatever the caller
+// published since Consumer returned.
 //
 // A partition the topic did not have at the open starts at its beginning
 // whatever the start position: it held nothing then, and everything in it was
@@ -338,30 +350,20 @@ func (s *source) readPartition(ctx context.Context, a kgo.PartitionAssignment) {
 	// reader of the partition has one of its own ([paths]).
 	path := &healthPath{}
 	defer s.b.recovered(path)
-	// The assignment's offset is a committed position, or kafka-go's
-	// FirstOffset/LastOffset sentinel when the group has none. The sentinel is
-	// resolved ONCE, here: `Fetch` would resolve it on every call, and a
-	// LastOffset re-resolved on each fetch tracks the moving end of the log
-	// and skips everything published in between.
-	//
-	// And it is resolved to the position the subscription was OPENED at when
-	// there is one. The commit that normally makes that position the group's
-	// is refused by a live group -- the same subscription name on another
-	// topic is enough -- and LastOffset resolved now, at assignment, skips
-	// whatever the caller published since Consumer returned.
-	want := a.Offset
+	// The assignment's offset is a committed position, or the start of a
+	// partition the group has none on ([source.startLocked]), which can be
+	// kafka-go's FirstOffset/LastOffset sentinel. The sentinel is resolved
+	// ONCE, here: `Fetch` would resolve it on every call, and a LastOffset
+	// re-resolved on each fetch tracks the moving end of the log and skips
+	// everything published in between.
 	s.mu.Lock()
-	gen := s.gens
-	rewinds := s.rewinds[a.ID]
-	if want < 0 {
-		want = s.startLocked(a)
-	}
+	gen, rewinds := s.gens, s.rewinds[a.ID]
 	s.mu.Unlock()
-	off, ok := s.resolveOffset(ctx, path, a.ID, want)
+	off, ok := s.resolveOffset(ctx, path, a.ID, a.Offset)
 	if !ok {
 		return
 	}
-	if want < 0 {
+	if a.Offset < 0 {
 		s.startResolved(a.ID, off)
 		s.commitStarts(ctx)
 	}
@@ -414,6 +416,7 @@ func (s *source) readPartition(ctx context.Context, a kgo.PartitionAssignment) {
 				// partition's tracker has already passed.
 				if off < at {
 					rewinds = s.rewind(a.ID, off)
+					s.commitStarts(ctx)
 				}
 				continue
 			}
@@ -483,10 +486,13 @@ func (s *source) rewind(partition int, off int64) uint64 {
 		s.rewinds = map[int]uint64{}
 	}
 	s.rewinds[partition]++
-	if _, owed := s.owed[partition]; owed {
-		// The start was an offset of the old log.
-		s.startAt[partition], s.owed[partition] = off, off
-	}
+	// The start was an offset of the old log, and so is any position the group
+	// still has: a topic takes the group's positions with it when it is deleted,
+	// and a commit that was on its way may have put one back. The new log's start
+	// is owed to the group whether or not the old one's was. Without it the next
+	// generation started the partition at a position of the old log, or at the
+	// end of the new one, and skipped the records below that nobody had settled.
+	s.startAt[partition], s.owed[partition] = off, off
 	if p := s.parts[partition]; p != nil {
 		p.tr.Reset(off)
 		p.backlog, p.held = nil, nil
