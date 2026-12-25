@@ -5,6 +5,8 @@ import (
 	"testing"
 	"time"
 
+	amqp "github.com/rabbitmq/amqp091-go"
+
 	mq "github.com/iqhive/iqmq"
 	rq "github.com/iqhive/iqmq/drivers/rabbitmq"
 	"github.com/iqhive/iqmq/drivers/rabbitmq/internal/rabbitfake"
@@ -61,17 +63,16 @@ func TestBothRedeliveryCounterNamesAreRead(t *testing.T) {
 }
 
 // TestAttemptRisesByOneAcrossAReturnOnRabbitMQ43 follows one message through
-// two requeueing nacks, a close of its consumer with the delivery unsettled,
-// which hands it back as a connection loss or a consumer restart does, and a
-// new consumer that nacks it again and again, on a broker that counts as
-// RabbitMQ 4.3 does.
+// two requeueing nacks, a loss of its consumer's channel with the delivery
+// unsettled, which a connection loss is too, and then nack after nack, on a
+// broker that counts as RabbitMQ 4.3 does.
 //
-// After the close 4.3 sends `x-delivery-count` (the failed deliveries) beside
+// After the loss 4.3 sends `x-delivery-count` (the failed deliveries) beside
 // `x-acquired-count` (every one), with different values. The driver used to
 // read whichever its header map yielded last, so from then on Attempt mostly
 // stayed at 2, or jumped ahead, and MaxAttempts could not fire on time.
 func TestAttemptRisesByOneAcrossAReturnOnRabbitMQ43(t *testing.T) {
-	_, client := openFakeWith(t, rabbitfake.Config{Version: "4.3.5"}, declaring)
+	broker, client := openFakeWith(t, rabbitfake.Config{Version: "4.3.5"}, declaring)
 	cons := consumeOn(t, client, "orders", "workers")
 	pub := publishOn(t, client, "orders")
 	if err := pub.Publish(t.Context(), &mq.Message{Body: []byte("again")}); err != nil {
@@ -85,14 +86,14 @@ func TestAttemptRisesByOneAcrossAReturnOnRabbitMQ43(t *testing.T) {
 			t.Fatalf("nack: %v", err)
 		}
 	}
-	held := receiveOne(t, cons)
-	attempts = append(attempts, held.Info().Attempt)
-	if err := cons.Close(); err != nil {
-		t.Fatalf("closing the consumer with its delivery unsettled: %v", err)
-	}
-	cons = consumeOn(t, client, "orders", "workers")
+	d := receiveOne(t, cons)
+	attempts = append(attempts, d.Info().Attempt)
+	consumerChannel(t, broker).CloseWith(&amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED - delivery acknowledgement on channel 1 timed out", Server: true})
 	for range 40 {
-		d := receiveOne(t, cons)
+		d = receiveOne(t, cons)
+		if failed, held := countedByTheBroker(t, d); failed != int64(1) || held == failed {
+			t.Fatalf("the broker says the message has failed %v time(s) and been held %v, want once and more often", failed, held)
+		}
 		attempts = append(attempts, d.Info().Attempt)
 		if err := d.Nack(mq.NackRequeue()); err != nil {
 			t.Fatalf("nack: %v", err)

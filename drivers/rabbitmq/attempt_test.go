@@ -70,10 +70,47 @@ func TestAForeignCountHeaderDoesNotSetTheAttempt(t *testing.T) {
 	}
 }
 
+// TestAConsumersCloseIsNoFailedDelivery closes a consumer that a queue has sent
+// more than it has received, with one message still held by its caller. From 4.3
+// RabbitMQ counts what the channel's own close returns as failed deliveries, and
+// drops a message with more than 20 of them.
+func TestAConsumersCloseIsNoFailedDelivery(t *testing.T) {
+	const messages = 8
+	broker, client := openFakeWith(t, rabbitfake.Config{Version: "4.3.5"}, declaring)
+	holding := func(c *mq.ConsumerConfig) { c.Prefetch = messages }
+	cons := consumeOnWith(t, client, "orders", "workers", holding)
+	pub := publishOn(t, client, "orders")
+	for range messages {
+		publishGood(t, pub, "b")
+	}
+	receiveOne(t, cons)
+	waitFor(t, 5*time.Second, func() bool { return len(broker.InFlight()) == messages })
+	if err := cons.Close(); err != nil {
+		t.Fatal(err)
+	}
+	next := consumeOnWith(t, client, "orders", "workers", holding)
+	for range messages {
+		if failed, held := countedByTheBroker(t, receiveOne(t, next)); failed != nil || held != int64(1) {
+			t.Errorf("a message the close returned has failed %v time(s) and been held %v, want never and once", failed, held)
+		}
+	}
+}
+
+// countedByTheBroker is how often RabbitMQ 4.3 says that d has failed and how
+// often it has been held, nil for a header it did not send.
+func countedByTheBroker(t *testing.T, d mq.Delivery) (failed, held any) {
+	t.Helper()
+	native, ok := d.Native().(*amqp.Delivery)
+	if !ok {
+		t.Fatalf("Native is a %T", d.Native())
+	}
+	return native.Headers[rq.DeliveryCountHeader], native.Headers[rq.AcquiredCountHeader]
+}
+
 // TestADeadLetterStartsAtTheFirstAttempt reads a dead letter from
 // [rq.Config.DeadLetterTopic] whose deliveries in the first queue were counted:
-// by the broker, as its consumers closed holding it, and by the driver, as its
-// consumer asked for it again later.
+// by the broker, as its consumers closed or the channel closed under it, and by
+// the driver, as its consumer asked for it again later.
 //
 // RabbitMQ 4.0 and later mark such a letter redelivered and give its failed
 // deliveries in the last queue as its count, and the driver's own count stays
@@ -85,6 +122,14 @@ func TestADeadLetterStartsAtTheFirstAttempt(t *testing.T) {
 			t.Fatalf("closing the consumer with its delivery unsettled: %v", err)
 		}
 		return consumeOn(t, client, "orders", "workers")
+	}
+	lost := func(_ *testing.T, broker *rabbitfake.Broker, _ *mq.Client, cons *mq.ConsumerHandle, _ mq.Delivery) *mq.ConsumerHandle {
+		for _, ch := range broker.Channels() {
+			if ch.Unacked() > 0 {
+				ch.CloseWith(&amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED - delivery acknowledgement on channel 1 timed out", Server: true})
+			}
+		}
+		return cons
 	}
 	delayed := func(t *testing.T, broker *rabbitfake.Broker, _ *mq.Client, cons *mq.ConsumerHandle, d mq.Delivery) *mq.ConsumerHandle {
 		if err := d.Nack(mq.NackDelay(100 * time.Millisecond)); err != nil {
@@ -114,13 +159,19 @@ func TestADeadLetterStartsAtTheFirstAttempt(t *testing.T) {
 			"3.13.7": {1, 2, 3}, "4.2.9": {1, 1, 3}, "4.3.5": {1, 2, 3},
 		}},
 		{name: "after consumers closed holding it", times: 3, retry: closed, want: map[string][]int{
+			"3.13.7": {1, 2, 3}, "4.2.9": {1, 1, 3}, "4.3.5": {1, 2, 3},
+		}},
+		{name: "after more closes than the delivery limit", times: 21, retry: closed, want: map[string][]int{
+			"3.13.7": {1, 2, 3}, "4.2.9": {1, 1, 3}, "4.3.5": {1, 2, 3},
+		}},
+		{name: "after its channel closed under it", times: 3, retry: lost, want: map[string][]int{
 			"3.13.7": {1, 2, 3},
-			// The three closes and the give-up, which nothing tells from four
+			// The three losses and the give-up, which nothing tells from four
 			// returns to this queue.
 			"4.2.9": {5},
 			"4.3.5": {1, 2, 3},
 		}},
-		{name: "after more closes than the delivery limit", times: 21, retry: closed, want: map[string][]int{
+		{name: "after more losses than the delivery limit", times: 21, retry: lost, want: map[string][]int{
 			"3.13.7": {1, 2, 3},
 			"4.2.9":  {1, 1, 3},
 			// Its next return would destroy it, so it is given up while it is

@@ -245,8 +245,8 @@ func (c counting) attempt(d *amqp.Delivery) uint32 {
 //     told by the numbers it mostly has: 1 for a letter that was given up with
 //     no other failure, and one past the limit, which the entry's own count does
 //     not reach. So the second delivery says Attempt 1 as well. Any other number
-//     is read as the entry's own, and a letter consumers closed on before it was
-//     given up starts at that much more.
+//     is read as the entry's own, and a letter that consumers had lost with their
+//     channel before it was given up starts at that much more.
 func (c counting) returned(d *amqp.Delivery) int64 {
 	if !d.Redelivered {
 		return 0

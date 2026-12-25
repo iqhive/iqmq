@@ -2245,11 +2245,14 @@ func (s *source) Settler() mq.Settler { return (*settler)(s) }
 // Close releases the source, requeues what it handed out unsettled and
 // unblocks a parked Fetch.
 //
-// The requeue is `basic.nack{requeue=true}` for everything still in the ring,
-// which is the specification's "requeues or abandons everything it has handed out that was
-// never settled". It is done BEFORE the channel closes, because a channel
-// close would requeue them anyway but only after the broker notices — an
-// explicit nack is the same outcome a round trip sooner. While the broker has
+// The requeue is one `basic.nack{delivery-tag=0, multiple, requeue}` for everything
+// the channel holds: what the ring and the handlers have, and what is still on its
+// way here. It is written BEFORE the channel closes. The channel's close would give
+// it all back as well, but from RabbitMQ 4.3 a quorum queue counts that towards its
+// delivery limit, and a nack not. A nack for each message was not enough: of a
+// hundred, two thirds had not reached the queue when the channel closed. So
+// programs that each took one message and exited lost those behind it
+// (TestConsumersThatCloseUseUpNoDeliveryLimitOnABroker). While the broker has
 // blocked the connection it is not done, and nor is the cancel: see below.
 //
 // The one thing it may wait for besides its own round trips is the move of an
@@ -2270,7 +2273,7 @@ func (s *source) Close() error {
 		s.mu.Unlock()
 
 		// While the broker has blocked the connection the close writes no
-		// frame of its own: neither the cancel nor the nacks below. A
+		// frame of its own: neither the cancel nor the nack below. A
 		// publication the alarm caught inside its write can wait there for the
 		// socket holding the library's connection-wide write lock, so every
 		// frame on the connection waits behind it, and the consumer's Close
@@ -2290,22 +2293,12 @@ func (s *source) Close() error {
 			// alarm lasted, because the broker stops reading the connection
 			// (TestCloseReturnsUnderAResourceAlarm). A delivery the broker
 			// sends before it reads the cancel is dropped by the library
-			// unacknowledged, and the channel's close gives it back.
+			// unacknowledged, and the nack below gives it back.
 			if err := ch.Cancel(s.tag, true); err != nil && !isBenignClose(err) {
 				first = s.b.errs.Map(mq.OpClose, s.topic, s.sub, err)
 			}
 		}
-		s.adapter.Drain(func(d *mq.DriverDelivery) {
-			if ch == nil || quiet {
-				return
-			}
-			if ref, err := s.tokens.Resolve(d.Token); err == nil {
-				if r, ok := ref.(*deliveryRef); ok {
-					_ = r.ch.Nack(r.tag, false, true)
-				}
-			}
-			_ = s.tokens.Release(d.Token)
-		})
+		s.adapter.Drain(func(d *mq.DriverDelivery) { _ = s.tokens.Release(d.Token) })
 		_ = s.adapter.Close()
 		s.tokens.InvalidateAll()
 
@@ -2313,9 +2306,17 @@ func (s *source) Close() error {
 			s.awaitMoves(gone)
 		}
 		close(s.cut)
+		if ch != nil && !quiet && !s.b.blocked.Load() {
+			_ = ch.Nack(0, true, true)
+		}
 		if ch != nil {
 			// The pump stops reading now, and the close reads on in its place.
-			if err := s.b.dropChannel(ch, cn, confirms, returns); err != nil && !isBenignClose(err) && first == nil {
+			//
+			// A settlement a handler had begun can reach the broker behind the
+			// nack. The broker closes the channel for it, which is no failure of
+			// the close (TestASettlementThatCrossesACloseDoesNotFailIt).
+			err := s.b.dropChannel(ch, cn, confirms, returns)
+			if err != nil && !isBenignClose(err) && !IsChannelException(err) && first == nil {
 				first = s.b.errs.Map(mq.OpClose, s.topic, s.sub, err)
 			}
 		}

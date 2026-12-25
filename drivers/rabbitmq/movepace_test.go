@@ -420,7 +420,8 @@ func TestAWaitBeforeAMoveEndsWithItsChannel(t *testing.T) {
 // TestAMessageThatConsumersKeepReturningIsMovedInTime returns a message to its
 // queue each time before it has waited: a consumer opened for each poll closes on
 // it, or a consumer loses its channel. From RabbitMQ 4.0 a quorum queue drops a
-// message that has come back more than 20 times.
+// message that has come back more than 20 times, and up to 4.2 it counts the closes
+// as well.
 func TestAMessageThatConsumersKeepReturningIsMovedInTime(t *testing.T) {
 	closed := func(t *testing.T, p *paced) {
 		if err := p.cons.Close(); err != nil {
@@ -436,7 +437,6 @@ func TestAMessageThatConsumersKeepReturningIsMovedInTime(t *testing.T) {
 		back          func(*testing.T, *paced)
 	}{
 		{"closed on/4.0.9", "4.0.9", closed},
-		{"closed on/4.3.5", "4.3.5", closed},
 		{"lost/4.0.9", "4.0.9", lost},
 		{"lost/4.3.5", "4.3.5", lost},
 	} {
@@ -856,6 +856,7 @@ func TestAMessageThatConsumersKeepReturningIsMovedInTimeOnABroker(t *testing.T) 
 				}
 				return true
 			}
+			counted := back == "lost" || !brokerAtLeast(t, cl, 4, 3)
 			var before uint64
 			cons, _ := envelopeConsumer(t, cl, 8)
 			for poll := range 30 {
@@ -864,7 +865,7 @@ func TestAMessageThatConsumersKeepReturningIsMovedInTimeOnABroker(t *testing.T) 
 				}
 				// The move takes a few round trips, and this consumer receives the
 				// copy.
-				if poll == 10 && !comesBy(before+2, 4*time.Second) {
+				if poll == 10 && counted && !comesBy(before+2, 4*time.Second) {
 					t.Error("a message that has come back ten times is not moved")
 				}
 				if back == "lost" {

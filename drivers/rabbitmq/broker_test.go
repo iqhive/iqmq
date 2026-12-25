@@ -2326,13 +2326,13 @@ func TestAnEnvelopedReplyReachesTheNativeRequesterOnABroker(t *testing.T) {
 
 // TestARequeuedPublicationAtTheBoundIsDeliveredOnABroker publishes, through
 // the driver, the largest header set the frame check takes into a quorum
-// queue on RabbitMQ 4.3, and has it come back twice: after a requeueing nack,
-// which adds `x-acquired-count`, and after its consumer closed holding it,
-// which adds `x-delivery-count` too. Each redelivery has to stay readable. The
-// check used to allow the whole frame size less 8, and a message published at
-// that bound came back, after one requeue, in a frame the consumer's client
-// library refused with 501, which closed the consumer's connection on every
-// redelivery.
+// queue on RabbitMQ 4.3, and has it come back after a requeueing nack and a close
+// of its consumer, which add `x-acquired-count`, and after a channel closed
+// holding it, which adds `x-delivery-count` too. Each redelivery has to stay
+// readable. The check used to allow the whole frame size less 8, and a message
+// published at that bound came back, after one requeue, in a frame the
+// consumer's client library refused with 501, which closed the consumer's
+// connection on every redelivery.
 func TestARequeuedPublicationAtTheBoundIsDeliveredOnABroker(t *testing.T) {
 	cfg := brokerConfig(t)
 	cl, b := openSubscription(t, cfg, true)
@@ -2392,18 +2392,21 @@ func TestARequeuedPublicationAtTheBoundIsDeliveredOnABroker(t *testing.T) {
 	if err := cons.Close(); err != nil {
 		t.Fatalf("closing the consumer holding the redelivery: %v", err)
 	}
-	again := consumeOn(t, cl, "orders", "workers")
-	third := receiveOne(t, again)
-	if got, _ := third.Headers.Get("h"); len(got) != fits {
-		t.Errorf("the third delivery's header is %d bytes, want %d", len(got), fits)
+	loseHolding(t, cl, 1)
+	last := receiveOne(t, consumeOn(t, cl, "orders", "workers"))
+	if failed, held := countedByTheBroker(t, last); failed != int64(1) || held != int64(3) {
+		t.Errorf("the last delivery has failed %v time(s) and been held %v, want once and 3 times", failed, held)
 	}
-	if err := third.Ack(); err != nil {
-		t.Fatalf("acknowledging the third delivery: %v", err)
+	if got, _ := last.Headers.Get("h"); len(got) != fits {
+		t.Errorf("the last delivery's header is %d bytes, want %d", len(got), fits)
+	}
+	if err := last.Ack(); err != nil {
+		t.Fatalf("acknowledging the last delivery: %v", err)
 	}
 	if got := rq.RestoresForTest(b); got != restores {
 		t.Errorf("a redelivery cost a reconnection (restores %d to %d): a frame the client could not read", restores, got)
 	}
-	t.Logf("headers of 64000, 64000 and %d bytes, requeued twice, delivered three times; attempt %d", fits, third.Attempt)
+	t.Logf("headers of 64000, 64000 and %d bytes, returned three times; attempt %d", fits, last.Attempt)
 }
 
 // TestOpenEndsAtTheCallersDeadlineAgainstAPausedBrokerOnABroker is
@@ -2576,15 +2579,25 @@ var deadLetterAfter = []struct {
 		rejectBack(t, cons, 3)
 		giveUp(t, cons)
 	}},
-	{name: "given up after closes", since43: []int{1, 2, 3}, v40: []int{5}, die: func(t *testing.T, cl *mq.Client) {
-		closeHolding(t, cl, 3)
+	{name: "given up after closes", since43: []int{1, 2, 3}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
+		for range 3 {
+			cons := consumeOn(t, cl, "orders", "workers")
+			receiveOne(t, cons)
+			if err := cons.Close(); err != nil {
+				t.Fatalf("closing the consumer with its delivery unsettled: %v", err)
+			}
+		}
+		giveUp(t, consumeOn(t, cl, "orders", "workers"))
+	}},
+	{name: "given up after losses", since43: []int{1, 2, 3}, v40: []int{5}, die: func(t *testing.T, cl *mq.Client) {
+		loseHolding(t, cl, 3)
 		giveUp(t, consumeOn(t, cl, "orders", "workers"))
 	}},
 	{name: "rejected past the delivery limit", limited: true, since43: []int{22}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
 		rejectBack(t, consumeOn(t, cl, "orders", "workers"), 21)
 	}},
-	{name: "closed on past the delivery limit", limited: true, since43: []int{22}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
-		closeHolding(t, cl, 21)
+	{name: "lost past the delivery limit", limited: true, since43: []int{22}, v40: []int{1, 1, 3}, die: func(t *testing.T, cl *mq.Client) {
+		loseHolding(t, cl, 21)
 	}},
 }
 
@@ -2614,15 +2627,28 @@ func rejectBack(t *testing.T, cons *mq.ConsumerHandle, times int) {
 	}
 }
 
-// closeHolding opens so many consumers on orders/workers, one after another,
-// and closes each as it holds the message.
-func closeHolding(t *testing.T, cl *mq.Client, times int) {
+// loseHolding has another client take the message of orders/workers so many times,
+// and closes its channel each time with the message unsettled, as a lost connection
+// does. RabbitMQ counts that as a failed delivery on every version.
+func loseHolding(t *testing.T, cl *mq.Client, times int) {
 	t.Helper()
-	for range times {
-		cons := consumeOn(t, cl, "orders", "workers")
-		receiveOne(t, cons)
-		if err := cons.Close(); err != nil {
-			t.Fatalf("closing the consumer with its delivery unsettled: %v", err)
+	names, err := backendOf(t, cl).Names("orders", "workers")
+	if err != nil {
+		t.Fatalf("naming the subscription: %v", err)
+	}
+	for n := range times {
+		ch := rawChannel(t, brokerConfig(t))
+		held, err := ch.ConsumeWithContext(t.Context(), names.Queue, "", false, false, false, false, nil)
+		if err != nil {
+			t.Fatalf("consuming: %v", err)
+		}
+		select {
+		case <-held:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the message has not come back after %d loss(es)", n)
+		}
+		if err := ch.Close(); err != nil {
+			t.Fatalf("closing the channel with the message unsettled: %v", err)
 		}
 	}
 }
@@ -2671,6 +2697,77 @@ func TestADeadLetterStartsAtTheFirstAttemptOnABroker(t *testing.T) {
 			}
 			if got := alwaysFailing(t, dead, 3); !slices.Equal(got, want) {
 				t.Fatalf("the dead letter was attempted as %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestConsumersThatCloseUseUpNoDeliveryLimitOnABroker is programs that each take
+// one message of a queue and exit, or none because their poll was too short. Each
+// close gives back all that the queue had sent its consumer, and RabbitMQ counted
+// most of that as failed deliveries. So a quorum queue dropped messages that no
+// program had received, 114 of 160 at the default prefetch on 4.3.5.
+//
+// From 4.3 the broker counts none of it now. Up to 4.2 it counts every return, and
+// a message comes back about as often as the prefetch says before it is the next
+// one to be taken. So the programs prefetch less than the delivery limit there.
+// With a nack for each message 8 of 160 were dropped all the same on 4.2.9.
+//
+// IQMQ_RABBITMQ_ADDR is the broker.
+func TestConsumersThatCloseUseUpNoDeliveryLimitOnABroker(t *testing.T) {
+	const messages, programs = 100, 40
+	for name, poll := range map[string]time.Duration{"one message each": 10 * time.Second, "a poll of 1 ms each": time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			cfg := brokerConfig(t)
+			cl, b := openSubscription(t, cfg, true)
+			names, err := b.Names("orders", "workers")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { dropSubscription(t, cfg, names) })
+			prefetch := 0
+			switch {
+			case !brokerAtLeast(t, cl, 4, 0):
+				t.Skip("a quorum queue has no delivery limit by default before RabbitMQ 4.0")
+			case brokerAtLeast(t, cl, 4, 3):
+			case poll == time.Millisecond:
+				t.Skip("RabbitMQ counts what comes back from every poll before 4.3")
+			default:
+				prefetch = 15
+			}
+			ensureOrders(t, cl, "workers")
+			pub := publishOn(t, cl, "orders")
+			for range messages {
+				publishGood(t, pub, "b")
+			}
+			left := messages
+			for range programs {
+				cons := consumeOnWith(t, cl, "orders", "workers", func(c *mq.ConsumerConfig) { c.Prefetch = prefetch })
+				ctx, cancel := contextWithTimeout(t, poll)
+				dst := make([]mq.Delivery, 1)
+				if n, _ := cons.Receive(ctx, dst); n == 1 {
+					left--
+					if err := dst[0].Ack(); err != nil {
+						t.Error(err)
+					}
+				}
+				cancel()
+				if err := cons.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, found := rawChannel(t, cfg), 0
+			for deadline := time.Now().Add(5 * time.Second); found < left && time.Now().Before(deadline); {
+				_, ok, err := raw.Get(names.Queue, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok {
+					found++
+				}
+			}
+			if found != left {
+				t.Errorf("%d of the %d messages that no program received are left", found, left)
 			}
 		})
 	}

@@ -156,20 +156,21 @@ func TestMatrix_rabbitmq(t *testing.T) {
 			// quorum-queue field and quorum queues are 3.8-era, so it has to
 			// work on every version in the matrix -- and the only way to
 			// know is to nack a delivery and read the count.
-			checkAttemptCount(t, ctx, client, version)
+			checkAttemptCount(t, ctx, client, cfg, version)
 		})
 	}
 }
 
 // checkAttemptCount publishes, nacks and re-receives, and then hands the
-// redelivery back by closing its consumer, so that the count headers are read
-// from a real broker rather than asserted from the capability table.
+// redelivery back by closing its consumer and by closing another client's channel,
+// so that the count headers are read from a real broker rather than asserted from
+// the capability table.
 //
 // It is the specification's `(verify)` for this driver: "x-delivery-count → Attempt (quorum
 // queues **(verify)**)". A table that claimed it and a broker that did not
 // send it would leave MaxAttempts comparing a number that never rises,
 // and nothing below a real nack can tell the two apart.
-func checkAttemptCount(t *testing.T, ctx context.Context, client *mq.Client, version string) {
+func checkAttemptCount(t *testing.T, ctx context.Context, client *mq.Client, cfg rq.Config, version string) {
 	t.Helper()
 	topic := "attempts"
 	open := func() *mq.ConsumerHandle {
@@ -222,28 +223,74 @@ func checkAttemptCount(t *testing.T, ctx context.Context, client *mq.Client, ver
 		t.Errorf("server %s does not mark the redelivery redelivered", version)
 	}
 
-	// A return by a channel close, which is what a connection loss or a
-	// consumer restart does: the consumer is closed with the redelivery
+	// The consumer is closed with the redelivery unsettled. It hands that back
+	// with a requeueing nack of its own, so the broker counts it as one, and
+	// from 4.3 not as a failed delivery.
+	_ = cons.Close()
+	cons = open()
+	third, err := receiveWithin(ctx, cons, dst, 30*time.Second)
+	if err != nil {
+		t.Fatalf("receiving the delivery a consumer's close handed back, against server %s: %v", version, err)
+	}
+	if got := third.Info().Attempt; got != 3 {
+		t.Errorf("server %s reports Attempt %d on the delivery after a nack and a consumer's close, want 3", version, got)
+	}
+	want = countHeaders{delivery: 2}
+	if splits {
+		want = countHeaders{acquired: 2}
+	}
+	checkCountHeaders(t, version, "after a requeueing nack and a consumer's close", third, want)
+
+	// A return by a channel close, which is what a connection loss does:
+	// another client takes the message and closes its channel with it
 	// unsettled. From 4.3 the broker counts it as a failed delivery in
 	// `x-delivery-count` beside `x-acquired-count`, so both arrive with
 	// different values, and Attempt must still be one more than the
 	// deliveries before it.
 	_ = cons.Close()
+	loseDelivery(t, ctx, cfg, cfg.Prefix+topic+".workers")
 	cons = open()
-	third, err := receiveWithin(ctx, cons, dst, 30*time.Second)
+	fifth, err := receiveWithin(ctx, cons, dst, 30*time.Second)
 	if err != nil {
 		t.Fatalf("receiving the delivery a channel close handed back, against server %s: %v", version, err)
 	}
-	if got := third.Info().Attempt; got != 3 {
-		t.Errorf("server %s reports Attempt %d on the delivery after a nack and a channel close, want 3", version, got)
+	if got := fifth.Info().Attempt; got != 5 {
+		t.Errorf("server %s reports Attempt %d on the delivery after a nack, two consumers' closes and a channel close, want 5", version, got)
 	}
-	want = countHeaders{delivery: 2}
+	want = countHeaders{delivery: 4}
 	if splits {
-		want = countHeaders{delivery: 1, acquired: 2}
+		want = countHeaders{delivery: 1, acquired: 4}
 	}
-	checkCountHeaders(t, version, "after a requeueing nack and a channel close", third, want)
-	if err := third.Ack(); err != nil {
+	checkCountHeaders(t, version, "after a requeueing nack, two consumers' closes and a channel close", fifth, want)
+	if err := fifth.Ack(); err != nil {
 		t.Fatalf("acknowledging against server %s: %v", version, err)
+	}
+}
+
+// loseDelivery takes the message of queue over a connection of its own and closes
+// the channel with it unsettled.
+func loseDelivery(t *testing.T, ctx context.Context, cfg rq.Config, queue string) {
+	t.Helper()
+	conn, err := amqp.Dial("amqp://" + cfg.Username + ":" + cfg.Password.Reveal() + "@" + cfg.Addrs[0] + "/")
+	if err != nil {
+		t.Fatalf("dialling the broker: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	ch, err := conn.Channel()
+	if err != nil {
+		t.Fatalf("opening a channel: %v", err)
+	}
+	held, err := ch.ConsumeWithContext(ctx, queue, "", false, false, false, false, nil)
+	if err != nil {
+		t.Fatalf("consuming from %s: %v", queue, err)
+	}
+	select {
+	case <-held:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s has no message to deliver", queue)
+	}
+	if err := ch.Close(); err != nil {
+		t.Fatalf("closing the channel with its delivery unsettled: %v", err)
 	}
 }
 

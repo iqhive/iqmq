@@ -190,6 +190,87 @@ func (ch *holdingChannel) NotifyClose(c chan *amqp.Error) chan *amqp.Error {
 	return c
 }
 
+// crossingDialer opens channels on which a handler's ack of the first delivery
+// reaches the broker behind the nack a consumer closes with, and ahead of the
+// channel's close.
+//
+// The library's Close returns the broker's exception when that arrives in place of
+// its answer. The fake broker closes the channel before Close is called, so over it
+// the channel says so itself.
+type crossingDialer struct {
+	client.Dialer
+	fake bool
+}
+
+type crossingConn struct {
+	client.Conn
+	fake bool
+}
+
+type crossingChannel struct {
+	client.Channel
+	fake, crossed bool
+}
+
+func (d crossingDialer) Dial(ctx context.Context, urls []string, cfg client.DialConfig) (client.Conn, error) {
+	cn, err := d.Dialer.Dial(ctx, urls, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return crossingConn{cn, d.fake}, nil
+}
+
+func (c crossingConn) Channel() (client.Channel, error) {
+	ch, err := c.Conn.Channel()
+	if err != nil {
+		return nil, err
+	}
+	return &crossingChannel{Channel: ch, fake: c.fake}, nil
+}
+
+func (ch *crossingChannel) Nack(tag uint64, multiple, requeue bool) error {
+	if err := ch.Channel.Nack(tag, multiple, requeue); err != nil || !multiple {
+		return err
+	}
+	ch.crossed = true
+	return ch.Ack(1, false)
+}
+
+func (ch *crossingChannel) Close() error {
+	err := ch.Channel.Close()
+	if ch.fake && ch.crossed {
+		return &amqp.Error{Code: amqp.PreconditionFailed, Reason: "PRECONDITION_FAILED - unknown delivery tag 1", Server: true}
+	}
+	return err
+}
+
+// TestASettlementThatCrossesACloseDoesNotFailIt has a handler acknowledge a message
+// as its consumer closes. The broker has taken the message back by then and refuses
+// the ack with a channel exception, which the close met in place of its answer.
+func TestASettlementThatCrossesACloseDoesNotFailIt(t *testing.T) {
+	settlesAcrossAClose(t, onTheFake)
+}
+
+// TestASettlementThatCrossesACloseDoesNotFailItOnABroker is
+// TestASettlementThatCrossesACloseDoesNotFailIt on RabbitMQ.
+func TestASettlementThatCrossesACloseDoesNotFailItOnABroker(t *testing.T) {
+	settlesAcrossAClose(t, onRabbitMQ)
+}
+
+func settlesAcrossAClose(t *testing.T, on func(*testing.T) *testBroker) {
+	t.Helper()
+	b := on(t)
+	b.dialer = crossingDialer{b.dialer, b.fake != nil}
+	cl := b.open()
+	cons := consumeOn(t, cl, "orders", "workers")
+	publishGood(t, publishOn(t, cl, "orders"), "b")
+	receiveOne(t, cons)
+	if err := cons.Close(); err != nil {
+		t.Errorf("Close = %v, want nil: the channel is closed and its messages are back", err)
+	}
+	b.holds(t, "orders.workers", 1)
+}
+
 // TestCriticalASettlementOnAClosedChannelIsLeaseLost is a
 // delivery whose channel has CLOSED is refused with ErrLeaseLost and no frame,
 // even before the source has noticed the close.
