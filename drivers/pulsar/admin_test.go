@@ -2,14 +2,18 @@ package pulsar_test
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
@@ -45,6 +49,8 @@ type rule struct {
 	method string // empty matches any
 	status int
 	body   string
+	// once is a rule for one request alone.
+	once bool
 }
 
 func newPulsarAdmin(t *testing.T) *pulsarAdmin {
@@ -60,12 +66,15 @@ func newPulsarAdmin(t *testing.T) *pulsarAdmin {
 		p.bodies = append(p.bodies, string(body))
 		p.headers = append(p.headers, r.Header.Clone())
 		status, out := http.StatusNoContent, ""
-		for _, rl := range p.answer {
+		for i, rl := range p.answer {
 			if rl.method != "" && rl.method != r.Method {
 				continue
 			}
 			if strings.Contains(r.URL.Path, rl.suffix) {
 				status, out = rl.status, rl.body
+				if rl.once {
+					p.answer = slices.Delete(p.answer, i, i+1)
+				}
 				break
 			}
 		}
@@ -472,6 +481,149 @@ func TestEnsureSubscriptionLeavesAStoredCursorAlone(t *testing.T) {
 	}
 }
 
+// TestPurgeAndDeleteReachASubscriptionThatIsNotLoaded is what both calls do
+// once the broker has answered that there is no such subscription.
+//
+// A broker with lazyCursorRecovery=true says so of one that nobody has asked
+// for since it loaded the topic. The calls took that for done, so a purged
+// subscription kept its messages and a deleted one was still there.
+// [TestBrokerPurgeAndDeleteReachASubscriptionThatIsNotLoaded] is the broker's
+// own answer.
+func TestPurgeAndDeleteReachASubscriptionThatIsNotLoaded(t *testing.T) {
+	t.Parallel()
+	const (
+		end        = `{"ledgerId":9223372036854775807,"entryId":9223372036854775807}`
+		has        = `{"cursors":{"audit":{},"billing":{}}}`
+		lacks      = `{"cursors":{"audit":{}}}`
+		twoOfThree = `{"partitions":{
+			"persistent://public/default/orders-partition-0":` + has + `,
+			"persistent://public/default/orders-partition-1":` + lacks + `,
+			"persistent://public/default/orders-partition-2":` + has + `}}`
+	)
+	for _, call := range []struct {
+		name string
+		send func(mq.Admin, context.Context, string, string) error
+		// method and request are the call's own request.
+		method, request string
+	}{
+		{"Purge", mq.Admin.Purge, http.MethodPost, "/skip_all"},
+		{"DeleteSubscription", mq.Admin.DeleteSubscription, http.MethodDelete, "?force=true"},
+	} {
+		unknown := rule{suffix: "/orders/subscription/", method: call.method, status: http.StatusNotFound}
+		once := unknown
+		once.once = true
+		cursors := func(status int, body string) rule {
+			return rule{suffix: "/orders/internal-info", status: status, body: body}
+		}
+		creates := func(status int) rule { return rule{method: http.MethodPut, status: status} }
+		for _, tc := range []struct {
+			name  string
+			rules []rule
+			// sent is the requests about the topic and about each of its
+			// partitions, in their order. OWN is the call's own request.
+			sent map[string]string
+			// fails is what the error says, or empty.
+			fails     string
+			retryable bool
+		}{
+			{name: "it is loaded", sent: map[string]string{"orders": "OWN"}},
+			{
+				name:  "it is not",
+				rules: []rule{once, cursors(http.StatusOK, has)},
+				sent:  map[string]string{"orders": "OWN GET PUT OWN"},
+			},
+			{
+				name:  "two of three partitions have it",
+				rules: []rule{unknown, cursors(http.StatusOK, twoOfThree)},
+				sent:  map[string]string{"orders": "OWN GET", "orders-partition-0": "PUT OWN", "orders-partition-2": "PUT OWN"},
+			},
+			{
+				name:  "a consumer loads it meanwhile",
+				rules: []rule{once, cursors(http.StatusOK, has), creates(http.StatusConflict)},
+				sent:  map[string]string{"orders": "OWN GET PUT OWN"},
+			},
+			{
+				name:  "there is none",
+				rules: []rule{unknown, cursors(http.StatusOK, lacks)},
+				sent:  map[string]string{"orders": "OWN GET"},
+			},
+			{
+				name: "there is no topic",
+				rules: []rule{
+					unknown, cursors(http.StatusInternalServerError, "<html>"),
+					{suffix: "/orders/partitions", status: http.StatusNotFound, body: "{}"},
+				},
+				sent: map[string]string{"orders": "OWN GET GET"},
+			},
+			{
+				name:  "the question is refused",
+				rules: []rule{unknown, cursors(http.StatusForbidden, "{}")},
+				sent:  map[string]string{"orders": "OWN GET"},
+				fails: "HTTP 403",
+			},
+			{
+				name:  "the broker refuses to load it",
+				rules: []rule{unknown, cursors(http.StatusOK, has), creates(http.StatusForbidden)},
+				sent:  map[string]string{"orders": "OWN GET PUT"},
+				fails: "HTTP 403",
+			},
+			{
+				name:  "the broker is busy with it",
+				rules: []rule{unknown, cursors(http.StatusOK, has), creates(http.StatusPreconditionFailed)},
+				sent:  map[string]string{"orders": "OWN GET PUT"},
+				fails: "the broker has not loaded it", retryable: true,
+			},
+			{
+				name: "the broker fails the request then",
+				rules: []rule{
+					once, cursors(http.StatusOK, has), {method: call.method, status: http.StatusServiceUnavailable},
+				},
+				sent:  map[string]string{"orders": "OWN GET PUT OWN"},
+				fails: "HTTP 503", retryable: true,
+			},
+			{
+				name:  "the broker unloads it again",
+				rules: []rule{unknown, cursors(http.StatusOK, has)},
+				sent:  map[string]string{"orders": "OWN GET PUT OWN"},
+				fails: "the broker has not loaded it", retryable: true,
+			},
+		} {
+			t.Run(call.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				p, admin := newAdmin(t, nil)
+				p.answer = tc.rules
+				err := call.send(admin, t.Context(), "orders", "billing")
+				switch {
+				case tc.fails == "" && err != nil:
+					t.Errorf("%s: %v", call.name, err)
+				case tc.fails != "" && (err == nil || !strings.Contains(err.Error(), tc.fails) || mq.IsRetryable(err) != tc.retryable):
+					t.Errorf("%s = %v (retryable %t), want an error that says %q (retryable %t)",
+						call.name, err, mq.IsRetryable(err), tc.fails, tc.retryable)
+				}
+				sent := map[string]string{}
+				for i, r := range p.requests {
+					method, path, _ := strings.Cut(r, " ")
+					path, ok := strings.CutPrefix(path, "/admin/v2/persistent/public/default/")
+					if !ok {
+						continue
+					}
+					topic, about, _ := strings.Cut(path, "/")
+					switch {
+					case method == call.method && about == "subscription/billing"+call.request:
+						method = "OWN"
+					case method == http.MethodPut && (about != "subscription/billing" || p.bodies[i] != end):
+						t.Errorf("%s sent %s %s, want the subscription created at the end of the topic", call.name, r, p.bodies[i])
+					}
+					sent[topic] = strings.TrimSpace(sent[topic] + " " + method)
+				}
+				if !maps.Equal(sent, tc.sent) {
+					t.Errorf("%s sent %v, want %v", call.name, sent, tc.sent)
+				}
+			})
+		}
+	}
+}
+
 // TestStatsReadsTheNamedSubscriptionAndNothingElse.
 //
 // Pulsar reports every subscription of a topic in one document, so the driver
@@ -836,6 +988,83 @@ func TestListTopicsReportsAFailureRatherThanEndingQuietly(t *testing.T) {
 	}
 	if got := mq.CodeOf(last); got != mq.CodeUnavailable {
 		t.Errorf("a 503 from the topic listing is code %v, want CodeUnavailable", got)
+	}
+}
+
+// TestAFailedCallLeavesNothingUnderWay is a call about 50 partitions when the
+// broker of one of them is down.
+//
+// The brokers of the others carry out what they have received, also when the
+// client hangs up. The calls used to hang up and return, so a purge that had
+// failed discarded messages published after it, and a delete that was tried
+// again met the first one and got no answer.
+func TestAFailedCallLeavesNothingUnderWay(t *testing.T) {
+	t.Parallel()
+	const (
+		// atOnce is as many requests as one call may have under way.
+		atOnce = 32
+		// carriesOut is how long a broker takes over a request.
+		carriesOut = 100 * time.Millisecond
+	)
+	// Every second partition has the subscription.
+	stored := make([]string, 100)
+	for i := range stored {
+		stored[i] = fmt.Sprintf(`"persistent://public/default/orders-partition-%d":{"cursors":{%s}}`, i, [...]string{`"billing":{}`, ""}[i%2])
+	}
+	for name, call := range map[string]func(context.Context, mq.Admin) error{
+		"Purge": func(ctx context.Context, a mq.Admin) error { return a.Purge(ctx, "orders", "billing") },
+		"DeleteSubscription": func(ctx context.Context, a mq.Admin) error {
+			return a.DeleteSubscription(ctx, "orders", "billing")
+		},
+		"EnsureSubscription": func(ctx context.Context, a mq.Admin) error {
+			return a.EnsureSubscription(ctx, mq.SubscriptionSpec{Topic: "orders", Name: "billing"})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var asked, late atomic.Int32
+			returned := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasSuffix(r.URL.Path, "/orders/internal-info") {
+					_, _ = io.WriteString(w, `{"partitions":{`+strings.Join(stored, ",")+`}}`)
+					return
+				}
+				if !strings.Contains(r.URL.Path, pd.PartitionSuffix) {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Method == http.MethodPut && asked.Add(1) == 2 {
+					// The second, so that one is under way.
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				select {
+				case <-returned:
+					late.Add(1)
+				case <-time.After(carriesOut):
+				}
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer srv.Close()
+			b, _ := newRig(t, func(c *pd.Config) { c.AdminURL = srv.URL })
+			admin, err := b.Admin()
+			if err != nil {
+				t.Fatalf("Admin(): %v", err)
+			}
+
+			err = call(t.Context(), admin)
+			close(returned)
+			srv.Close() // Waits for the requests under way.
+			if !mq.IsRetryable(err) || !strings.Contains(err.Error(), "HTTP 503") {
+				t.Errorf("%s = %v, want the HTTP 503 of the partition whose broker is down", name, err)
+			}
+			if n := late.Load(); n > 0 {
+				t.Errorf("%s had returned its error, and brokers still carried out %d of its requests", name, n)
+			}
+			if n := asked.Load(); n > atOnce {
+				t.Errorf("%s asked about %d partitions, want no more after the first error", name, n)
+			}
+		})
 	}
 }
 

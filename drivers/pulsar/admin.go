@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"iter"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -387,12 +388,19 @@ func (a *admin) cursorOf(ctx context.Context, t TopicName, partition, sub string
 const partitionsAtOnce = 16
 
 // eachPartition calls do for every one of the partitions, and returns the
-// first error.
+// first error. It begins nothing more after one, and waits for what it has
+// begun: the broker carries out a request it has received, also when the
+// client hangs up.
 func eachPartition(ctx context.Context, partitions []string, do func(ctx context.Context, partition string) error) error {
-	g, ctx := errgroup.WithContext(ctx)
+	g, failed := errgroup.WithContext(ctx)
 	g.SetLimit(partitionsAtOnce)
 	for _, partition := range partitions {
-		g.Go(func() error { return do(ctx, partition) })
+		g.Go(func() error {
+			if failed.Err() != nil && ctx.Err() == nil {
+				return nil // The group has the error.
+			}
+			return do(ctx, partition)
+		})
 	}
 	return g.Wait()
 }
@@ -415,19 +423,30 @@ func hasCursor(info cursorInfo, sub string) bool {
 
 // DeleteSubscription removes the subscription.
 func (a *admin) DeleteSubscription(ctx context.Context, topic, sub string) error {
-	t, err := TopicOf(a.b.cfg, topic)
-	if err != nil {
-		return err
-	}
-	name, err := SubscriptionOf(sub)
-	if err != nil {
-		return err
-	}
-	return a.do(ctx, http.MethodDelete, a.path(t)+"/subscription/"+url.PathEscape(name)+"?force=true", "", topic, http.StatusNotFound)
+	return a.onSubscription(ctx, topic, sub, http.MethodDelete, "?force=true")
 }
 
 // Purge discards the subscription's backlog.
 func (a *admin) Purge(ctx context.Context, topic, sub string) error {
+	return a.onSubscription(ctx, topic, sub, http.MethodPost, "/skip_all")
+}
+
+// onSubscription sends the broker a request about a subscription. Where there
+// is none, there is nothing to do.
+//
+// A 404 does not say that there is none. A broker with lazyCursorRecovery=true
+// answers it for a subscription that nobody has asked for since it loaded the
+// topic, and a topic of several partitions answers it when one of them does. So
+// the cursors in the metadata store are asked for then. Where there is one, a
+// create request makes the broker load it, at the end of the topic, which is
+// where a purge leaves it, and the request is sent again.
+//
+// The create request is refused where a consumer has loaded the subscription
+// meanwhile, and one that comes later finds it at the end. Between the question
+// and the create request the subscription can also be deleted by somebody else.
+// A purge then makes a new one, which is empty. Where the broker creates topics
+// automatically, the request brings back a topic that was deleted too.
+func (a *admin) onSubscription(ctx context.Context, topic, sub, method, request string) error {
 	t, err := TopicOf(a.b.cfg, topic)
 	if err != nil {
 		return err
@@ -436,7 +455,33 @@ func (a *admin) Purge(ctx context.Context, topic, sub string) error {
 	if err != nil {
 		return err
 	}
-	return a.do(ctx, http.MethodPost, a.path(t)+"/subscription/"+url.PathEscape(name)+"/skip_all", "", topic, http.StatusNotFound)
+	path := func(partition string) string {
+		return a.path(t) + partition + "/subscription/" + url.PathEscape(name)
+	}
+	err = a.do(ctx, method, path("")+request, "", topic)
+	if mq.CodeOf(err) != mq.CodeNotFound {
+		return err
+	}
+	stored, err := a.storedCursors(ctx, t, name)
+	if err != nil {
+		return err
+	}
+	maps.DeleteFunc(stored, func(_ string, found bool) bool { return !found })
+	return eachPartition(ctx, slices.Collect(maps.Keys(stored)), func(ctx context.Context, partition string) error {
+		err := a.put(ctx, path(partition), latestPosition, topic)
+		if err == nil {
+			err = a.do(ctx, method, path(partition)+request, "", topic)
+		}
+		// The broker has unloaded the topic again (404), is unloading it, or
+		// lets another client's request move the cursor just now (412).
+		if code := mq.CodeOf(err); code == mq.CodeNotFound || code == mq.CodeInvalidArgument {
+			return &mq.OpError{
+				Driver: DriverName, Operation: mq.OpAdmin, Topic: topic, Subscription: sub,
+				Code: mq.CodeUnavailable, Retryable: true, Err: errNotLoaded,
+			}
+		}
+		return err
+	})
 }
 
 // Stats reports the subscription's depth and in-flight count.
@@ -806,6 +851,7 @@ func (b *Backend) lookupBrokerFacts(ctx context.Context) (brokerFacts, bool) {
 
 // The administrative refusals.
 var (
+	errNotLoaded    = errcode.New(errcode.Unavailable, "iqmq/pulsar: the metadata store has the subscription, but the broker has not loaded it; try again")
 	errNoAdminURL   = errcode.New(errcode.Unsupported, "iqmq/pulsar: Config.AdminURL is not set, so this client has no administrative surface; Pulsar's topology API is HTTP on a different port from the binary protocol and this driver does not guess it")
 	errNoPingTarget = errcode.New(errcode.Unsupported, "iqmq/pulsar: Ping has nothing to probe: there is no Config.AdminURL and this backend has opened no handle, and a metadata lookup for a topic nobody created would be the hidden topology creation the specification forbids. Set Config.AdminURL or Config.PingTopic")
 )

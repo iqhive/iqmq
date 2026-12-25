@@ -172,6 +172,26 @@ cursor it has not loaded yet by moving the cursor to the end of the topic, past
 every unread message. When the question fails, `EnsureSubscription` returns its
 error and creates nothing. The consume permission is enough for both.
 
+`Purge` and `DeleteSubscription` ask the same question when the broker answers
+that there is no such subscription, which a broker that runs with
+`lazyCursorRecovery=true` says of every one it has not loaded yet. Before v1.1.7
+both returned nil there and did nothing. Where a partition has a cursor, the
+driver now sends a create request, which loads the subscription at the end of
+the topic, and then the purge or the delete. A nil error means that it is done,
+or that no partition has the subscription. Two rare cases are the broker's own:
+Pulsar 4.2.4 can confirm a purge while it unloads the topic and then lose it,
+and with `lazyCursorRecovery=true` a purge can meet the question of a `StartAt`
+open that has no `Config.AdminURL`. The old messages then still arrive, so purge
+again.
+
+Either call can fail when the broker unloads the topic meanwhile, or when
+another client purges or deletes the same subscription at that moment. Try it
+again then, because a `DeleteSubscription` that failed can have discarded the
+unread messages and left the subscription. Give the second try a deadline. A
+delete that its context cut off can still be running on the broker, and Pulsar
+4.2.4 can leave another one that meets it without an answer, until
+`Config.OperationTimeout` ends the call.
+
 Under `Config.TopicPrefix`, `ListTopics` yields this deployment's topics alone,
 with the prefix stripped: a name whose last segment does not start with the
 prefix, or is the prefix itself, is another deployment's and is left out, as
@@ -1102,6 +1122,8 @@ never asked for it; a library does not own its host's log stream.
   partitions of a topic together. When the broker refuses one of them while
   another is being unloaded, as it is when it moves to another broker, the call
   closes the consumers it has made and waits for ever for the one that is moving.
+  A `DeleteSubscription` during the open can cause it too, because the broker
+  disconnects the consumers it finds and refuses those that arrive meanwhile.
   Give every open a deadline. The call's consumers on the remaining partitions
   stay on the broker until the client closes. They keep an Exclusive subscription
   taken, and on a Failover or Key_Shared one they hold those partitions' messages

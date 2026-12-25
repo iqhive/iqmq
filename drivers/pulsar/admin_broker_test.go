@@ -3,12 +3,17 @@ package pulsar_test
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/apache/pulsar-client-go/pulsar"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
@@ -218,6 +223,144 @@ func TestBrokerEnsureSubscriptionLeavesUnreadMessages(t *testing.T) {
 			}
 			d.expect(t, "the subscription's first consumer", src, unread)
 		})
+	}
+}
+
+// TestBrokerPurgeAndDeleteReachASubscriptionThatIsNotLoaded is an operator who
+// purges or deletes a subscription that nobody has opened since the broker
+// loaded the topic. With lazyCursorRecovery=true the broker answers that there
+// is none, and both calls took that for done: the next consumer was given the
+// messages that had been purged.
+func TestBrokerPurgeAndDeleteReachASubscriptionThatIsNotLoaded(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		partitions int
+		// lacks is the partition without the subscription, and loaded the
+		// one whose subscription somebody has opened since, or -1.
+		lacks, loaded int
+	}{
+		{"a topic", 0, -1, -1},
+		{"three partitions", 3, -1, -1},
+		{"one of three partitions without it", 3, 1, -1},
+		{"one of three partitions with it loaded", 3, -1, 1},
+	} {
+		for name, call := range map[string]func(mq.Admin, context.Context, string, string) error{
+			"Purge": mq.Admin.Purge, "DeleteSubscription": mq.Admin.DeleteSubscription,
+		} {
+			t.Run(tc.name+"/"+name, func(t *testing.T) {
+				t.Parallel()
+				d := deploy(t, liveBroker(t), pd.SubscriptionShared, tc.partitions)
+				d.cfg.AdminURL = d.admin
+				cl := d.client(t)
+				b := d.replica(t, cl)
+				adm, err := b.Admin()
+				if err != nil {
+					t.Fatalf("Admin: %v", err)
+				}
+				if err := adm.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: d.topic, Name: startSub}); err != nil {
+					t.Fatalf("EnsureSubscription: %v", err)
+				}
+				if tc.lacks >= 0 {
+					d.operate(t, http.MethodDelete, pd.PartitionSuffix+strconv.Itoa(tc.lacks)+"/subscription/"+startSub, "")
+				}
+				d.publish(t, "unread")
+				d.operate(t, http.MethodPut, "/unload", "")
+				if tc.loaded >= 0 {
+					somebody, err := cl.Client.Subscribe(pulsar.ConsumerOptions{
+						Topic:            "persistent://public/default/" + d.topic + pd.PartitionSuffix + strconv.Itoa(tc.loaded),
+						SubscriptionName: startSub, Type: pulsar.Shared,
+					})
+					if err != nil {
+						t.Fatalf("a consumer of one partition: %v", err)
+					}
+					somebody.Close()
+				}
+				cursors := func() int {
+					return strings.Count(d.operate(t, http.MethodGet, "/internal-info", ""), `"`+startSub+`":`)
+				}
+				want := cursors()
+				if name == "DeleteSubscription" {
+					want = 0
+				}
+				if err := call(adm, t.Context(), d.topic, startSub); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if got := cursors(); got != want {
+					t.Errorf("the metadata store has %d cursors of the subscription after %s, want %d", got, name, want)
+				}
+				src, err := d.open(t.Context(), b, mq.StartLatest())
+				if err != nil {
+					t.Fatalf("OpenSource: %v", err)
+				}
+				d.expect(t, "the next consumer", src, d.publish(t, "new"))
+			})
+		}
+	}
+}
+
+// TestBrokerPurgeAndDeleteBesideAnOpen is a consumer that opens while either
+// call has a broker with lazyCursorRecovery=true load the subscription. One
+// that opens before the create request loads it first, and one that opens after
+// it finds the subscription at the end of the topic. Both go on to be given
+// what is published after the call, as on a broker that had it loaded.
+func TestBrokerPurgeAndDeleteBesideAnOpen(t *testing.T) {
+	for name, call := range map[string]func(mq.Admin, context.Context, string, string) error{
+		"Purge": mq.Admin.Purge, "DeleteSubscription": mq.Admin.DeleteSubscription,
+	} {
+		for _, moment := range []string{"before", "after"} {
+			t.Run(name+"/"+moment+" the create request", func(t *testing.T) {
+				t.Parallel()
+				d := deploy(t, liveBroker(t), pd.SubscriptionShared, 0)
+				b := d.replica(t, d.client(t))
+				var src mq.Source
+				open := func() {
+					var err error
+					if src, err = d.open(context.Background(), b, mq.StartLatest()); err != nil {
+						t.Errorf("OpenSource: %v", err)
+					}
+				}
+				target, err := url.Parse(d.admin)
+				if err != nil {
+					t.Fatal(err)
+				}
+				broker := httputil.NewSingleHostReverseProxy(target)
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					creates := r.Method == http.MethodPut
+					if creates && moment == "before" {
+						open()
+					}
+					broker.ServeHTTP(w, r)
+					if creates && moment == "after" {
+						open()
+					}
+				}))
+				defer srv.Close()
+				_, adm := brokerAdmin(t, func(c *pd.Config) { c.AdminURL = srv.URL })
+
+				d.operate(t, http.MethodPut, "/subscription/"+startSub, `{"ledgerId":9223372036854775807,"entryId":9223372036854775807}`)
+				unread := d.publish(t, "unread")
+				d.operate(t, http.MethodPut, "/unload", "")
+				if err := call(adm, t.Context(), d.topic, startSub); err != nil {
+					t.Fatalf("%s: %v", name, err)
+				}
+				if src == nil {
+					// The broker had the subscription loaded.
+					open()
+				}
+				waitFor(t, "the subscription", func() bool {
+					return strings.Contains(d.operate(t, http.MethodGet, "/subscriptions", ""), startSub)
+				})
+				fresh := d.publish(t, "new")
+				got := d.receive(t, src, fresh)
+				if moment == "before" {
+					// It may have been given the message before the call discarded it.
+					got = slices.DeleteFunc(got, func(body string) bool { return slices.Contains(unread, body) })
+				}
+				if !slices.Equal(got, fresh) {
+					t.Errorf("the consumer was given %q, want %q", got, fresh)
+				}
+			})
+		}
 	}
 }
 
