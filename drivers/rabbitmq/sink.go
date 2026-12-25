@@ -241,11 +241,9 @@ type pending struct {
 	// owned is the ownership release for [mq.OwnedSink], or nil.
 	owned func()
 	// msg and tag are what an ASYNCHRONOUS publication's receipt is filled
-	// from. A synchronous one is filled by [sink.wait], which still holds
-	// both; an asynchronous one resolves in the confirm loop, which is the
-	// only place that knows the outcome, so the two have to travel with the
-	// pending value. The specification makes the message borrowed until the callback runs,
-	// which is what makes writing to it there legal.
+	// from, by [sink.takeWaitersLocked]. A synchronous one is filled by
+	// [sink.wait], which still holds both. The message is borrowed until the
+	// callback runs or the publisher has closed.
 	msg *mq.Message
 	tag uint64
 	// owner is the reply publisher a publication on a shared reply publisher
@@ -753,6 +751,13 @@ func (s *sink) onReturn(gen uint64, r *amqp.Return) {
 
 // takeWaitersLocked pairs each resolved outcome with the publication that was
 // waiting for it, removing both from the map.
+//
+// It fills the receipts, under the lock that both closes take ([sink.Close],
+// [sink.abandon]). They were filled by [sink.finish], as it came to each
+// callback, and no close waits for that: a close answers what it finds waiting,
+// and the core what is still unanswered then, so a message and its receipt could
+// be the caller's again before finish wrote into the receipt
+// (TestAClosedPublisherWritesNoReceipt).
 func (s *sink) takeWaitersLocked(out []confirm.Outcome) []*pending {
 	if len(out) == 0 {
 		return nil
@@ -765,6 +770,10 @@ func (s *sink) takeWaitersLocked(out []confirm.Outcome) []*pending {
 		}
 		delete(s.waiting, out[i].Tag)
 		p.result, p.returned = out[i].Result, out[i].Returned
+		if p.result == confirm.Confirmed {
+			s.fillReceipt(p.msg, p.tag)
+		}
+		p.msg = nil
 		resolved[i] = p
 	}
 	return resolved
@@ -789,10 +798,6 @@ func (s *sink) finish(resolved []*pending, out []confirm.Outcome) {
 		if p.callback != nil {
 			cb := p.callback
 			p.callback = nil
-			if err == nil {
-				s.fillReceipt(p.msg, p.tag)
-			}
-			p.msg = nil
 			cb(err)
 			s.recycle(p)
 			continue
