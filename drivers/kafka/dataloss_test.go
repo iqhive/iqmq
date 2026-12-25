@@ -247,3 +247,12 @@ func TestDataLossRewindRefusesTheOldLogsDeliveries(t *testing.T) {
 		t.Fatalf("the group's committed offset is %+v (present %v), want 3: b3 and b4 are unsettled", commit, ok)
 	}
 }
+
+// members waits for the group to be stable with n members.
+func members(t *testing.T, c *kfake.Cluster, group string, n int) {
+	t.Helper()
+	waitFor(t, 15*time.Second, "the group to settle", func() bool {
+		g := c.GroupInfo(group)
+		return g != nil && g.State == "Stable" && len(g.Members) == n
+	})
+}

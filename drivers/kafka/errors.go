@@ -100,6 +100,11 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(kerr.UnknownTopicOrPartition, kerr.UnknownTopicID), Code: mq.CodeNotFound, Retryable: true},
 	}
 	admin := []driverkit.Rule{
+		// EnsureSubscription's refusals, matched before the broker's own
+		// answer, which each wraps.
+		{Match: driverkit.MatchIs(errLiveGroup, errOtherGroup), Code: mq.CodeConflict},
+		{Match: driverkit.MatchIs(errGroupBusy), Code: mq.CodeUnavailable, Retryable: true},
+		{Match: driverkit.MatchIs(errTopicUnknownToBroker), Code: mq.CodeNotFound, Retryable: true},
 		{Match: driverkit.MatchIs(kerr.TopicAlreadyExists, kerr.GroupSubscribedToTopic), Code: mq.CodeConflict},
 		// A request the broker said it has no version of, such as
 		// OffsetDelete before Kafka 2.4. franz-go fails it with an
@@ -112,8 +117,15 @@ func newErrorMapper() *driverkit.ErrorMapper {
 		{Match: driverkit.MatchIs(kerr.GroupIDNotFound), Code: mq.CodeNotFound},
 		{Match: driverkit.MatchIs(kerr.NotController), Code: mq.CodeUnavailable, Retryable: true},
 		// A topic EnsureTopic created, or found, that the broker does not
-		// report yet: asking again once it does succeeds.
-		{Match: driverkit.MatchIs(errTopicNotVisible), Code: mq.CodeUnavailable, Retryable: true},
+		// report yet, and a partition it lists no offset for: asking again once
+		// it does succeeds.
+		{Match: driverkit.MatchIs(errTopicNotVisible, errNotListed), Code: mq.CodeUnavailable, Retryable: true},
+		// A group that rebalanced, or a leader that did not know its offsets,
+		// for as long as the driver waited, and a broker that ran out of time.
+		// The last may have done what it was asked, which no Admin call
+		// minds being asked again.
+		{Match: driverkit.MatchIs(kerr.RebalanceInProgress, kerr.OffsetNotAvailable, kerr.RequestTimedOut), Code: mq.CodeUnavailable, Retryable: true},
+		{Match: driverkit.MatchIs(kerr.InvalidCommitOffsetSize), Code: mq.CodeInvalidArgument},
 	}
 	return &driverkit.ErrorMapper{
 		Driver: DriverName,
@@ -264,6 +276,18 @@ var (
 		"iqmq/kafka: the broker listed no offset for a partition, so its start position could not be read yet")
 	errTopicNotVisible = errcode.New(errcode.Unavailable,
 		"iqmq/kafka: the topic exists but the broker does not report it yet, so it cannot be used yet")
+	errLiveGroup = errcode.New(errcode.Conflict,
+		"iqmq/kafka: the subscription's start position was not saved: a consumer of this subscription name is connected, on this topic or another, and Kafka then takes no position from outside the group; "+
+			"open a consumer of this topic (it saves its own start position), use another subscription name for the topic, or ensure the subscription while no consumer of the name is connected")
+	errGroupBusy = errcode.New(errcode.Unavailable,
+		"iqmq/kafka: the subscription's start position was not saved: consumers of this subscription name are connected, and the call's time ran out before their group said whether one of them consumes this topic, which Kafka does not tell while a group rebalances; ask again")
+	errOtherGroup = errcode.New(errcode.Conflict,
+		"iqmq/kafka: the subscription's start position was not saved: the group of this name is not a consumer group, but one of another type, such as a share group, which has no position to save; use another subscription name")
+	// Not a coded sentinel: those match by their code alone, so the rule for
+	// this one would take every other NotFound for retryable.
+	errTopicUnknownToBroker = errors.New(
+		"iqmq/kafka: a broker does not know the topic, which the cluster had reported: it has yet to learn of a new topic, or the topic has been deleted; ask again",
+	)
 	errNoPosition = errcode.New(errcode.NotFound,
 		"iqmq/kafka: the subscription has no position on the topic: no consumer of it has opened and EnsureSubscription has not made it")
 )

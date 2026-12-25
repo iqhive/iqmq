@@ -2,7 +2,9 @@ package kafka
 
 import (
 	"context"
+	"errors"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 
@@ -49,13 +51,21 @@ import (
 //
 // It creates no tracker: a partition's tracking window is based at the offset
 // of its first record, which is the only number that is certainly the offset
-// the broker is delivering from. An assignment with no records to follow it
-// has nothing to commit and nothing to lose.
+// the broker is delivering from. Nor does it know which of the partitions this
+// source owes the group a start for ([source.owed]): franz-go reads their
+// committed positions next, and hands them to [source.adjustStart].
+//
+// A consumer beyond the topic's partitions is assigned nothing. It owes no
+// start then, and what its open could not read or commit is no failure of its:
+// the members that have the partitions owe theirs.
 func (s *source) onAssigned(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
+	<-s.ready
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	first := s.unassigned
+	s.unassigned = false
 	for topic, parts := range assigned {
 		for _, partition := range parts {
+			s.unplaced[partition] = true
 			if p := s.parts[tp{topic, partition}]; p != nil {
 				// The partition is back. Its state is kept so that its
 				// generation keeps rising, and the re-base happens when
@@ -64,6 +74,11 @@ func (s *source) onAssigned(_ context.Context, _ *kgo.Client, assigned map[strin
 				p.stale = true
 			}
 		}
+	}
+	idle := first && len(s.unplaced) == 0
+	s.mu.Unlock()
+	if idle {
+		s.b.recovered(&s.commitPath)
 	}
 }
 
@@ -115,6 +130,9 @@ func (s *source) handleRevocation(ctx context.Context, set map[string][]int32, m
 		held += len(p.held)
 		p.held, p.backlog = nil, nil
 	}
+	if !mayCommit {
+		s.dropStartsLocked(only)
+	}
 	s.mu.Unlock()
 
 	// (2) Wait, bounded, for the in-flight deliveries to settle. On a
@@ -127,26 +145,28 @@ func (s *source) handleRevocation(ctx context.Context, set map[string][]int32, m
 		settled = s.waitInflight(ctx, only)
 	}
 
-	// (3) Commit the safe boundary, synchronously. It is the handover's own
-	// commit, which [source.stillAhead] still sends for the partitions
-	// lastBoundary has just disowned.
+	// (3) Commit the safe boundary, synchronously, with every start still
+	// owed. It is the handover's own commit, which [source.stillAheadLocked]
+	// still sends for the partitions lastBoundary has just disowned.
 	if mayCommit {
-		offsets, parts := s.lastBoundary(only)
-		if len(offsets) > 0 {
-			cctx, cancel := s.revokeCtx(ctx)
-			if err := s.commit(cctx, offsets, parts, true); err != nil {
+		cctx, cancel := s.revokeCtx(ctx)
+		s.oweUnplaced(cctx, only)
+		if offsets := s.lastBoundary(only); len(offsets) > 0 {
+			if err := s.commit(cctx, offsets, true); err != nil {
 				// The commit is the last chance to narrow the
 				// at-least-once window for these partitions, so a
 				// failure is worth reporting even though there is
 				// nothing to do about it: the records are redelivered.
 				s.b.failed(&s.commitPath, err)
 			}
-			cancel()
 		}
+		cancel()
 	}
 
-	// (4) Invalidate. Every handle from before this moment is stale.
+	// (4) Invalidate. Every handle from before this moment is stale, and a
+	// start still owed is the next owner's to resolve.
 	s.mu.Lock()
+	s.dropStartsLocked(only)
 	for key := range only {
 		p := s.parts[key]
 		if p == nil {
@@ -175,6 +195,49 @@ func (s *source) handleRevocation(ctx context.Context, set map[string][]int32, m
 	_ = held
 }
 
+// oweUnplaced settles, for the partitions in only that are handed back before
+// franz-go had their committed positions, which of them the group has no
+// position on, so that the revocation's commit carries their starts. A
+// consumer that closes the moment it is assigned a partition is the one that
+// gets here. It would otherwise leave no position on it, with nothing to say
+// so.
+func (s *source) oweUnplaced(ctx context.Context, only map[tp]bool) {
+	var ask []int32
+	s.mu.Lock()
+	for key := range only {
+		if _, known := s.startAt[key.partition]; known && s.unplaced[key.partition] {
+			ask = append(ask, key.partition)
+		}
+	}
+	s.mu.Unlock()
+	if len(ask) == 0 {
+		return
+	}
+	positions, err := s.b.retryCoordinator(ctx, func() (kadm.OffsetResponses, error) {
+		return s.b.adm.FetchOffsets(ctx, s.group)
+	})
+	if err != nil && !errors.Is(err, kerr.GroupIDNotFound) {
+		s.b.failed(&s.commitPath, s.b.errs.Map(mq.OpFetch, TopicOf(s.prefix, s.topic), s.group, err))
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range ask {
+		if at, has := positions.Lookup(s.topic, p); !has || (at.Err == nil && at.At < 0) {
+			s.owed[p] = s.startAt[p]
+		}
+	}
+}
+
+// dropStartsLocked forgets what this source owed for partitions it no longer
+// has.
+func (s *source) dropStartsLocked(only map[tp]bool) {
+	for key := range only {
+		delete(s.owed, key.partition)
+		delete(s.unplaced, key.partition)
+	}
+}
+
 // lastBoundary reads the boundary a revocation commits and ends the wait's
 // acceptance of settlements, in one locked section.
 //
@@ -186,16 +249,16 @@ func (s *source) handleRevocation(ctx context.Context, set map[string][]int32, m
 // ErrLeaseLost, which is what it is. [source.complete] asks again under the
 // lock it completes under, because a settlement resolved before this ran may
 // complete after it.
-func (s *source) lastBoundary(only map[tp]bool) (map[string]map[int32]kgo.EpochOffset, []*partState) {
+func (s *source) lastBoundary(only map[tp]bool) map[string]map[int32]kgo.EpochOffset {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	offsets, parts := s.pendingCommitsLocked(only)
+	offsets := s.pendingCommitsLocked(only)
 	for key := range only {
 		if p := s.parts[key]; p != nil {
 			p.draining = false
 		}
 	}
-	return offsets, parts
+	return offsets
 }
 
 // waitInflight waits, bounded, for the in-flight deliveries of these

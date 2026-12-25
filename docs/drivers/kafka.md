@@ -82,13 +82,16 @@ is `CodeNotFound` naming the subscription (`IsSubscriptionNotFound`), as
 `Purge` answers it. It used to answer every figure unknown and no error for
 both. A live consumer-protocol group that has committed nothing yet is
 therefore `CodeNotFound` too, until its first commit; the driver's own
-subscriptions are classic and commit a position when they open, so they never
-read that way. `Purge` and `DeleteSubscription` read the committed offsets and
+subscriptions are classic, so one with a consumer connected never reads that
+way. `Purge` and `DeleteSubscription` read the committed offsets and
 not the describe, so a consumer-protocol group is purged and deleted as a
 classic one is. A round trip that fails, such as an offset fetch the
 coordinator answers with `COORDINATOR_LOAD_IN_PROGRESS` until the request times
 out, or an end offset the broker cannot list, is an error and never unknown
-figures.
+figures. A group is live while a consumer of its name is connected on any
+topic, and Kafka takes a position for a live group from its members alone,
+which is what `EnsureSubscription` and the start positions below have to work
+with.
 
 `Admin.DeleteSubscription(topic, sub)` deletes the consumer group only when
 the group's committed offsets name no other topic. A group with a position on
@@ -138,6 +141,58 @@ there is none to commit. So an `EnsureSubscription` on a topic that does not
 exist takes the whole 30 s before it fails. It used to return nil having
 committed nothing, so everything published until the subscription's first
 consumer opened was skipped.
+
+`Admin.EnsureSubscription` returns every failure to save the subscription's
+position, and reports none of them to the health. A coordinator that is loading,
+or a partition with no leader, is asked again until the call's bound ends, and
+is `CodeUnavailable` and retryable then. A broker that does not know the topic
+once the wait above has seen it is `ErrTopicNotFound` and retryable: it has yet
+to learn of a new topic, which a later call finds, or the topic has been
+deleted, which a call made once the brokers have dropped it reports for good. An
+error does not mean that nothing was saved: each partition whose position could
+be committed has it, and a second call finishes the rest. The call used to
+return nil when the commit was refused or a position could not be read, and to
+report that to the health instead. A deployment that makes the call once went on
+without the position it had asked for, and what was published before the
+subscription's first consumer opened was skipped.
+
+The commit comes from outside the group, which Kafka refuses while a consumer of
+the same name is connected, on this topic or another. That is `CodeConflict` and
+not retryable, and nothing is committed. Open a consumer of the topic, which
+commits its own start position; or use another subscription name for the topic;
+or make the call while no consumer of the name is connected. A name that belongs
+to a group of another type, such as a share group or Kafka Connect's, is
+`CodeConflict` too, and needs another subscription name.
+
+A subscription that has a position on every partition is ensured whoever is
+connected. When its topic has gained partitions since, there are two cases:
+
+- **A connected consumer consumes the topic.** The call returns nil and commits
+  nothing, because the group's consumers take the new partitions up at its next
+  rebalance and commit their starts.
+- **No consumer of the name is connected.** The call commits the end of each new
+  partition, as it does for a new subscription, so what a new partition already
+  held is skipped, by a consumer opened with `StartEarliest` too. To read it,
+  open that consumer without making the call first.
+
+For the first case the group must have a position on at least one of the topic's
+partitions. A topic that was deleted and made again has none until a consumer
+commits one. With no position, or when the connected consumers consume other
+topics alone, the call is the `CodeConflict` above.
+
+The driver asks the group's coordinator what the connected consumers consume.
+Kafka does not say while the group rebalances, so the driver asks again, and the
+call is `CodeUnavailable` and retryable when its bound ends first. That is
+common after a consumer has died without leaving its group: the next rebalance
+waits for it until its session ends, 45 s by default (`Config.SessionTimeout`),
+and the call's bound is 30 s. A partition with no leader can take up the bound
+as well.
+
+Some groups never say, and the call is then the `CodeConflict` above: one the
+client may not describe, and one with a consumer of Kafka's newer group protocol
+(`group.protocol=consumer`, KIP-848). Beside a consumer of the newer protocol,
+ensuring a grown topic succeeds once that consumer has committed a position on
+each new partition.
 
 Everything the specification names that Kafka has no native field for travels as a header
 under the reserved `iqmq-` prefix, and under `MetadataNativeStrict` a caller's
@@ -458,10 +513,12 @@ already holding.
   holds a single record. A driver built on `PollRecords` fills one slot of a
   caller's batch and looks as though it cannot batch at all.
 
-**Start positions.** All four work, and they are made **durable** at
-`OpenSource`: the resolved offset is committed for every partition the group
+**Start positions.** All four work, and they are made **durable** when the
+consumer opens: the resolved offset is committed for every partition the group
 has no position for, so a subscription that was opened and closed without
-consuming anything still remembers where it was asked to start. Every position
+consuming anything still remembers where it was asked to start. While another
+consumer of the same subscription name is connected, the consumer commits it
+once the group has assigned it the partition instead (below). Every position
 is **clamped** into the log's own range — a sequence beyond the end resolves to
 the end, one below the start to the start, and a time no record is at or after
 to the end — because an out-of-range fetch offset is an error the caller cannot
@@ -475,35 +532,61 @@ or that something it did not expect failed (`UNKNOWN_SERVER_ERROR`), bounded
 by the caller's deadline or, with none, `Config.RequestTimeout`. A position
 that cannot be read or committed in that time is reported through health and
 the consumer still opens, so an open takes the whole bound when the group has
-no position for a partition that stays without a leader. The start position is
+no position for a partition that stays without a leader. The positions of the
+topic's other partitions are committed meanwhile. One partition without a leader
+used to leave all of them without one. The start position is
 read once before the group's committed positions as well, so a failed read of
 those, a coordinator still loading when the bound ends among them, does not
-leave it unread: it is kept for the partitions that turn out to have no
-position, and not committed. An answer that carries an error for one
-partition's committed position is asked for once more, and one that still
-carries it is treated the same way for that partition alone, and reported
-through health. It used to be read as no position, so the
+leave it unread: the consumer keeps it, and commits it once it has been
+assigned the partitions, for those that turn out to have no position. An answer
+that carries an error for one partition's committed position is asked for once
+more, and one that still carries it is treated the same way for that partition
+alone, and reported through health. It used to be read as no position, so the
 consumer opened `Ready` and the start position was committed over the group's
 own. A partition whose start position could not be
-read, or whose topic the broker did not report when the consumer opened,
-starts at its start position as of the moment the group assigns it, which for
-`StartLatest` is the end of the log then, so a record published between the
-open and that assignment is not delivered to it. A sequence is clamped into
-the log at that moment by one more read of the log. If that read fails too,
-the partition starts at the sequence itself: below the log start that is the
-log start, inside the log the sequence, and beyond the end of the log the
-log's earliest offset, where a position outside the log resumes, so the whole
-log is delivered. All of these are reported through health. These reads used
-to give up at the first failure, and a partition the broker answered with an
-error was left out without a word: the consumer opened `Ready` and skipped what
-was published before its partitions were assigned. A topic the broker did not
-report was not mentioned either.
+read, or whose topic the broker did not report when the consumer opened, has it
+read once more when the group assigns it, and starts where it is then: for
+`StartLatest` that is the end of the log at that moment, so a record published
+between the open and the assignment is not delivered to it. If that read fails
+too, franz-go starts the partition itself once the broker can answer. For
+`StartLatest` that is the end of the log by then, and a sequence beyond the end
+of the log delivers the whole log, because franz-go fetches from the sequence as
+it is, and a position outside the log resumes at the log's earliest offset. The
+partition's first record shows where it started, and that is committed before
+the record is handed out. All of these are reported through health. These reads
+used to give up at the first failure, and a partition the broker answered with
+an error was left out without a word: the consumer opened `Ready` and skipped
+what was published before its partitions were assigned. A topic the broker did
+not report was not mentioned either.
+
+The coordinator refuses the open's commit while another consumer of the same
+subscription name is connected, on this topic or another. The consumer still
+opens, reports the refusal through health and commits its start position itself
+once the group has assigned it the partition, before it fetches a record of it.
+A commit that fails there is made again with every later one, the last of a
+revoke and of a `Close` among them. A consumer that closes before the group has
+assigned it any partition leaves no position, and neither does one that dies
+between its assignment and its commit. The next consumer of the name then starts
+at its own start position, and with `StartLatest` skips what was published in
+between. When several consumers of the name open before
+the group has assigned the topic's partitions, a partition starts where the
+first consumer to be assigned it was asked to start, as of that consumer's own
+open: with `StartLatest`, a record published after one open and before the other
+can be skipped. A subscription name of its own for each topic, or
+`Admin.EnsureSubscription` before any consumer of the name connects, avoids
+both. Nobody used to commit the start of such a consumer, so a record still
+unsettled when its partition moved to another consumer, and everything
+published while the subscription had no consumer, was skipped by the next one.
 
 A start position is for a partition the group has no position for, and only
-for that. A position the log no longer holds, because retention or
-`DeleteRecords` passed it while the group was down or lagging, resumes at the
-log's earliest offset whatever the start position, as on the kafka-go driver:
-every record left there is one the group has not consumed. It used to resume
+for that: it never moves one that has a position. A position committed by
+another client without a leader epoch, equal to the consumer's
+`StartAtSequence`, used to be taken for none, and the partition started at the
+end of the log when the sequence was beyond it. A position the log no longer
+holds, because retention or `DeleteRecords` passed it while the group was down
+or lagging, resumes at the log's earliest offset whatever the start position,
+as on the kafka-go driver: every record left there is one the group has not
+consumed. It used to resume
 at the start position, which for the default start and `StartLatest` is the
 end of the log, so every record still in the log was skipped, without an
 error and with health `Ready`. A position beyond the end of the log, with no
@@ -787,15 +870,13 @@ open client could not be cut short that way and waited up to
     - a failed commit, a revoke that ran out of `RevokeWait`, or a start
       position the consumer could not read, or whose commit the group
       refused, when it opened, its topic not reported by the broker among
-      them, or a sequence start it could not clamp into the log when the
-      group assigned it the partition, until its next commit round commits
-      or finds nothing to commit (every `Config.CommitInterval`, 250 ms by
+      them, until the group has assigned it its partitions and a commit round
+      has committed, or found nothing to commit, with no start position left
+      to commit (a round comes every `Config.CommitInterval`, 250 ms by
       default, so a health poller can miss it; with a negative interval,
-      `Backend.Commit` or a revoke's commit);
-    - a start position `EnsureSubscription` could not commit, until that
-      subscription works (its next clean `EnsureSubscription`, a consumer of
-      it opening with a clean start position, or a commit by any consumer of
-      it) or is deleted;
+      `Backend.Commit` or a revoke's commit). A start position that could not
+      be read at the assignment either is left until the partition's first
+      record;
     - the consumer's `Close` clears its own.
 
     The health stays `HealthDegraded` while any of them, or a lost link, is

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -146,7 +148,7 @@ type source struct {
 	// an older decision last and leave the client paused for good.
 	flushMu sync.Mutex
 	// commitMu orders the commits the same way, for the same reason: see
-	// [source.stillAhead].
+	// [source.stillAheadLocked].
 	commitMu sync.Mutex
 	// stopped is the reason Fetch refuses, set by a stop-the-consumer nack.
 	stopped error
@@ -160,13 +162,40 @@ type source struct {
 	// it: it sees everything a settlement before it freed.
 	woken bool
 
-	// startAt is the start position resolved when the subscription was
-	// opened, per partition the group had no committed offset for, and
-	// start is the offset franz-go substitutes for a partition with no
-	// commit ([startOffset]). Both are written before the group client
-	// exists and only read afterwards, by adjustStart.
-	startAt map[int32]int64
-	start   kgo.Offset
+	// startAt is where this source starts each partition the group has no
+	// position on, under mu: what the open resolved, or, for a partition the
+	// open could not read, what was read when the group assigned it.
+	startAt map[int32]kgo.EpochOffset
+	// owed are the starts this source has yet to commit, under mu: one for
+	// every partition assigned to it that the group has no position on, until a
+	// commit of the partition lands. A start nobody could read is negative
+	// until the partition's first record shows it.
+	//
+	// The open commits the start of a subscription no consumer is connected
+	// to. A live group refuses that, and the start stays owed: this source
+	// commits it as a member of the group, before franz-go fetches a record of
+	// the partition, and again with every later commit, a revocation's among
+	// them. Owed by nobody, a record still unsettled when its partition moved,
+	// and everything published while the subscription had no consumer, was
+	// skipped by the next one, which resolved its own start.
+	owed map[int32]kgo.EpochOffset
+	// unplaced are the partitions assigned to this source whose committed
+	// positions franz-go has not handed it yet, and unassigned is set until
+	// the group has assigned it something, or nothing, both under mu. While
+	// either says so, what this source owes is not known.
+	unplaced   map[int32]bool
+	unassigned bool
+	// shown is set when a record has shown where a partition starts that nobody
+	// could read the start of, until that start is committed.
+	shown atomic.Bool
+	// rewinds counts the partitions re-based below what was consumed of them
+	// ([source.rewind]), under mu, so that a commit can tell whether one was
+	// while it was on its way.
+	rewinds uint64
+	// ready is closed once cl is set. The group can assign partitions before
+	// newSource has the client in hand, and their starts are committed
+	// through it.
+	ready chan struct{}
 
 	// polling is the poll under way, and nil when none is: see [poll].
 	polling *poll
@@ -186,43 +215,45 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 		b: b, topic: topic, group: cfg.Subscription, prefix: b.cfg.TopicPrefix,
 		meta: meta, strategy: strategy, cfg: cfg,
 		trcfg: b.trackerFor(cfg.Prefetch),
-		parts: map[tp]*partState{},
+		parts: map[tp]*partState{}, unassigned: true,
+		startAt: map[int32]kgo.EpochOffset{}, owed: map[int32]kgo.EpochOffset{}, unplaced: map[int32]bool{},
 	}
-	s.released = make(chan struct{}, 1)
+	s.released, s.ready = make(chan struct{}, 1), make(chan struct{})
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	// A Kafka group has a durable position, and this is what makes it exist
 	// before the first record is consumed: the resolved start position is
 	// committed for every partition that has none, so a subscription that
 	// was opened and closed without consuming anything still remembers
-	// where it was.
+	// where it was. A live group refuses that commit, and the source then
+	// makes it itself as a member ([source.owed]).
 	//
 	// It is bounded as an Admin call is: the commit is soft about failure,
 	// and its wait for a coordinator that is not ready yet, like its reads of
 	// a start position the broker cannot list yet, runs until its context
 	// ends, so under the caller's own context with no deadline a coordinator
 	// that never finished loading held the open for ever.
-	start := cfg.Start.Resolve()
 	rctx, release := b.bound(ctx)
-	resolved, err := b.ensureGroupPosition(rctx, &s.commitPath, topic, cfg.Subscription, start)
+	start, err := b.ensureGroupPosition(rctx, topic, cfg.Subscription, cfg.Start.Resolve())
 	release()
 	if err != nil {
-		s.cancel()
-		return nil, err
+		err = b.startFailed(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
+		if !unknownTopic(err) {
+			s.cancel()
+			return nil, err
+		}
+		// The start is read when the topic appears and is assigned.
+		b.failed(&s.commitPath, err)
 	}
-	s.start = startOffset(start)
 	// Kept for every start kind, so that a live group starts exactly where
 	// an empty one would have had committed for it: "latest" as of now
 	// rather than as of an assignment that may land after the caller has
 	// published, and a sequence clamped into the log as it was when the
 	// subscription was opened.
-	for _, o := range resolved {
-		if o.Topic != topic {
-			continue
-		}
-		if s.startAt == nil {
-			s.startAt = make(map[int32]int64, len(resolved))
-		}
-		s.startAt[o.Partition] = o.At
+	for _, o := range start.offsets {
+		s.startAt[o.Partition] = kgo.EpochOffset{Epoch: o.LeaderEpoch, Offset: o.At}
+	}
+	if err := start.failure(); err != nil {
+		b.failed(&s.commitPath, b.startFailed(mq.OpOpen, cfg.Topic, cfg.Subscription, err))
 	}
 	cl, err := kgo.NewClient(b.groupOptions(s, cfg, topic)...)
 	if err != nil {
@@ -234,6 +265,7 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	}
 	s.cl = cl
 	s.backoff, _ = cl.OptValue(kgo.RetryBackoffFn).(func(int) time.Duration)
+	close(s.ready)
 	if b.cfg.CommitInterval > 0 {
 		s.wg.Add(1)
 		// The loop's context is the SOURCE's, not the caller's: it
@@ -303,7 +335,7 @@ func (b *Backend) groupOptions(s *source, cfg mq.SourceConfig, topic string) []k
 		kgo.OnPartitionsAssigned(s.onAssigned),
 		kgo.OnPartitionsRevoked(s.onRevoked),
 		kgo.OnPartitionsLost(s.onLost),
-		kgo.ConsumeStartOffset(s.start),
+		kgo.ConsumeStartOffset(noPosition),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.AdjustFetchOffsetsFn(s.adjustStart),
 		kgo.FetchMaxWait(b.cfg.FetchMaxWait),
@@ -327,84 +359,116 @@ func (b *Backend) groupOptions(s *source, cfg mq.SourceConfig, topic string) []k
 	return opts
 }
 
-// adjustStart puts a partition the group has no committed offset for at the
-// position resolved when the subscription was OPENED, rather than at the start
-// offset franz-go would resolve when the partition is assigned.
+// noPosition is the start offset franz-go is given, which it hands to
+// [source.adjustStart] for a partition the group has no position on. It only
+// stands for that: adjustStart puts each such partition where it starts. No
+// committed position equals the end of the log, while a position committed
+// without a leader epoch could equal a start by sequence, and one that did was
+// taken for no position and moved.
+var noPosition = kgo.NewOffset().AtEnd()
+
+// adjustStart puts each newly assigned partition that the group has no position
+// on where this source starts it, and commits those starts ([source.owed])
+// before franz-go fetches a record of them. A partition that has a position
+// starts there and is left alone, whatever the consumer's start position is.
 //
-// For "latest" those are different records. Assignment follows a rebalance,
-// and a caller that opened a consumer and then published is owed what it
-// published; resolving the end of the log afterwards skips it. The commit
-// [Backend.ensureGroupPosition] makes normally hides the difference, and a
-// live group refuses that commit: a Kafka group spans topics, so reusing a
-// subscription name on a second topic is enough. Every conformance scenario's
-// subscription is called "conformance", and nightly run 35678720257 lost a
-// scenario's only message, or the start of a burst, whenever an earlier
-// scenario's member was still in the group. For a sequence
-// it is the clamp: an empty group commits the sequence clamped into the log as
-// it was at opening, and a live group now starts there too.
+// A partition starts where the start position was when the subscription was
+// OPENED, and not where it is at the assignment. For "latest" those are
+// different records. Assignment follows a rebalance, and a caller that opened a
+// consumer and then published is owed what it published; resolving the end of
+// the log afterwards skips it. The commit [Backend.ensureGroupPosition] makes
+// normally hides the difference, and a live group refuses that commit: a Kafka
+// group spans topics, so reusing a subscription name on a second topic is
+// enough. Every conformance scenario's subscription is called "conformance", and
+// nightly run 35678720257 lost a scenario's only message, or the start of a
+// burst, whenever an earlier scenario's member was still in the group. For a
+// sequence it is the clamp: an empty group commits the sequence clamped into
+// the log as it was at opening, and a live group starts there too.
 //
-// A partition whose fetched offset is anything but the start offset HAS a
-// committed position and is left alone: franz-go substitutes the configured
-// start offset itself for a partition with no commit. The one value a commit
-// can share with a start offset is a sequence start's At(n), and only from a
-// commit that carries no leader epoch; substituting then moves the start to
-// the clamp of n taken at opening, which re-reads records and never skips one.
+// A start the open could not read is read here, once, so that one partition
+// that cannot be read holds up the others for no longer than that. If it still
+// cannot be, the failure is reported on the source's commit path, as the open's
+// is, and franz-go starts the partition itself ([startOffset]).
 //
-// A sequence start the open could not clamp, because it could not read the
-// partition's log or see the topic, is clamped here instead
-// ([source.clampSequence]). franz-go starts a partition at an exact offset
-// without asking where its log is, and resumes one outside the log at the
-// reset offset, the log's earliest: a sequence beyond the end of the log
-// would have delivered the whole log.
+// franz-go cancels ctx when the group session ends, and fetches the positions
+// again in the next one if this returns an error. Without one it would assign
+// the partitions as they were left.
 func (s *source) adjustStart(ctx context.Context, offsets map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
 	parts := offsets[s.topic]
-	var unread []int32
+	start := s.cfg.Start.Resolve()
+	read, err := s.readStarts(ctx, parts, start)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		s.b.failed(&s.commitPath, s.b.errs.Map(mq.OpFetch, TopicOf(s.prefix, s.topic), s.group, err))
+	}
+	s.mu.Lock()
 	for p, o := range parts {
-		if o != s.start {
+		delete(s.unplaced, p)
+		if o != noPosition {
 			continue
 		}
-		if at, ok := s.startAt[p]; ok {
-			parts[p] = kgo.NewOffset().At(at)
+		if at, ok := read.Lookup(s.topic, p); ok {
+			s.startAt[p] = kgo.EpochOffset{Epoch: at.LeaderEpoch, Offset: at.At}
+		}
+		at, known := s.startAt[p]
+		if !known {
+			parts[p] = startOffset(start)
+			s.owed[p] = kgo.EpochOffset{Epoch: -1, Offset: -1}
 			continue
 		}
-		unread = append(unread, p)
+		parts[p] = kgo.NewOffset().At(at.Offset)
+		s.owed[p] = at
 	}
-	if start := s.cfg.Start.Resolve(); len(unread) > 0 && start.Kind() == mq.StartKindSequence {
-		s.clampSequence(ctx, parts, unread, start)
-	}
+	s.mu.Unlock()
+	s.commitStarts(ctx)
 	return offsets, nil
 }
 
-// clampSequence holds a sequence start inside the log, as it is when the
-// partitions are assigned, for the partitions in unread. It reads the log
-// once and is bounded as an Admin call is. A partition it cannot read keeps
-// the sequence itself, and the failure is reported on the source's commit
-// path, as the open's own failed read is: a sequence below the log start then
-// starts at the log start, one inside the log at the sequence, and one beyond
-// the end of the log at the log's earliest offset, where franz-go resumes a
-// position outside the log, so the whole log is delivered. A read the end of
-// the group session cut short is not a failure to report.
-func (s *source) clampSequence(ctx context.Context, parts map[int32]kgo.Offset, unread []int32, start mq.StartPosition) {
-	rctx, release := s.b.bound(ctx)
+// commitStarts commits the starts this source owes, before a record of their
+// partitions is handed out, and is bounded as an Admin call is. A commit that
+// fails is reported, and the starts stay owed.
+func (s *source) commitStarts(ctx context.Context) {
+	cctx, release := s.b.bound(ctx)
 	defer release()
-	clamped := make(kadm.Offsets)
-	_, err := s.b.readStartOffsets(rctx, s.topic, unread, start, clamped)
-	clamped.Each(func(o kadm.Offset) { parts[o.Partition] = kgo.NewOffset().At(o.At) })
-	if err != nil && ctx.Err() == nil {
-		s.b.failed(&s.commitPath, s.b.errs.Map(mq.OpFetch, TopicOf(s.prefix, s.topic), s.group, err))
+	if err := s.commitNow(cctx); err != nil && ctx.Err() == nil && !errors.Is(err, mq.ErrClosed) {
+		s.b.failed(&s.commitPath, err)
 	}
 }
 
-// startOffset maps the start position onto the offset a partition the group
-// has no committed position for starts at, franz-go's start offset.
+// readStarts reads the start position, as it is now, of the partitions in
+// parts that the group has no position on and the open could not read. It asks
+// once and is bounded as an Admin call is.
+func (s *source) readStarts(ctx context.Context, parts map[int32]kgo.Offset, start mq.StartPosition) (kadm.Offsets, error) {
+	var unread []int32
+	s.mu.Lock()
+	for p, o := range parts {
+		if _, known := s.startAt[p]; o == noPosition && !known {
+			unread = append(unread, p)
+		}
+	}
+	s.mu.Unlock()
+	read := make(kadm.Offsets)
+	if len(unread) == 0 {
+		return read, nil
+	}
+	rctx, release := s.b.bound(ctx)
+	defer release()
+	_, err := s.b.readStartOffsets(rctx, s.topic, unread, start, read)
+	return read, err
+}
+
+// startOffset maps the start position onto the offset franz-go is to start a
+// partition at when neither the open nor its assignment could read where that
+// is ([source.adjustStart]), which health reports.
 //
-// It is the fallback. The primary mechanism is the commit
-// [Backend.ensureGroupPosition] makes when the subscription is opened, which
-// is what turns a start position into a DURABLE one; this covers a topic the
-// open could not see, and a partition whose start the open could not read in
-// its bound, both of which the open reports through health. For "latest" it
-// is the end of the log as of the assignment, so a record published between
-// the open and the assignment of such a partition is not delivered. A
+// franz-go asks for a relative offset until the broker answers, so for
+// "latest" it is the end of the log once the broker can say, and a record
+// published after the open and before that is not delivered. A sequence is
+// fetched from as it is: one below the log start then starts at the log start,
+// and one beyond the end of the log at the log's earliest offset too, where
+// franz-go resumes a position outside the log, so the whole log is delivered. A
 // sequence beyond the range of a Kafka offset is the end of the log.
 func startOffset(start mq.StartPosition) kgo.Offset {
 	o := kgo.NewOffset()
@@ -443,16 +507,19 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 		}
 		n := s.takeLocal(dst)
 		s.flushPauses()
+		if n == 0 {
+			var err error
+			n, err = s.poll(ctx, dst)
+			s.flushPauses()
+			if err != nil {
+				return 0, err
+			}
+		}
 		if n > 0 {
+			if s.shown.Swap(false) {
+				s.commitStarts(ctx)
+			}
 			return n, nil
-		}
-		m, err := s.poll(ctx, dst)
-		s.flushPauses()
-		if err != nil {
-			return 0, err
-		}
-		if m > 0 {
-			return m, nil
 		}
 		// Nothing came back: either the context is done, the source is
 		// closing, a held record became due while the poll waited, or a
@@ -771,10 +838,16 @@ func (s *source) fetchErr(fetches kgo.Fetches) (failed bool, err error) {
 // records the source kept back and the redeliveries a nack held are from
 // before the loss too, and are discarded. The leader epoch the next commit
 // carries is the one the client reset to, because a recreated log numbers its
-// epochs again from the start.
+// epochs again from the start. A start still owed was an offset of the log as
+// it was before, and is the one the client reset to from now on.
 func (s *source) rewind(key tp, off int64, epoch int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.rewinds++
+	if _, owing := s.owed[key.partition]; owing {
+		s.startAt[key.partition] = kgo.EpochOffset{Epoch: epoch, Offset: off}
+		s.owed[key.partition] = s.startAt[key.partition]
+	}
 	p := s.parts[key]
 	if p == nil {
 		return
@@ -1067,6 +1140,13 @@ func (s *source) ensurePartLocked(key tp, recs []*kgo.Record) (*partState, error
 		return p, nil
 	}
 	first := recs[0].Offset
+	if at, owing := s.owed[key.partition]; owing && at.Offset < 0 {
+		// Nobody could read where the partition starts, and franz-go has
+		// started it here.
+		s.startAt[key.partition] = kgo.EpochOffset{Epoch: recs[0].LeaderEpoch, Offset: first}
+		s.owed[key.partition] = s.startAt[key.partition]
+		s.shown.Store(true)
+	}
 	if p == nil {
 		tr, err := offset.New(s.b.cfg.Tracker, s.trackerBase(first))
 		if err != nil {
@@ -1383,70 +1463,89 @@ func (s *source) commitLoop() {
 	}
 }
 
-// commitNow commits every partition whose watermark has advanced, and waits
-// for the answer.
+// commitNow commits every partition whose watermark has advanced and every
+// start this source owes, and waits for the answer.
 //
 // A round that commits, or finds nothing to commit, clears the commit path
-// ([paths]): no progress is waiting on a commit that failed.
+// ([paths]), once the group has a position on every partition this source has
+// been assigned: until then a failure on the path is that of a start, which
+// is still to be committed.
 func (s *source) commitNow(ctx context.Context) error {
-	offsets, parts := s.pendingCommits(nil)
-	if len(offsets) == 0 {
-		s.b.recovered(&s.commitPath)
-		return nil
+	if offsets := s.pendingCommits(nil); len(offsets) > 0 {
+		return s.commit(ctx, offsets, false)
 	}
-	return s.commit(ctx, offsets, parts, false)
+	if s.placed() {
+		s.b.recovered(&s.commitPath)
+	}
+	return nil
+}
+
+// placed reports that this source owes no start: the group has assigned it
+// partitions, or none, and has a position on all of them.
+func (s *source) placed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.unassigned && len(s.unplaced) == 0 && len(s.owed) == 0
 }
 
 // pendingCommits collects the offsets a commit would carry. With only non-nil
 // it collects just those partitions, which is what a revoke needs.
-func (s *source) pendingCommits(only map[tp]bool) (map[string]map[int32]kgo.EpochOffset, []*partState) {
+func (s *source) pendingCommits(only map[tp]bool) map[string]map[int32]kgo.EpochOffset {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.pendingCommitsLocked(only)
 }
 
-// pendingCommitsLocked is pendingCommits with s.mu held.
-func (s *source) pendingCommitsLocked(only map[tp]bool) (map[string]map[int32]kgo.EpochOffset, []*partState) {
-	var (
-		offsets map[string]map[int32]kgo.EpochOffset
-		parts   []*partState
-	)
+// pendingCommitsLocked is pendingCommits with s.mu held. A partition's
+// watermark stands in for the start it owes once it has passed it.
+func (s *source) pendingCommitsLocked(only map[tp]bool) map[string]map[int32]kgo.EpochOffset {
+	var pending map[int32]kgo.EpochOffset
+	add := func(partition int32, at kgo.EpochOffset) {
+		if pending == nil {
+			pending = map[int32]kgo.EpochOffset{}
+		}
+		pending[partition] = at
+	}
+	for partition, at := range s.owed {
+		if at.Offset >= 0 && (only == nil || only[tp{s.topic, partition}]) {
+			add(partition, at)
+		}
+	}
 	for _, p := range s.order {
 		if !p.dirty || (only != nil && !only[p.tp]) || p.disownedLocked() {
 			continue
 		}
-		wm := p.tr.Watermark()
-		if wm <= p.committed {
-			continue
+		if wm := p.tr.Watermark(); wm > p.committed {
+			add(p.tp.partition, kgo.EpochOffset{Epoch: p.epoch, Offset: wm})
 		}
-		if offsets == nil {
-			offsets = map[string]map[int32]kgo.EpochOffset{}
-		}
-		if offsets[p.tp.topic] == nil {
-			offsets[p.tp.topic] = map[int32]kgo.EpochOffset{}
-		}
-		offsets[p.tp.topic][p.tp.partition] = kgo.EpochOffset{Epoch: p.epoch, Offset: wm}
-		parts = append(parts, p)
 	}
-	return offsets, parts
+	if pending == nil {
+		return nil
+	}
+	return map[string]map[int32]kgo.EpochOffset{s.topic: pending}
 }
 
 // disownedLocked reports that the partition's position is no longer this
 // member's to commit: a stale partition that no revocation is draining was
 // lost, or has been handed over, and a commit for it would overwrite the
 // position of the member that owns it now. A revocation's own commit is sent
-// while its partitions are disowned, and [source.stillAhead] says why.
+// while its partitions are disowned, and [source.stillAheadLocked] says why.
 func (p *partState) disownedLocked() bool { return p.stale && !p.draining }
 
 // commit performs one synchronous offset commit and records what it carried.
 //
 // handover is set only by a revocation committing the boundary
 // [source.lastBoundary] read for it, which is the one commit a disowned
-// partition still makes: see [source.stillAhead].
-func (s *source) commit(ctx context.Context, offsets map[string]map[int32]kgo.EpochOffset, parts []*partState, handover bool) error {
+// partition still makes: see [source.stillAheadLocked].
+func (s *source) commit(ctx context.Context, offsets map[string]map[int32]kgo.EpochOffset, handover bool) error {
 	s.commitMu.Lock()
 	defer s.commitMu.Unlock()
-	if offsets, parts = s.stillAhead(offsets, parts, handover); len(parts) == 0 {
+	pending := offsets[s.topic]
+	s.mu.Lock()
+	s.stillAheadLocked(pending, handover)
+	rewinds := s.rewinds
+	s.mu.Unlock()
+	if len(pending) == 0 {
 		return nil
 	}
 	var cerr error
@@ -1464,23 +1563,30 @@ func (s *source) commit(ctx context.Context, offsets map[string]map[int32]kgo.Ep
 		return s.b.errs.Map(mq.OpAck, TopicOf(s.prefix, s.topic), s.group, cerr)
 	}
 	s.b.commits.Add(1)
-	s.b.recovered(&s.commitPath)
-	s.b.subscriptionWorks(s.group)
 	s.mu.Lock()
-	for _, p := range parts {
-		if o, ok := offsets[p.tp.topic][p.tp.partition]; ok {
-			p.committed = o.Offset
-			p.dirty = p.tr.Watermark() > o.Offset
+	// A partition re-based while the commit was on its way has an offset of the
+	// log as it was before committed for it. Nothing is recorded then, and the
+	// next round commits what every partition still has to.
+	if s.rewinds == rewinds {
+		for partition, at := range pending {
+			delete(s.owed, partition)
+			if p := s.parts[tp{s.topic, partition}]; p != nil && at.Offset > p.committed {
+				p.committed = at.Offset
+				p.dirty = p.tr.Watermark() > at.Offset
+			}
 		}
 	}
 	s.mu.Unlock()
+	if s.placed() {
+		s.b.recovered(&s.commitPath)
+	}
 	return nil
 }
 
-// stillAhead leaves in a commit only the partitions whose boundary, read
-// before the commit was sent, would still move the group forward, and runs
-// with commitMu held so that no other commit lands between the check and the
-// send.
+// stillAheadLocked leaves in a commit only the partitions whose boundary, read
+// before the commit was sent, would still move the group forward, and the
+// starts still owed. It runs with commitMu held as well as s.mu, so that no
+// other commit lands between the check and the send.
 //
 // The boundary is read and then sent, and the commit loop, Backend.Commit and
 // a revocation each do both. A revocation that read a later boundary and sent
@@ -1501,23 +1607,18 @@ func (s *source) commit(ctx context.Context, offsets map[string]map[int32]kgo.Ep
 // reading its boundary ended the wait's acceptance of settlements, which is
 // what disowns the partitions, and they are still this member's until the
 // revocation returns.
-func (s *source) stillAhead(offsets map[string]map[int32]kgo.EpochOffset, parts []*partState, handover bool) (map[string]map[int32]kgo.EpochOffset, []*partState) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	kept := make([]*partState, 0, len(parts))
-	for _, p := range parts {
-		o, ok := offsets[p.tp.topic][p.tp.partition]
-		if !ok {
-			continue
+//
+// A start is held to the same rules by being owed: a commit that landed since
+// has taken it, a rewind has replaced it, and a loss or a revocation has
+// dropped it.
+func (s *source) stillAheadLocked(pending map[int32]kgo.EpochOffset, handover bool) {
+	maps.DeleteFunc(pending, func(partition int32, at kgo.EpochOffset) bool {
+		if start, owing := s.owed[partition]; owing && start == at {
+			return false
 		}
-		disowned := p.disownedLocked() && !handover
-		if disowned || o.Offset <= p.committed || o.Offset > p.tr.Watermark() {
-			delete(offsets[p.tp.topic], p.tp.partition)
-			continue
-		}
-		kept = append(kept, p)
-	}
-	return offsets, kept
+		p := s.parts[tp{s.topic, partition}]
+		return p == nil || (p.disownedLocked() && !handover) || at.Offset <= p.committed || at.Offset > p.tr.Watermark()
+	})
 }
 
 // commitResponseErr is the first per-partition error an offset commit

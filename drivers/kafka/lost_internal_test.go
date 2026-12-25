@@ -63,16 +63,16 @@ func TestLostPartitionDoesNotWaitOutRevokeWait(t *testing.T) {
 // watermark this member had reached would overwrite that member's position.
 func TestCommitLoopSkipsALostPartition(t *testing.T) {
 	s, p := lostFixture(t, time.Second)
-	if offsets, _ := s.pendingCommits(nil); len(offsets) != 1 {
+	if offsets := s.pendingCommits(nil); len(offsets) != 1 {
 		t.Fatalf("an owned partition with an uncommitted watermark: %d topics pending, want 1", len(offsets))
 	}
 	s.mu.Lock()
 	p.stale, p.draining = true, false
 	s.mu.Unlock()
-	if offsets, _ := s.pendingCommits(nil); len(offsets) != 0 {
+	if offsets := s.pendingCommits(nil); len(offsets) != 0 {
 		t.Errorf("the commit loop would commit a lost partition: %v", offsets)
 	}
-	if offsets, _ := s.pendingCommits(map[tp]bool{p.tp: true}); len(offsets) != 0 {
+	if offsets := s.pendingCommits(map[tp]bool{p.tp: true}); len(offsets) != 0 {
 		t.Errorf("a revocation would commit a lost partition: %v", offsets)
 	}
 }

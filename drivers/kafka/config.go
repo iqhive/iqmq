@@ -208,8 +208,10 @@ type Config struct {
 
 	// CommitInterval is how often the driver commits the watermark its
 	// trackers have advanced to. Zero means DefaultCommitInterval; a
-	// negative value means the driver commits only at a revoke, at Close
-	// and when [Backend.Commit] is called.
+	// negative value means the driver commits it only at a revoke, at Close
+	// and when [Backend.Commit] is called. Where a partition the group has no
+	// position on starts is committed before its first record is handed out,
+	// whatever the interval.
 	CommitInterval time.Duration
 	// RevokeWait bounds the wait for in-flight deliveries in
 	// OnPartitionsRevoked. Zero means DefaultRevokeWait.

@@ -11,6 +11,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/driverkit"
 	"github.com/iqhive/iqmq/driverkit/nack"
 )
 
@@ -37,7 +38,7 @@ func TestAnOlderCommitDoesNotOverwriteTheRevocations(t *testing.T) {
 	s.b.cfg.RequestTimeout = 5 * time.Second
 
 	// The commit loop's first half: the boundary is 10, and not yet sent.
-	older, olderParts := s.pendingCommits(nil)
+	older := s.pendingCommits(nil)
 	// Offset 10 completes, and a revocation commits the boundary it makes.
 	s.mu.Lock()
 	p.tr.Complete(p.tr.Gen(), 10)
@@ -48,7 +49,7 @@ func TestAnOlderCommitDoesNotOverwriteTheRevocations(t *testing.T) {
 		t.Fatalf("the revocation committed %d, want 11", got)
 	}
 	// The loop's second half, after the revocation's commit.
-	if err := s.commit(t.Context(), older, olderParts, false); err != nil {
+	if err := s.commit(t.Context(), older, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	if got := committedOffset(t, c, group, topic); got != 11 {
@@ -81,19 +82,96 @@ func TestACommitReadBeforeALossIsNotSent(t *testing.T) {
 	s.b.cfg.RequestTimeout = 5 * time.Second
 
 	// The commit loop's first half: the boundary is 10, and not yet sent.
-	older, olderParts := s.pendingCommits(nil)
+	older := s.pendingCommits(nil)
 	if len(older) != 1 {
 		t.Fatalf("an owned partition with an uncommitted watermark: %d topics pending, want 1", len(older))
 	}
 	s.onLost(t.Context(), nil, map[string][]int32{topic: {0}})
 	// The loop's second half, after the loss.
-	if err := s.commit(t.Context(), older, olderParts, false); err != nil {
+	if err := s.commit(t.Context(), older, false); err != nil {
 		t.Fatalf("commit: %v", err)
 	}
 	if info := c.GroupInfo(group); info != nil {
 		if commit, ok := info.Commits[topic][0]; ok {
 			t.Fatalf("the commit loop committed %d for a partition this member had lost", commit.Offset)
 		}
+	}
+}
+
+// startFixture is a source that owes group the start at of partition 0 of
+// topic, "t", and has received no record of it, on a cluster of its own.
+func startFixture(t *testing.T, group string, at int64) (*source, *kfake.Cluster) {
+	t.Helper()
+	const topic = "t"
+	c, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	cl, err := kgo.NewClient(kgo.SeedBrokers(c.ListenAddrs()...), kgo.ConsumerGroup(group), kgo.ConsumeTopics(topic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cl.Close)
+	b := &Backend{cfg: Config{RevokeWait: time.Second, RequestTimeout: 5 * time.Second}, errs: newErrorMapper()}
+	b.health = driverkit.NewHealth(b.onHealth)
+	start := kgo.EpochOffset{Epoch: -1, Offset: at}
+	return &source{
+		b: b, cl: cl, topic: topic, group: group, released: make(chan struct{}, 1), parts: map[tp]*partState{},
+		startAt: map[int32]kgo.EpochOffset{0: start}, owed: map[int32]kgo.EpochOffset{0: start},
+	}, c
+}
+
+// A start is this member's to commit for as long as the partition is, like a
+// boundary. The commit loop reads it and then sends it, and a loss in between
+// makes it the next owner's, which may have a position there by now.
+func TestAStartReadBeforeALossIsNotSent(t *testing.T) {
+	const group = "g-start-lost"
+	s, c := startFixture(t, group, 3)
+	older := s.pendingCommits(nil)
+	if got := older[s.topic][0].Offset; got != 3 {
+		t.Fatalf("a source that owes the start 3 would commit %d", got)
+	}
+	s.onLost(t.Context(), nil, map[string][]int32{s.topic: {0}})
+	if err := s.commit(t.Context(), older, false); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	if info := c.GroupInfo(group); info != nil && len(info.Commits[s.topic]) != 0 {
+		t.Fatalf("the commit loop committed %v for a partition this member had lost", info.Commits[s.topic])
+	}
+}
+
+// A log that loses records under a consumer that owes its start is started
+// again below that start, and the start owed is then the new one. A commit of
+// the old one that was on its way lands all the same, and must not be taken
+// for the new one's: the group would keep a position the consumer no longer
+// starts at, above records it has not received.
+func TestAStartOwedMovesWithItsLog(t *testing.T) {
+	const group = "g-start-rewound"
+	s, c := startFixture(t, group, 7)
+	reached, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	c.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
+		once.Do(func() { close(reached) })
+		c.SleepControl(func() { <-release })
+		return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers
+	})
+	done := make(chan error, 1)
+	go func() { done <- s.commitNow(t.Context()) }()
+	<-reached
+	s.rewind(tp{s.topic, 0}, 2, -1)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("the commit of the old start: %v", err)
+	}
+	if got := committedOffset(t, c, group, s.topic); got != 7 {
+		t.Fatalf("the commit that was on its way landed at %d, want 7", got)
+	}
+	if err := s.commitNow(t.Context()); err != nil {
+		t.Fatalf("the next commit: %v", err)
+	}
+	if got := committedOffset(t, c, group, s.topic); got != 2 {
+		t.Errorf("the group's position after the next commit = %d, want the start the log was moved back to, 2", got)
 	}
 }
 
@@ -171,7 +249,7 @@ func TestACompletionAfterTheLastBoundaryIsRefused(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve during the revocation's wait = %v, want nil", err)
 	}
-	offsets, _ := s.lastBoundary(map[tp]bool{p.tp: true})
+	offsets := s.lastBoundary(map[tp]bool{p.tp: true})
 	if got := offsets[p.tp.topic][p.tp.partition].Offset; got != 10 {
 		t.Fatalf("the boundary read before the completion is %d, want 10", got)
 	}

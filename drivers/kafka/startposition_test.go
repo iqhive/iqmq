@@ -252,6 +252,10 @@ func TestAStartPositionTheOpenCouldNotReadIsReported(t *testing.T) {
 			f.Topic = topic
 			fault := cl.Fault(f)
 			defer fault.Remove()
+			// The assignment asks for a start the open could not read once
+			// more, and what is counted here is what the open asks.
+			release := holdAssignment(t, cl)
+			defer release()
 			transitions := b.DegradedTransitions()
 			type open struct {
 				h   *mq.ConsumerHandle
@@ -288,6 +292,52 @@ func TestAStartPositionTheOpenCouldNotReadIsReported(t *testing.T) {
 				t.Errorf("the open read the start %d times, want a refusal no retry can cure not asked again", fault.Hits())
 			}
 		})
+	}
+}
+
+// TestAStartNobodyCouldReadIsWhereTheFirstRecordIs: franz-go starts a partition
+// itself when neither the open nor the assignment could read where it starts,
+// at the end of the log once the broker can say where that is. The group had
+// no position then before something was acknowledged, so a record received and
+// not settled when its consumer closed was skipped by the next one. The first
+// record shows where the partition started, and that is committed.
+func TestAStartNobodyCouldReadIsWhereTheFirstRecordIs(t *testing.T) {
+	t.Parallel()
+	const sub = "g-start-nobody"
+	topic := newTopic("start-nobody")
+	cl := cluster(t, 1, []string{topic})
+	c, b := openPair(t, cl)
+	publish(t, c, topic, &mq.Message{Body: []byte("before")})
+	fault := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.ListOffsets}, Topic: topic, Err: kerr.LeaderNotAvailable, Count: -1})
+	cons := consumerOn(t, c, topic, sub)
+	opened := fault.Hits()
+	// The assignment lists the start and the end of the log, and franz-go
+	// then lists the end.
+	waitFor(t, 10*time.Second, "the assignment to ask for the start itself", func() bool { return fault.Hits() > opened+2 })
+	fault.Remove()
+	if h := b.Health(); h.State != mq.HealthDegraded {
+		t.Errorf("Health while nobody knows where the partition starts = %v, want Degraded", h.State)
+	}
+
+	// A record published before franz-go has its answer is before the start.
+	var d *mq.Delivery
+	for i := 0; d == nil; i++ {
+		if i == 100 {
+			t.Fatal("no record of the partition was delivered")
+		}
+		publish(t, c, topic, &mq.Message{Body: []byte("r" + strconv.Itoa(i))})
+		d, _ = tryReceiveOne(t, cons, 100*time.Millisecond)
+	}
+	start, body := d.Info().Offset, string(d.Body)
+	if got := positionOf(cl, sub, topic, 0); got != start {
+		t.Errorf("the group's position when the first record was handed out = %d, want the record's offset, %d", got, start)
+	}
+	waitFor(t, 5*time.Second, "Ready once the start is committed", func() bool { return b.Health().State == mq.HealthReady })
+	if err := cons.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if d := receiveOne(t, consumerOn(t, c, topic, sub), 10*time.Second); string(d.Body) != body {
+		t.Errorf("the next consumer received %q first, want the record left unsettled, %q", d.Body, body)
 	}
 }
 
@@ -348,31 +398,28 @@ func TestAStartSequenceBeyondTheOffsetRangeStartsAtTheEnd(t *testing.T) {
 // the group had, with health Ready, and the records between the two were never
 // delivered. The topic's other partition truly has no position, and still has
 // its start committed. The position is asked for once more before it is taken
-// as unread, so an error that passes leaves nothing to report.
+// as unread, so an error that passes leaves nothing to report. EnsureSubscription
+// returns one that stays, and a consumer has it in its health.
 func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
 	const sub = "g-position-unread"
-	ensure := func(t *testing.T, c *mq.Client, topic string) {
+	ensure := func(t *testing.T, c *mq.Client, topic string) error {
 		t.Helper()
-		admin, err := c.Admin()
-		if err != nil {
-			t.Fatalf("Admin: %v", err)
-		}
-		if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub}); err != nil {
-			t.Fatalf("EnsureSubscription: %v", err)
-		}
+		return adminFor(t, c).EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: topic, Name: sub})
 	}
 	for _, tc := range []struct {
 		name   string
-		open   func(t *testing.T, c *mq.Client, topic string)
+		open   func(t *testing.T, c *mq.Client, topic string) error
 		passes bool
+		fails  bool
 		health mq.HealthState
 	}{
-		{"EnsureSubscription", ensure, false, mq.HealthDegraded},
-		{"EnsureSubscription with an error that passes", ensure, true, mq.HealthReady},
-		{"a consumer", func(t *testing.T, c *mq.Client, topic string) {
+		{"EnsureSubscription", ensure, false, true, mq.HealthReady},
+		{"EnsureSubscription with an error that passes", ensure, true, false, mq.HealthReady},
+		{"a consumer", func(t *testing.T, c *mq.Client, topic string) error {
 			t.Helper()
 			consumerOn(t, c, topic, sub)
-		}, false, mq.HealthDegraded},
+			return nil
+		}, false, false, mq.HealthDegraded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			topic := newTopic("position-unread")
@@ -403,7 +450,12 @@ func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
 				unread.Add(1)
 				return offsetUnread(req, topic, id), nil, true
 			})
-			tc.open(t, c, topic)
+			// The member is held until the health has been read: it commits the
+			// other partition's start itself, which clears the failure.
+			release := holdAssignment(t, cl)
+			if err := tc.open(t, c, topic); (err != nil) != tc.fails || mq.IsRetryable(err) {
+				t.Errorf("the open = %v (retryable %v), want a failure that no retry cures: %v", err, mq.IsRetryable(err), tc.fails)
+			}
 			opened.Store(true)
 			if unread.Load() == 0 {
 				t.Fatal("the open never met the injected error, so the test proves nothing")
@@ -411,6 +463,7 @@ func TestAPositionTheOpenCouldNotReadIsKept(t *testing.T) {
 			if h := b.Health(); h.State != tc.health {
 				t.Errorf("health after the open = %v (%v), want %v", h.State, h.Err, tc.health)
 			}
+			release()
 			if err := c.Close(); err != nil {
 				t.Fatalf("Close: %v", err)
 			}
