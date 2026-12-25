@@ -113,13 +113,107 @@ func startFixture(t *testing.T, group string, at int64) (*source, *kfake.Cluster
 		t.Fatal(err)
 	}
 	t.Cleanup(cl.Close)
-	b := &Backend{cfg: Config{RevokeWait: time.Second, RequestTimeout: 5 * time.Second}, errs: newErrorMapper()}
+	b := &Backend{cl: cl, cfg: Config{RevokeWait: time.Second, RequestTimeout: 5 * time.Second}, errs: newErrorMapper()}
 	b.health = driverkit.NewHealth(b.onHealth)
 	start := kgo.EpochOffset{Epoch: -1, Offset: at}
-	return &source{
-		b: b, cl: cl, topic: topic, group: group, released: make(chan struct{}, 1), parts: map[tp]*partState{},
-		startAt: map[int32]kgo.EpochOffset{0: start}, owed: map[int32]kgo.EpochOffset{0: start},
-	}, c
+	s := &source{
+		b: b, cl: cl, ctx: t.Context(), topic: topic, group: group, parts: map[tp]*partState{},
+		released: make(chan struct{}, 1), ready: make(chan struct{}),
+		held: 1, startAt: map[int32]kgo.EpochOffset{0: start}, owed: map[int32]kgo.EpochOffset{0: start},
+		unplaced: map[int32]bool{},
+	}
+	close(s.ready)
+	return s, c
+}
+
+// The group leaves a source with no partition when others have them all, and
+// when the topic is gone. Only the second is a failure, for as long as the
+// topic is missing when the group assigns. A start read from the log the topic
+// had says nothing of the one it has when it is made again.
+func TestASourceLeftWithNothingSaysWhetherItsTopicIsGone(t *testing.T) {
+	s, c := startFixture(t, "g-left-with-nothing", 3)
+	leftWithNothing := func() {
+		s.onAssigned(t.Context(), nil, nil)
+		s.wg.Wait()
+	}
+	leftWithNothing()
+	if h := s.b.health.Snapshot(); h.State == mq.HealthDegraded {
+		t.Fatalf("Health with every partition of the topic another member's = %v (%v)", h.State, h.Err)
+	}
+	if at, _ := s.startLocked(0); at.Offset != 3 {
+		t.Fatalf("a partition that comes back would start at %d, want the start this source owes, 3", at.Offset)
+	}
+
+	if err := c.DeleteTopic(s.topic); err != nil {
+		t.Fatal(err)
+	}
+	leftWithNothing()
+	if h := s.b.health.Snapshot(); h.State != mq.HealthDegraded || !mq.IsTopicNotFound(h.Err) {
+		t.Fatalf("Health with the topic deleted = %v (%v), want Degraded, naming the topic", h.State, h.Err)
+	}
+	if at, known := s.startLocked(0); !known || at.Offset != 0 {
+		t.Errorf("a partition of the topic made again would start at %d (known %v), want its beginning", at.Offset, known)
+	}
+
+	if err := c.CreateTopic(s.topic, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	leftWithNothing()
+	if h := s.b.health.Snapshot(); h.State != mq.HealthReady {
+		t.Errorf("Health once the group has assigned with the topic there = %v (%v), want Ready", h.State, h.Err)
+	}
+}
+
+// The group can assign again while the brokers are still asked for the topic. An
+// answer that comes after that, or came a moment before, is about a time when
+// the source had nothing: that the topic was missing then is no failure of the
+// partitions it has now, and takes the start it owes from none of them.
+func TestALookForTheTopicEndsWithItsAssignment(t *testing.T) {
+	s, c := startFixture(t, "g-late-look", 3)
+	if err := c.DeleteTopic(s.topic); err != nil {
+		t.Fatal(err)
+	}
+	check := func(when string) {
+		t.Helper()
+		s.wg.Wait()
+		if h := s.b.health.Snapshot(); h.State == mq.HealthDegraded {
+			t.Errorf("%s: Health = %v (%v)", when, h.State, h.Err)
+		}
+		if at, _ := s.startLocked(0); at.Offset != 3 {
+			t.Errorf("%s: the source would start its partition at %d, want the start it owes, 3", when, at.Offset)
+		}
+	}
+
+	held, answer := make(chan struct{}), make(chan struct{})
+	// The client asks for its own metadata too, at the same moment for all this
+	// test knows.
+	holds := sync.OnceFunc(func() { close(held) })
+	c.ControlKey(int16(kmsg.Metadata), func(kmsg.Request) (kmsg.Response, error, bool) {
+		c.SleepControl(func() {
+			holds()
+			<-answer
+		})
+		return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers
+	})
+	s.onAssigned(t.Context(), nil, nil)
+	<-held
+	s.onAssigned(t.Context(), nil, map[string][]int32{s.topic: {0}})
+	close(answer)
+	check("assigned before the answer")
+
+	s.mu.Lock()
+	delete(s.holds, 0) // as a revocation does
+	s.mu.Unlock()
+	asked := c.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Metadata}, Observe: true, Count: -1})
+	s.onAssigned(t.Context(), nil, nil)
+	s.mu.Lock()
+	for asked.Hits() < 3 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond) // for the third answer to be read
+	s.looking()                       // as the next assignment does, which takes mu first
+	s.mu.Unlock()
+	check("assigned after the answer")
 }
 
 // A start is this member's to commit for as long as the partition is, like a

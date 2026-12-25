@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -634,6 +635,33 @@ func joinAs(t *testing.T, cl *kfake.Cluster, group, kind, metadata string) (sett
 		if err = cmp.Or(err, kerr.ErrorForCode(assigned.ErrorCode)); err != nil {
 			t.Fatalf("SyncGroup: %v", err)
 		}
+	}
+}
+
+// TestAConsumerTakesUpAPartitionEnsureSubscriptionLeftToIt is what the nil
+// above promises: the connected consumer reads the partition its topic gained
+// from the partition's beginning, once the group rebalances for whatever reason.
+func TestAConsumerTakesUpAPartitionEnsureSubscriptionLeftToIt(t *testing.T) {
+	t.Parallel()
+	const sub = "billing"
+	orders, payments := newTopic("orders"), newTopic("payments")
+	cl := cluster(t, 1, []string{orders, payments})
+	service := openOn(t, cl)
+	cons := consumerOn(t, service, payments, sub)
+	waitFor(t, 10*time.Second, "the consumer to commit its start", func() bool { return positionOf(cl, sub, payments, 0) == 0 })
+	growTo(t, cl, payments, 2) // which publishes "p0" and "p1", one to each partition
+	replica := openOn(t, cl)
+	if err := adminFor(t, replica).EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: payments, Name: sub}); err != nil {
+		t.Fatalf("EnsureSubscription = %v, want nil: the subscription exists, and its consumer takes the new partition up", err)
+	}
+	consumerOn(t, replica, orders, sub) // a rebalance
+	var got []string
+	receiveN(t, cons, 2, 15*time.Second, func(d *mq.Delivery) error {
+		got = append(got, string(d.Body))
+		return d.Ack()
+	})
+	if slices.Sort(got); !slices.Equal(got, []string{"p0", "p1"}) {
+		t.Errorf("received %q of the topic that grew, want its first partition's record and the new one's, p0 and p1", got)
 	}
 }
 

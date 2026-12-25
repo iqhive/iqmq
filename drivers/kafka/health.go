@@ -174,7 +174,8 @@ type paths struct {
 }
 
 // healthPath is one background path: a sink's unconfirmed publications, a
-// source's fetches or its commits, or the broker connections.
+// source's fetches, its commits or its missing topic, or the broker
+// connections.
 type healthPath struct {
 	// failing is set while the path's latest outcome is a failure. It is
 	// written under healthMu, and read without it, so that a success on a

@@ -26,11 +26,17 @@ import (
 // what makes the order certain.
 func holdAssignment(t *testing.T, cl *kfake.Cluster) (release func()) {
 	t.Helper()
+	return holdRequests(t, cl, kmsg.SyncGroup)
+}
+
+// holdRequests keeps the cluster from answering a request of key until release
+// is called, or the test ends.
+func holdRequests(t *testing.T, cl *kfake.Cluster, key kmsg.Key) (release func()) {
+	t.Helper()
 	rel := make(chan struct{})
-	var once sync.Once
-	release = func() { once.Do(func() { close(rel) }) }
+	release = sync.OnceFunc(func() { close(rel) })
 	t.Cleanup(release)
-	cl.ControlKey(int16(kmsg.SyncGroup), func(kmsg.Request) (kmsg.Response, error, bool) {
+	cl.ControlKey(int16(key), func(kmsg.Request) (kmsg.Response, error, bool) {
 		cl.KeepControl()
 		cl.SleepControl(func() { <-rel })
 		return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers

@@ -62,6 +62,10 @@ type Backend struct {
 	// none. A publication whose CreatedAt is older than that, or nearly,
 	// takes the produce time ([Backend.restamp]).
 	recordTimeout time.Duration
+	// backoff is how long cl waits before it tries again after so many
+	// failures in a row, and every source's client waits as long
+	// ([source.backoff]).
+	backoff func(failures int) time.Duration
 	counters
 	// recbufs holds the record buffers. The specification's ownership rules
 	// are what make pooling safe here: a buffer goes back only after the
@@ -113,6 +117,7 @@ func (b *Backend) init(ctx context.Context, cl *kgo.Client, own driverkit.Owners
 	b.bufRecords, _ = cl.OptValue(kgo.MaxBufferedRecords).(int64)
 	b.bufBytes, _ = cl.OptValue(kgo.MaxBufferedBytes).(int64)
 	b.recordTimeout, _ = cl.OptValue(kgo.RecordDeliveryTimeout).(time.Duration)
+	b.backoff, _ = cl.OptValue(kgo.RetryBackoffFn).(func(int) time.Duration)
 	// The one limit the cluster really knows. A failure to read it is not a
 	// failure to open: the specification makes an unadvertised limit unknown rather than
 	// zero, and a cluster whose ACLs forbid DescribeConfigs is a cluster

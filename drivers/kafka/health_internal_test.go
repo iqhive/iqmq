@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
@@ -305,7 +306,7 @@ func TestASequenceClampThatCannotReadTheLogIsReported(t *testing.T) {
 	start := mq.StartAtSequence(1 << 40)
 	clamp := func(ctx context.Context) (kgo.Offset, error) {
 		s := &source{
-			b: b, cl: cl, topic: topic, group: group, cfg: mq.SourceConfig{Start: start},
+			b: b, cl: cl, topic: topic, group: group, cfg: mq.SourceConfig{Start: start}, held: 1,
 			startAt: map[int32]kgo.EpochOffset{}, owed: map[int32]kgo.EpochOffset{},
 		}
 		offsets, err := s.adjustStart(ctx, map[string]map[int32]kgo.Offset{topic: {0: noPosition}})
@@ -337,5 +338,118 @@ func TestASequenceClampThatCannotReadTheLogIsReported(t *testing.T) {
 	}
 	if h := b.Health(); h.State != mq.HealthDegraded || h.Err == nil {
 		t.Errorf("Health after a clamp that could not read the log = %v (%v), want Degraded with the reason", h.State, h.Err)
+	}
+}
+
+// TestAPartitionThatGoesOnFailingIsReported: franz-go counts a partition's
+// failed fetches and waits longer after each. It drops one that no poll has
+// taken when its fetch session ends, as it does at an assignment and when a
+// topic was made again, so the polls may have brought fewer. The driver
+// reckoned the wait from the failures it had seen. That was over before the
+// next fetch went out, so the next failure counted as the first again, and a
+// topic that was made again could stay unreported for good.
+func TestAPartitionThatGoesOnFailingIsReported(t *testing.T) {
+	const topic, every = "t", 100 * time.Millisecond
+	for _, tc := range []struct {
+		name string
+		// unseen is how many failures came before the first that a poll
+		// brings, and unasked is set when franz-go waits without asking the
+		// driver how long, as it does before it reads its metadata again.
+		unseen  int
+		unasked bool
+	}{
+		{name: "every failure reaches a poll"},
+		{name: "the first nine reached none", unseen: 9},
+		{name: "a wait the driver is not asked about", unasked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cl, err := kgo.NewClient(kgo.DisableClientMetrics())
+				if err != nil {
+					t.Fatalf("kgo.NewClient: %v", err)
+				}
+				defer cl.Close()
+				b, _ := hooked()
+				b.cfg.FetchMaxWait = 500 * time.Millisecond
+				b.backoff, _ = cl.OptValue(kgo.RetryBackoffFn).(func(int) time.Duration)
+				s := &source{b: b, cl: cl, topic: topic, group: "g"}
+				backoff := s.backoff
+				if tc.unasked {
+					backoff = b.backoff
+				}
+
+				// franz-go's side: whether the partition failed again since
+				// the last poll, and when it is fetched next.
+				failures, next := tc.unseen, time.Now()
+				var failed bool
+				pollOnce := func(missing bool) mq.HealthSnapshot {
+					t.Helper()
+					time.Sleep(every)
+					p := &poll{waited: every}
+					if failed {
+						p.fetches = kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: topic, Partitions: []kgo.FetchPartition{{Err: kerr.UnknownTopicID}}}}}}
+					}
+					if _, err := s.absorbPoll(p, nil); err != nil {
+						t.Fatalf("absorbing a poll: %v", err)
+					}
+					if failed = missing && !time.Now().Before(next); failed {
+						failures++
+						next = time.Now().Add(backoff(failures))
+					}
+					return b.health.Snapshot()
+				}
+
+				reported := false
+				for began := time.Now(); time.Since(began) < time.Minute; {
+					h := pollOnce(true)
+					if reported && h.State != mq.HealthDegraded {
+						t.Fatalf("Health read %v %v into the failures, once they were reported", h.State, time.Since(began))
+					}
+					reported = h.State == mq.HealthDegraded
+				}
+				if err := b.health.Snapshot().Err; !mq.IsTopicNotFound(err) {
+					t.Fatalf("Health after a minute of failures = %v, want that the topic is not there", err)
+				}
+				// The partition is fetched again, and has nothing to read.
+				for began := time.Now(); pollOnce(false).State != mq.HealthReady; {
+					if time.Since(began) > 10*time.Second {
+						t.Fatalf("Health %v after the last failure = %v, want Ready", time.Since(began), b.health.Snapshot().Err)
+					}
+				}
+			})
+		})
+	}
+}
+
+// TestFranzGoAsksTheSourceHowLongToWait: the test above calls the source's
+// backoff itself. franz-go has to, or no failure that no poll has brought is
+// counted.
+func TestFranzGoAsksTheSourceHowLongToWait(t *testing.T) {
+	const topic = "t"
+	c, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, topic))
+	if err != nil {
+		t.Fatalf("kfake: %v", err)
+	}
+	defer c.Close()
+	b, err := OpenBackend(t.Context(), Config{Brokers: c.ListenAddrs()})
+	if err != nil {
+		t.Fatalf("OpenBackend: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	opened, err := b.OpenSource(t.Context(), mq.SourceConfig{Topic: topic, Subscription: "g", Prefetch: 1, Start: mq.StartEarliest()})
+	if err != nil {
+		t.Fatalf("OpenSource: %v", err)
+	}
+	s := opened.(*source)
+	backoff, ok := s.cl.OptValue(kgo.RetryBackoffFn).(func(int) time.Duration)
+	if !ok {
+		t.Fatal("the group's client has no backoff")
+	}
+	began := time.Now()
+	wait := backoff(4)
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	if s.retryAt.Before(began.Add(wait)) {
+		t.Errorf("franz-go waits %v, and the source reckons with a try %v from now", wait, s.retryAt.Sub(began))
 	}
 }

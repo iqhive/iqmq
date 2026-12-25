@@ -169,7 +169,12 @@ connected. When its topic has gained partitions since, there are two cases:
 
 - **A connected consumer consumes the topic.** The call returns nil and commits
   nothing, because the group's consumers take the new partitions up at its next
-  rebalance and commit their starts.
+  rebalance and commit their starts. A consumer that was open before the topic
+  grew starts a new partition at its beginning. One opened since starts it where
+  it was asked to, and the next rebalance is often that consumer's own arrival,
+  which can give it the partition: with `StartLatest` it then skips what the
+  partition already held. Open it with `StartEarliest` to read that. It moves no
+  partition that has a position.
 - **No consumer of the name is connected.** The call commits the end of each new
   partition, as it does for a new subscription, so what a new partition already
   held is skipped, by a consumer opened with `StartEarliest` too. To read it,
@@ -543,21 +548,19 @@ that carries an error for one partition's committed position is asked for once
 more, and one that still carries it is treated the same way for that partition
 alone, and reported through health. It used to be read as no position, so the
 consumer opened `Ready` and the start position was committed over the group's
-own. A partition whose start position could not be
-read, or whose topic the broker did not report when the consumer opened, has it
-read once more when the group assigns it, and starts where it is then: for
-`StartLatest` that is the end of the log at that moment, so a record published
-between the open and the assignment is not delivered to it. If that read fails
-too, franz-go starts the partition itself once the broker can answer. For
-`StartLatest` that is the end of the log by then, and a sequence beyond the end
-of the log delivers the whole log, because franz-go fetches from the sequence as
-it is, and a position outside the log resumes at the log's earliest offset. The
-partition's first record shows where it started, and that is committed before
-the record is handed out. All of these are reported through health. These reads
-used to give up at the first failure, and a partition the broker answered with
-an error was left out without a word: the consumer opened `Ready` and skipped
-what was published before its partitions were assigned. A topic the broker did
-not report was not mentioned either.
+own. A partition whose start position could not be read has it read once more
+when the group assigns it, and starts where it is then: for `StartLatest` that
+is the end of the log at that moment, so a record published between the open and
+the assignment is not delivered to it. If that read fails too, franz-go starts
+the partition itself once the broker can answer. For `StartLatest` that is the
+end of the log by then, and a sequence beyond the end of the log delivers the
+whole log, because franz-go fetches from the sequence as it is, and a position
+outside the log resumes at the log's earliest offset. The partition's first
+record shows where it started, and that is committed before the record is handed
+out. All of these are reported through health. These reads used to give up at
+the first failure, and a partition the broker answered with an error was left
+out without a word: the consumer opened `Ready` and skipped what was published
+before its partitions were assigned.
 
 The coordinator refuses the open's commit while another consumer of the same
 subscription name is connected, on this topic or another. The consumer still
@@ -577,6 +580,42 @@ can be skipped. A subscription name of its own for each topic, or
 both. Nobody used to commit the start of such a consumer, so a record still
 unsettled when its partition moved to another consumer, and everything
 published while the subscription had no consumer, was skipped by the next one.
+
+**A consumer can open before its topic exists.** It joins its group once the
+topic is there, and the health is `Degraded`, naming the topic, until then. The
+new topic's partitions start at their beginning whatever the start position,
+`StartLatest` and a start by time or by sequence among them, because everything
+in them was published after the open, and a partition the topic gains after the
+open does the same. franz-go looks for a missing topic every five seconds, and
+for new partitions when it refreshes its metadata, every five minutes at the
+latest; `kgo.MetadataMinAge` and `kgo.MetadataMaxAge` on a client you pass to
+`OpenWithClient` change both. The brokers' answer at the open is what says that a
+topic or a partition does not exist yet. A broker learns of a new one a moment
+after it is created, so one created moments before the open can count as newer
+than the open, and what it already held is delivered. Up to three brokers are
+asked before a topic is taken for missing, so that one that has yet to learn of
+an old topic does not have its whole history delivered. The start position used
+to be read when the group assigned the new partitions, some seconds after the
+topic appeared, so with the default start everything published before that was
+skipped, and the health reported the missing topic for no longer than a
+`Config.CommitInterval`.
+
+A partition the topic gained before a consumer opened is older than that open,
+even if another consumer of the subscription was open by then. If the group has
+no position on it yet, the consumer starts it where it was asked to: with
+`StartLatest`, what was published to it before the open is skipped.
+`StartEarliest` reads it all, and moves no partition that has a position.
+
+**A topic deleted under an open consumer is reported, and one made again is not
+read.** A consumer that is receiving when its topic is deleted has a `Degraded`
+health from about a second later on, naming the topic. franz-go knows a topic by
+its ID, so when the topic is made again the consumer receives nothing of the new
+one, and the health stays `Degraded`, with `UNKNOWN_TOPIC_ID`, until you close
+the consumer and open it again. Kafka drops a group's positions on a topic it
+deletes, so the new consumer starts by its own start position as of that open:
+only `StartEarliest` delivers what was published to the new topic in between. On
+a broker without topic IDs the new topic is a log that lost records, and the open
+consumer reads it (see the at-least-once window below).
 
 A start position is for a partition the group has no position for, and only
 for that: it never moves one that has a position. A position committed by
@@ -866,17 +905,24 @@ open client could not be cut short that way and waited up to
       until it brings records, or until franz-go has had time to fetch it
       again and the failure has not come back. franz-go waits longer after
       each failure in a row, so an idle partition clears it one to two
-      seconds after a single failure and about six after a row of them;
+      seconds after a single failure and about seven after a row of them. A
+      fetch that franz-go repeats by itself, because a leader moved for one,
+      is not reported, but the third in a row that finds no such partition on
+      the broker is. A partition whose committed position the group would not
+      give is not consumed until the group assigns it again, and counts as
+      failing until then: close the consumer and open it again;
     - a failed commit, a revoke that ran out of `RevokeWait`, or a start
       position the consumer could not read, or whose commit the group
-      refused, when it opened, its topic not reported by the broker among
-      them, until the group has assigned it its partitions and a commit round
-      has committed, or found nothing to commit, with no start position left
-      to commit (a round comes every `Config.CommitInterval`, 250 ms by
-      default, so a health poller can miss it; with a negative interval,
-      `Backend.Commit` or a revoke's commit). A start position that could not
-      be read at the assignment either is left until the partition's first
-      record;
+      refused, when it opened, until the group has assigned it its partitions
+      and a commit round has committed, or found nothing to commit, with no
+      start position left to commit (a round comes every
+      `Config.CommitInterval`, 250 ms by default, so a health poller can miss
+      it; with a negative interval, `Backend.Commit` or a revoke's commit). A
+      start position that could not be read at the assignment either is left
+      until the partition's first record;
+    - a topic that does not exist when its consumer opens, or when the group
+      leaves the consumer without a partition, until the group assigns
+      partitions again with the topic there;
     - the consumer's `Close` clears its own.
 
     The health stays `HealthDegraded` while any of them, or a lost link, is

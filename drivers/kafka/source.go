@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
 
@@ -104,9 +105,10 @@ type source struct {
 	strategy nack.Strategy
 	cfg      mq.SourceConfig
 	trcfg    offset.Config
-	// fetchPath and commitPath are the health paths of the source's
-	// fetches, with the records they carry, and of its commits ([paths]).
-	fetchPath, commitPath healthPath
+	// fetchPath, commitPath and topicPath are the health paths of the source's
+	// fetches, with the records they carry, of its commits, and of a topic that
+	// does not exist ([paths]).
+	fetchPath, commitPath, topicPath healthPath
 	// recordFailures counts the records this source could not track or
 	// decode, under mu, so that a poll can tell whether a record has failed
 	// since the fetch path's latest failure ([source.absorb]).
@@ -120,9 +122,10 @@ type source struct {
 	// have shown, under mu ([fetchFailure]). While there is one, the fetch
 	// path stays failing.
 	unfetched map[tp]*fetchFailure
-	// backoff is franz-go's wait before it tries again after so many failures
-	// in a row. It is read once the group client exists.
-	backoff func(failures int) time.Duration
+	// retryAt is when franz-go will have tried again whatever has failed so far,
+	// under retryMu ([source.backoff]).
+	retryMu sync.Mutex
+	retryAt time.Time
 
 	// ctx is cancelled by Close, which is how the specification's "Close unblocks
 	// blocked operations" reaches a parked poll.
@@ -166,6 +169,10 @@ type source struct {
 	// position on, under mu: what the open resolved, or, for a partition the
 	// open could not read, what was read when the group assigned it.
 	startAt map[int32]kgo.EpochOffset
+	// held is how many partitions the topic had at the open: none when it did
+	// not exist, and -1 when the broker did not say. The partitions from there
+	// on are newer than the open ([source.startLocked]).
+	held int32
 	// owed are the starts this source has yet to commit, under mu: one for
 	// every partition assigned to it that the group has no position on, until a
 	// commit of the partition lands. A start nobody could read is negative
@@ -179,12 +186,14 @@ type source struct {
 	// and everything published while the subscription had no consumer, was
 	// skipped by the next one, which resolved its own start.
 	owed map[int32]kgo.EpochOffset
-	// unplaced are the partitions assigned to this source whose committed
-	// positions franz-go has not handed it yet, and unassigned is set until
-	// the group has assigned it something, or nothing, both under mu. While
-	// either says so, what this source owes is not known.
-	unplaced   map[int32]bool
-	unassigned bool
+	// holds are the partitions the group has assigned this source, nil until it
+	// has assigned it some or none, and unplaced those of them whose committed
+	// positions franz-go has not handed it yet, both under mu. What this source
+	// owes is not known until both say so.
+	holds, unplaced map[int32]bool
+	// looking ends the look for the topic that the last assignment started, under
+	// mu, and is nil when it started none ([source.checkTopic]).
+	looking context.CancelFunc
 	// shown is set when a record has shown where a partition starts that nobody
 	// could read the start of, until that start is committed.
 	shown atomic.Bool
@@ -214,8 +223,8 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	s := &source{
 		b: b, topic: topic, group: cfg.Subscription, prefix: b.cfg.TopicPrefix,
 		meta: meta, strategy: strategy, cfg: cfg,
-		trcfg: b.trackerFor(cfg.Prefetch),
-		parts: map[tp]*partState{}, unassigned: true,
+		trcfg:   b.trackerFor(cfg.Prefetch),
+		parts:   map[tp]*partState{},
 		startAt: map[int32]kgo.EpochOffset{}, owed: map[int32]kgo.EpochOffset{}, unplaced: map[int32]bool{},
 	}
 	s.released, s.ready = make(chan struct{}, 1), make(chan struct{})
@@ -233,6 +242,11 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	// ends, so under the caller's own context with no deadline a coordinator
 	// that never finished loading held the open for ever.
 	rctx, release := b.bound(ctx)
+	// The listing below answers with what this finds. It has half the time, so
+	// that one broker that does not answer leaves some for the start position.
+	lctx, looked := halfOf(rctx)
+	_ = b.lookForTopic(lctx, topic)
+	looked()
 	start, err := b.ensureGroupPosition(rctx, topic, cfg.Subscription, cfg.Start.Resolve())
 	release()
 	if err != nil {
@@ -241,8 +255,8 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 			s.cancel()
 			return nil, err
 		}
-		// The start is read when the topic appears and is assigned.
-		b.failed(&s.commitPath, err)
+		// The topic does not exist yet, and holds nothing until it does.
+		b.failed(&s.topicPath, err)
 	}
 	// Kept for every start kind, so that a live group starts exactly where
 	// an empty one would have had committed for it: "latest" as of now
@@ -252,6 +266,7 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	for _, o := range start.offsets {
 		s.startAt[o.Partition] = kgo.EpochOffset{Epoch: o.LeaderEpoch, Offset: o.At}
 	}
+	s.held = start.held
 	if err := start.failure(); err != nil {
 		b.failed(&s.commitPath, b.startFailed(mq.OpOpen, cfg.Topic, cfg.Subscription, err))
 	}
@@ -261,10 +276,10 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 		// A start position whose commit failed above was this source's,
 		// and no Close will clear it.
 		b.recovered(&s.commitPath)
+		b.recovered(&s.topicPath)
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
 	s.cl = cl
-	s.backoff, _ = cl.OptValue(kgo.RetryBackoffFn).(func(int) time.Duration)
 	close(s.ready)
 	if b.cfg.CommitInterval > 0 {
 		s.wg.Add(1)
@@ -325,6 +340,11 @@ func (b *Backend) trackerFor(prefetch int) offset.Config {
 // to be both, and since ConsumeResetOffset alone sets franz-go's start offset
 // too, a position below the log start resumed at the start position: under
 // "latest", the end of the log, skipping every record still there.
+//
+// franz-go keeps the broker answers it retries to itself unless it is told not
+// to. That a topic was deleted is one of them, and without it the health was
+// Ready for as long as a consumer had nothing left to read
+// ([source.fetchErr]).
 func (b *Backend) groupOptions(s *source, cfg mq.SourceConfig, topic string) []kgo.Opt {
 	opts := append(slices.Clip(b.reach),
 		kgo.ConsumeTopics(topic),
@@ -338,6 +358,8 @@ func (b *Backend) groupOptions(s *source, cfg mq.SourceConfig, topic string) []k
 		kgo.ConsumeStartOffset(noPosition),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.AdjustFetchOffsetsFn(s.adjustStart),
+		kgo.KeepRetryableFetchErrors(),
+		kgo.RetryBackoffFn(s.backoff),
 		kgo.FetchMaxWait(b.cfg.FetchMaxWait),
 		kgo.SessionTimeout(b.cfg.SessionTimeout),
 		kgo.RebalanceTimeout(b.cfg.RebalanceTimeout),
@@ -385,6 +407,9 @@ var noPosition = kgo.NewOffset().AtEnd()
 // sequence it is the clamp: an empty group commits the sequence clamped into
 // the log as it was at opening, and a live group starts there too.
 //
+// A partition the topic did not have then starts at its beginning
+// ([source.startLocked]).
+//
 // A start the open could not read is read here, once, so that one partition
 // that cannot be read holds up the others for no longer than that. If it still
 // cannot be, the failure is reported on the source's commit path, as the open's
@@ -412,7 +437,7 @@ func (s *source) adjustStart(ctx context.Context, offsets map[string]map[int32]k
 		if at, ok := read.Lookup(s.topic, p); ok {
 			s.startAt[p] = kgo.EpochOffset{Epoch: at.LeaderEpoch, Offset: at.At}
 		}
-		at, known := s.startAt[p]
+		at, known := s.startLocked(p)
 		if !known {
 			parts[p] = startOffset(start)
 			s.owed[p] = kgo.EpochOffset{Epoch: -1, Offset: -1}
@@ -437,6 +462,22 @@ func (s *source) commitStarts(ctx context.Context) {
 	}
 }
 
+// startLocked is where this source starts a partition the group has no position
+// on, with s.mu held, and false while nobody has been able to read it.
+//
+// A partition the topic did not have at the open starts at its beginning
+// whatever the start position: it held nothing then, and everything in it was
+// published since. Such a start used to be read at the assignment, which comes
+// seconds after a new topic appears and up to franz-go's MetadataMaxAge (5
+// minutes by default) after a new partition does, and skipped what was
+// published before that.
+func (s *source) startLocked(partition int32) (kgo.EpochOffset, bool) {
+	if at, known := s.startAt[partition]; known {
+		return at, true
+	}
+	return kgo.EpochOffset{Epoch: -1}, s.held >= 0 && partition >= s.held
+}
+
 // readStarts reads the start position, as it is now, of the partitions in
 // parts that the group has no position on and the open could not read. It asks
 // once and is bounded as an Admin call is.
@@ -444,7 +485,7 @@ func (s *source) readStarts(ctx context.Context, parts map[int32]kgo.Offset, sta
 	var unread []int32
 	s.mu.Lock()
 	for p, o := range parts {
-		if _, known := s.startAt[p]; o == noPosition && !known {
+		if _, known := s.startLocked(p); o == noPosition && !known {
 			unread = append(unread, p)
 		}
 	}
@@ -663,6 +704,34 @@ type fetchFailure struct {
 	drained bool
 }
 
+// missingAfter is how many fetches of a partition in a row have to be answered
+// that the broker does not have it before the health says so. A broker answers
+// so for a moment too when it has not learned yet of a new topic, or of a
+// partition that moved to it. franz-go fetches again after about a quarter of
+// a second and then half a second, so a third such answer comes within about a
+// second of the first.
+const missingAfter = 3
+
+// backoff is how long franz-go waits before it tries again after so many
+// failures in a row. It notes when that will be, with a quarter of the wait
+// allowed for the answer.
+//
+// The polls cannot tell how often a partition has failed. franz-go counts every
+// fetch, and drops a failed one that no poll has taken when its fetch session
+// ends, as it does at an assignment and when a topic was made again. Reckoned
+// from the failures the polls had brought, the wait was over before the next
+// fetch went out, and each failure counted as the first.
+func (s *source) backoff(failures int) time.Duration {
+	wait := s.b.backoff(failures)
+	again := time.Now().Add(wait + wait/4)
+	s.retryMu.Lock()
+	defer s.retryMu.Unlock()
+	if again.After(s.retryAt) {
+		s.retryAt = again
+	}
+	return wait
+}
+
 // fetched drops from unfetched the partitions a poll shows to work: one it
 // brought records of, and one whose failure would have come back by now.
 func (s *source) fetched(fetches kgo.Fetches, waited time.Duration) {
@@ -676,10 +745,20 @@ func (s *source) fetched(fetches kgo.Fetches, waited time.Duration) {
 			delete(s.unfetched, tp{p.Topic, p.Partition})
 		}
 	})
+	s.retryMu.Lock()
+	again := s.retryAt.Add(s.b.cfg.FetchMaxWait)
+	s.retryMu.Unlock()
 	now := time.Now()
+	if now.Before(again) {
+		return
+	}
 	for key, f := range s.unfetched {
 		switch {
 		case now.Before(f.until):
+		case key.topic != "" && s.unplaced[key.partition]:
+			// The group did not say where the partition starts. franz-go
+			// says that once, and fetches none of the partition until the
+			// group assigns it again.
 		case f.drained || waited >= s.b.cfg.FetchMaxWait:
 			delete(s.unfetched, key)
 		default:
@@ -688,12 +767,23 @@ func (s *source) fetched(fetches kgo.Fetches, waited time.Duration) {
 	}
 }
 
-// fetchFailed records a failure a poll brought for key. The partition's next
-// fetch goes out after franz-go's backoff for this many failures, which is
-// jittered, so the wait allowed for is the one after another failure. The
-// fetch before it, of the broker's other partitions, may take a whole
-// Config.FetchMaxWait to end first.
-func (s *source) fetchFailed(key tp) {
+// fetchFailed records a failure a poll brought for key, and returns whether it
+// is one for the health to report.
+//
+// An error on no topic is the group's, or that of franz-go's metadata, and says
+// that it cannot go on. Of the answers on a partition that franz-go retries,
+// only that the broker does not have the partition is reported, and then the
+// [missingAfter]th in a row: the others are a leader that moved and the like,
+// and franz-go deals with them. The same answer from the group, asked for the
+// partition's committed position, comes once and is not retried.
+//
+// The partition's next fetch goes out after franz-go's backoff for this many
+// failures, which is jittered, so the wait allowed for is the one after another
+// failure. The fetch before it, of the broker's other partitions, may take a
+// whole Config.FetchMaxWait to end first. This is for the waits franz-go does
+// not ask [source.backoff] about, those between two reads of its metadata among
+// them.
+func (s *source) fetchFailed(key tp, err error) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f := s.unfetched[key]
@@ -705,7 +795,11 @@ func (s *source) fetchFailed(key tp) {
 		s.unfetched[key] = f
 	}
 	f.failures++
-	f.drained, f.until = false, time.Now().Add(s.backoff(f.failures+1)+s.b.cfg.FetchMaxWait)
+	f.drained, f.until = false, time.Now().Add(s.b.backoff(f.failures+1)+s.b.cfg.FetchMaxWait)
+	if key.topic == "" || !kerr.IsRetriable(err) {
+		return true
+	}
+	return unknownTopic(err) && (f.failures >= missingAfter || s.unplaced[key.partition])
 }
 
 // poll asks the broker once and absorbs what it returns, or returns nothing
@@ -818,8 +912,17 @@ func (s *source) fetchErr(fetches kgo.Fetches) (failed bool, err error) {
 		if errors.As(fe.Err, &lost) && lost.ResetTo < lost.ConsumedTo {
 			s.rewind(tp{fe.Topic, fe.Partition}, lost.ResetTo, lost.ResetToEpoch)
 		}
-		s.fetchFailed(tp{fe.Topic, fe.Partition})
-		s.b.failed(&s.fetchPath, s.b.errs.Map(mq.OpFetch, TopicOf(s.prefix, fe.Topic), s.group, fe.Err))
+		if fe.Partition < 0 && unknownTopic(fe.Err) {
+			continue // from reading the topic's metadata: see [source.checkTopic]
+		}
+		if !s.fetchFailed(tp{fe.Topic, fe.Partition}, fe.Err) {
+			continue
+		}
+		sub := s.group
+		if unknownTopic(fe.Err) {
+			sub = "" // it is the topic that is not there
+		}
+		s.b.failed(&s.fetchPath, s.b.errs.Map(mq.OpFetch, TopicOf(s.prefix, fe.Topic), sub, fe.Err))
 		failed = true
 	}
 	return failed, nil
@@ -1435,6 +1538,7 @@ func (s *source) Close() error {
 		// of either is no longer the backend's.
 		s.b.recovered(&s.fetchPath)
 		s.b.recovered(&s.commitPath)
+		s.b.recovered(&s.topicPath)
 	})
 	return err
 }
@@ -1485,7 +1589,7 @@ func (s *source) commitNow(ctx context.Context) error {
 func (s *source) placed() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return !s.unassigned && len(s.unplaced) == 0 && len(s.owed) == 0
+	return s.holds != nil && len(s.unplaced) == 0 && len(s.owed) == 0
 }
 
 // pendingCommits collects the offsets a commit would carry. With only non-nil

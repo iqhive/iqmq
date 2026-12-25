@@ -578,6 +578,9 @@ func (b *Backend) consumed(ctx context.Context, group, topic string) (consumed, 
 // groupStart is what [Backend.ensureGroupPosition] found of a subscription's
 // start position, and what kept it from being saved.
 type groupStart struct {
+	// held is how many partitions the topic had, and -1 when the broker did
+	// not say.
+	held int32
 	// positioned is whether the group has a position on one of them already.
 	positioned bool
 	// offsets is the position resolved for each partition the group was not
@@ -656,7 +659,7 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, topic, group string, 
 	if td.Err != nil {
 		// There is nothing to resolve a start position against, and the
 		// start is read when the topic is assigned.
-		return groupStart{unresolved: td.Err}, nil
+		return groupStart{held: -1, unresolved: td.Err}, nil
 	}
 	// One read of every partition's start comes first, asked once and
 	// reported nowhere. The group's read can wait out the whole bound for a
@@ -669,7 +672,7 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, topic, group string, 
 	// partition leader that does not answer or has moved, and what the others
 	// answered is still to be committed.
 	all := slices.Sorted(maps.Keys(td.Partitions))
-	var found groupStart
+	found := groupStart{held: all[len(all)-1] + 1}
 	early := make(kadm.Offsets)
 	hctx, cancel := halfOf(ctx)
 	_, _ = b.readStartOffsets(hctx, topic, all, start, early)
@@ -969,11 +972,7 @@ func sequenceOffset(n uint64) int64 {
 // what it answers is cached for the opens and the Admin calls that follow.
 func (b *Backend) awaitTopic(ctx context.Context, topic string) error {
 	const backoff = 100 * time.Millisecond
-	req := kmsg.NewPtrMetadataRequest()
-	rt := kmsg.NewMetadataRequestTopic()
-	rt.Topic = kmsg.StringPtr(topic)
-	req.Topics = append(req.Topics, rt)
-	req.AllowAutoTopicCreation = false
+	req := topicRequest(topic)
 	var last error
 	for {
 		resp, err := req.RequestWith(ctx, b.cl)
@@ -995,6 +994,42 @@ func (b *Backend) awaitTopic(ctx context.Context, topic string) error {
 		case <-time.After(backoff):
 		}
 	}
+}
+
+// lookForTopic asks the brokers for topic as they know it now, and is nil once
+// one reports it. The client's own metadata can be as old as MetadataMinAge (5
+// seconds by default), and a listing that follows this answers with what this
+// found.
+//
+// A missing topic is taken for one that holds nothing yet
+// ([source.startLocked]), so one broker is not believed: it may not have
+// learned of the topic, and then a topic with a history would be delivered from
+// its beginning. franz-go puts each request to another broker.
+func (b *Backend) lookForTopic(ctx context.Context, topic string) error {
+	const brokers = 3
+	req := topicRequest(topic)
+	var missing error
+	for range brokers {
+		resp, err := req.RequestWith(ctx, b.cl)
+		if err != nil {
+			return err
+		}
+		missing = topicReported(resp, topic)
+		if !errors.Is(missing, kerr.UnknownTopicOrPartition) {
+			return missing
+		}
+	}
+	return missing
+}
+
+// topicRequest asks a broker for topic's metadata, and to create nothing.
+func topicRequest(topic string) *kmsg.MetadataRequest {
+	req := kmsg.NewPtrMetadataRequest()
+	rt := kmsg.NewMetadataRequestTopic()
+	rt.Topic = kmsg.StringPtr(topic)
+	req.Topics = append(req.Topics, rt)
+	req.AllowAutoTopicCreation = false
+	return req
 }
 
 // topicReported returns why resp does not report topic with its partitions,

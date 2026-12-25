@@ -754,12 +754,16 @@ func sampleOnceDegraded(b *kq.Backend) (end func() (ready, samples int)) {
 }
 
 // TestHealthStaysDegradedWhileAFetchKeepsFailing: a partition the broker
-// refuses to serve, or a group the consumer may not join, keeps the health
-// Degraded for as long as it lasts. franz-go waits before it tries again, up
-// to five seconds after a row of failures, and says nothing meanwhile. That
-// quiet, and the records of the topic's other partition, were read as the
-// fetches working again, so the health was Ready for most of the time that the
-// consumer could not read its partition.
+// refuses to serve or no longer has, or a group the consumer may not join,
+// keeps the health Degraded for as long as it lasts. franz-go waits before it
+// tries again, up to five seconds after a row of failures, and says nothing
+// meanwhile. That quiet, and the records of the topic's other partition, were
+// read as the fetches working again, so the health was Ready for most of the
+// time that the consumer could not read its partition.
+//
+// The answers of a broker that does not have the topic are ones that franz-go
+// retries, and it kept them to itself: all of them for a topic that was
+// deleted, and the first five for one that was made again.
 //
 // Four seconds take in franz-go's first four waits, of about a quarter, a half,
 // one and two seconds.
@@ -768,13 +772,17 @@ func TestHealthStaysDegradedWhileAFetchKeepsFailing(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		// fault is what keeps failing, and busy is whether the topic's
-		// second partition goes on delivering.
-		fault kfake.Fault
-		busy  bool
+		// second partition goes on delivering. missing is whether the
+		// failure is that the topic is not there.
+		fault         kfake.Fault
+		busy, missing bool
 	}{
 		{name: "the topic's only partition", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Err: kerr.TopicAuthorizationFailed}},
 		{name: "one partition while another delivers", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Partitions: []int32{0}, Err: kerr.TopicAuthorizationFailed}, busy: true},
 		{name: "a group the consumer may not join", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.JoinGroup}, Err: kerr.GroupAuthorizationFailed}},
+		{name: "a group whose join the broker does not finish in time", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.JoinGroup}, Err: kerr.RequestTimedOut}},
+		{name: "a topic that was deleted", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Err: kerr.UnknownTopicOrPartition}, missing: true},
+		{name: "a topic that was made again", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Err: kerr.UnknownTopicID}, missing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -817,6 +825,9 @@ func TestHealthStaysDegradedWhileAFetchKeepsFailing(t *testing.T) {
 			if ready > 0 {
 				t.Errorf("Health read Ready in %d of %d samples while the failure lasted (injected %d times)", ready, samples, fault.Hits())
 			}
+			if err := b.Health().Err; mq.IsTopicNotFound(err) != tc.missing {
+				t.Errorf("Health while the failure lasts = %v; that it is a missing topic = %v, want %v", err, !tc.missing, tc.missing)
+			}
 
 			// Once it is over, the partition's next record clears it.
 			fault.Remove()
@@ -830,6 +841,88 @@ func TestHealthStaysDegradedWhileAFetchKeepsFailing(t *testing.T) {
 				_, _ = tryReceiveOne(t, cons, 50*time.Millisecond)
 				return b.Health().State == mq.HealthReady
 			})
+		})
+	}
+}
+
+// TestHealthStaysDegradedWhileAPartitionHasNoPosition: franz-go says once that
+// the group would not give it a partition's committed position, and fetches none
+// of the partition until the group assigns it again. The health was Ready about
+// two seconds later, with the partition still not consumed.
+func TestHealthStaysDegradedWhileAPartitionHasNoPosition(t *testing.T) {
+	t.Parallel()
+	const sub = "g-health-unread"
+	for _, answer := range []*kerr.Error{kerr.TopicAuthorizationFailed, kerr.UnknownTopicOrPartition} {
+		t.Run(answer.Message, func(t *testing.T) {
+			t.Parallel()
+			topic := newTopic("health-unread")
+			cl := cluster(t, 1, []string{topic})
+			c, b := openPair(t, cl)
+			// The open reads the group's positions too, so the group client's
+			// read is the first one after it.
+			release := holdAssignment(t, cl)
+			cons := consumerOn(t, c, topic, sub)
+			fault := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.OffsetFetch}, Group: sub, Topic: topic, Err: answer, Count: 1})
+			defer fault.Remove()
+			release()
+			publish(t, c, topic, &mq.Message{Body: []byte("m")})
+
+			sampled := sampleOnceDegraded(b)
+			for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+				if d, err := tryReceiveOne(t, cons, 50*time.Millisecond); err == nil {
+					t.Fatalf("received %q of a partition whose position nobody read", d.Body)
+				}
+			}
+			ready, samples := sampled()
+			if samples == 0 {
+				t.Fatalf("the answer never reached the health (given %d times)", fault.Hits())
+			}
+			if ready > 0 {
+				t.Errorf("Health read Ready in %d of %d samples while the partition was not consumed", ready, samples)
+			}
+			if err := cons.Close(); err != nil {
+				t.Errorf("Close = %v", err)
+			}
+			if h := b.Health(); h.State != mq.HealthReady {
+				t.Errorf("Health once the consumer has closed = %v (%v), want Ready", h.State, h.Err)
+			}
+			if d := receiveOne(t, consumerOn(t, c, topic, sub), 15*time.Second); string(d.Body) != "m" {
+				t.Errorf("the consumer opened again received %q, want %q", d.Body, "m")
+			}
+		})
+	}
+}
+
+// TestHealthStaysReadyWhileAFetchFailurePasses: a leader that moves, and a
+// broker that has not learned yet of a topic made a moment ago, fail a fetch or
+// two that franz-go retries, and the consumer loses nothing by it.
+func TestHealthStaysReadyWhileAFetchFailurePasses(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		err   *kerr.Error
+		times int
+	}{
+		{"a leader that moved", kerr.NotLeaderForPartition, 3},
+		{"a partition its broker does not know yet", kerr.UnknownTopicOrPartition, 2},
+		{"a topic its broker does not know yet", kerr.UnknownTopicID, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			topic := newTopic("health-passing")
+			cl := cluster(t, 1, []string{topic})
+			c, b := openPair(t, cl)
+			fault := cl.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Topic: topic, Err: tc.err, Count: tc.times})
+			defer fault.Remove()
+			publish(t, c, topic, &mq.Message{Body: []byte("m")})
+			sampled := sampleOnceDegraded(b)
+			d := receiveOne(t, consumerFrom(t, c, topic, "g-health-passing", mq.StartEarliest()), 15*time.Second)
+			if _, samples := sampled(); samples > 0 {
+				t.Errorf("Health was Degraded after %d answers of %v that passed, want Ready throughout", tc.times, tc.err.Message)
+			}
+			if n := fault.Hits(); string(d.Body) != "m" || n != tc.times {
+				t.Errorf("received %q after %d failed fetches, want %q after %d", d.Body, n, "m", tc.times)
+			}
 		})
 	}
 }

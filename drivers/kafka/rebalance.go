@@ -55,17 +55,19 @@ import (
 // source owes the group a start for ([source.owed]): franz-go reads their
 // committed positions next, and hands them to [source.adjustStart].
 //
-// A consumer beyond the topic's partitions is assigned nothing. It owes no
-// start then, and what its open could not read or commit is no failure of its:
-// the members that have the partitions owe theirs.
+// A consumer left with no partition owes no start, and what its open could not
+// read or commit is no failure of its: the members that have the partitions owe
+// theirs. Whether the topic has any is asked ([source.checkTopic]).
 func (s *source) onAssigned(_ context.Context, _ *kgo.Client, assigned map[string][]int32) {
 	<-s.ready
 	s.mu.Lock()
-	first := s.unassigned
-	s.unassigned = false
+	first := s.holds == nil
+	if first {
+		s.holds = map[int32]bool{}
+	}
 	for topic, parts := range assigned {
 		for _, partition := range parts {
-			s.unplaced[partition] = true
+			s.holds[partition], s.unplaced[partition] = true, true
 			if p := s.parts[tp{topic, partition}]; p != nil {
 				// The partition is back. Its state is kept so that its
 				// generation keeps rising, and the re-base happens when
@@ -75,10 +77,59 @@ func (s *source) onAssigned(_ context.Context, _ *kgo.Client, assigned map[strin
 			}
 		}
 	}
-	idle := first && len(s.unplaced) == 0
+	idle := len(s.holds) == 0
+	if s.looking != nil {
+		s.looking()
+		s.looking = nil
+	}
+	if idle && !s.closed {
+		s.lookLocked() //nolint:contextcheck // the look outlives the callback, and Close ends it
+	}
 	s.mu.Unlock()
-	if idle {
+	if !idle {
+		s.b.recovered(&s.topicPath)
+		return
+	}
+	if first {
 		s.b.recovered(&s.commitPath)
+	}
+}
+
+// lookLocked starts [source.checkTopic] for the assignment that has left the
+// source with no partition.
+func (s *source) lookLocked() {
+	ctx, cancel := s.b.bound(s.ctx)
+	s.looking = cancel
+	s.wg.Go(func() {
+		defer cancel()
+		s.checkTopic(ctx)
+	})
+}
+
+// checkTopic says through health whether the source's topic is missing, when
+// the group has left the source with none of it. A topic that is there has its
+// partitions with other members of the group. One that was deleted has none for
+// the leader to assign, and no fetch of this source's fails for it.
+//
+// The failure stands until the group assigns again with the topic there, and
+// not until the topic is back, because nobody is assigned it before. Whatever
+// it holds by then is newer than any start read from the log it had.
+//
+// It runs beside the assignment's callback and not in it, because the group
+// waits for the callback: a broker that took its time over the question held
+// every partition up for as long. ctx ends when the group assigns again, or the
+// source closes, and an answer that comes later is of no use.
+func (s *source) checkTopic(ctx context.Context) {
+	err := s.b.lookForTopic(ctx, s.topic)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case ctx.Err() != nil:
+	case err == nil:
+		s.b.recovered(&s.topicPath)
+	case errors.Is(err, kerr.UnknownTopicOrPartition):
+		s.held, s.startAt = 0, map[int32]kgo.EpochOffset{}
+		s.b.failed(&s.topicPath, s.b.errs.Map(mq.OpFetch, TopicOf(s.prefix, s.topic), "", err))
 	}
 }
 
@@ -117,6 +168,7 @@ func (s *source) handleRevocation(ctx context.Context, set map[string][]int32, m
 	s.mu.Lock()
 	held := 0
 	for key := range only {
+		delete(s.holds, key.partition)
 		// Whether it can be fetched is its next owner's to report.
 		delete(s.unfetched, key)
 		p := s.parts[key]
@@ -205,7 +257,7 @@ func (s *source) oweUnplaced(ctx context.Context, only map[tp]bool) {
 	var ask []int32
 	s.mu.Lock()
 	for key := range only {
-		if _, known := s.startAt[key.partition]; known && s.unplaced[key.partition] {
+		if _, known := s.startLocked(key.partition); known && s.unplaced[key.partition] {
 			ask = append(ask, key.partition)
 		}
 	}
@@ -224,7 +276,7 @@ func (s *source) oweUnplaced(ctx context.Context, only map[tp]bool) {
 	defer s.mu.Unlock()
 	for _, p := range ask {
 		if at, has := positions.Lookup(s.topic, p); !has || (at.Err == nil && at.At < 0) {
-			s.owed[p] = s.startAt[p]
+			s.owed[p], _ = s.startLocked(p)
 		}
 	}
 }
