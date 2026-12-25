@@ -124,6 +124,13 @@ exchange path.
 | `ConfirmAccepted` | the peer's `accepted` disposition **for this transfer**. It is the AMQP 1.0 equivalent of `basic.ack` on a confirm channel, per transfer and with no mode to enable |
 | `ConfirmDurable` | the same `accepted` disposition, on a durable **quorum** queue, where RabbitMQ returns it once the message has been written to a majority of the queue's replicas. A classic-queue configuration defines no durable boundary, so a publisher that asks for `ConfirmDurable` against one **fails when its sink is opened** |
 
+Up to v1.1.6 RabbitMQ dropped a `ConfirmNone` message larger than one frame,
+128 KiB by default. go-amqp marked it as settled in its last frame only, and
+RabbitMQ wants the mark on the first. It detached the link over it, so some of
+those publishes failed and others did not: of 50 messages of 200,000 bytes, 25
+were reported as sent and none arrived (measured on 4.3.5, on a quorum and a
+classic queue).
+
 **There is no confirm mode and therefore no.** Every transfer
 on an unsettled link gets its own disposition, so the per-message,
 windowed and asynchronous strategies have no equivalent here: there is nothing
