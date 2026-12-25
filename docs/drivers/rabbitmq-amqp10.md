@@ -465,6 +465,14 @@ under `MetadataLenientDrop`. A delivery's own application property under either
 name is left out of the message. A `cc` header is an ordinary one. Up to v1.1.4
 both were carried.
 
+**What `drivers/rabbitmq` keeps on a message for itself is treated the same
+way.** A message published or parked through that driver can carry
+`x-iqmq-attempt`, `x-iqmq-pub`, `x-iqmq-ttl` and `x-iqmq-due`
+([RabbitMQ](rabbitmq.md#headers-limits)), which RabbitMQ hands an AMQP 1.0
+consumer as message annotations. No handler here is given them, and a copy that
+moves a message to the back of its queue keeps them for that driver. Up to v1.1.6
+the handler had each as a header.
+
 ## Reconnect
 
 The driver owns its dial loop, which the specification requires: go-amqp does not reconnect,

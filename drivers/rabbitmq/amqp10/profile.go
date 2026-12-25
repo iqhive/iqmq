@@ -122,7 +122,8 @@ func (c Config) Profile() (core.Profile, error) {
 		// (TestAnUndecodableDeliveryStaysInTheQueueOnABroker).
 		Undecodable: r.undecodable(),
 		// BrokerHeader reserves the two names RabbitMQ reads on an AMQP
-		// 0-9-1 publication as more routing keys ([brokerHeader]).
+		// 0-9-1 publication as more routing keys, and the names of
+		// drivers/rabbitmq's own entries ([brokerHeader]).
 		BrokerHeader: brokerHeader,
 		// DeliveryLease is the broker's consumer timeout, after which RabbitMQ
 		// 4.3 takes a delivery back from a quorum queue's consumer and sends
@@ -183,7 +184,24 @@ func (c Config) undecodable() core.UndecodableRule {
 // (measured on 4.3.5). drivers/rabbitmq refuses both names on publish, for
 // the same 406 on its own channel, so the two profiles carry the same
 // headers natively.
-func brokerHeader(key string) bool { return key == "CC" || key == "BCC" }
+//
+// It reserves drivers/rabbitmq's own entries as well: the attempt count of a
+// delivery it parked, the confirm token of a mandatory publication, and the TTL
+// of a parked copy and the time that runs from. RabbitMQ hands them to a
+// consumer here as message annotations, and a handler was given each as a
+// header nobody had set. That driver refuses a caller's header under these
+// names too.
+func brokerHeader(key string) bool {
+	switch key {
+	case "CC", "BCC",
+		protocol.ReservedHeaderPrefix + "attempt",
+		protocol.ReservedHeaderPrefix + "pub",
+		protocol.ReservedHeaderPrefix + "ttl",
+		protocol.ReservedHeaderPrefix + "due":
+		return true
+	}
+	return false
+}
 
 // deliveryLease is the lease each delivery reports: the resolved
 // [Config.ConsumerTimeout], or none when it is negative.
