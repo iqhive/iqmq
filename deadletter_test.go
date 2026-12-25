@@ -3,7 +3,9 @@ package iqmq_test
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mq "github.com/iqhive/iqmq"
@@ -185,4 +187,106 @@ func TestRunDrainTimeoutEndsAStuckDeadLetterPublication(t *testing.T) {
 	if got := fb.counts("orders", "billing"); got.requeued != 1 || got.acked != 0 {
 		t.Fatalf("counts = %+v, want the delivery requeued and not acked", got)
 	}
+}
+
+// lapsingDeadLetters is a broker whose dead-letter topic can go missing. A
+// publisher that meets that has finished, as lapsingBroker's has.
+type lapsingDeadLetters struct {
+	*fakeBroker
+	missing atomic.Bool
+	// tried counts the attempts to open a publisher on the topic, and open the
+	// ones that are open.
+	tried, open atomic.Int64
+}
+
+func (b *lapsingDeadLetters) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, error) {
+	if cfg.Topic != "orders.dlq" {
+		return b.fakeBroker.OpenSink(ctx, cfg)
+	}
+	b.tried.Add(1)
+	if b.missing.Load() {
+		return nil, errMissing
+	}
+	sink, err := b.fakeBroker.OpenSink(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	b.open.Add(1)
+	return &lapsingDeadLetterSink{Sink: sink, b: b}, nil
+}
+
+type lapsingDeadLetterSink struct {
+	mq.Sink
+	b        *lapsingDeadLetters
+	finished atomic.Bool
+	closed   atomic.Bool
+}
+
+func (s *lapsingDeadLetterSink) Publish(ctx context.Context, m *mq.Message, o *mq.PublishOptions) error {
+	if s.b.missing.Load() {
+		s.finished.Store(true)
+	}
+	if s.finished.Load() {
+		return errFinished
+	}
+	return s.Sink.Publish(ctx, m, o)
+}
+
+func (s *lapsingDeadLetterSink) Close() error {
+	if !s.closed.Swap(true) {
+		s.b.open.Add(-1)
+	}
+	return s.Sink.Close()
+}
+
+// TestARunReplacesADeadLetterPublisherThatHasFinished takes the dead-letter
+// topic away for a second while messages fail.
+//
+// A run opened its dead-letter publisher once. When the driver had said that
+// publisher would send nothing any more, the run went on publishing to it, and
+// every message that failed went back to its queue until the run was stopped,
+// the topic back or not.
+func TestARunReplacesADeadLetterPublisherThatHasFinished(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &lapsingDeadLetters{fakeBroker: newFakeBroker(fakeConfig{}, "orders", "orders.dlq")}
+		cl := mq.NewClient(b)
+		defer func() { _ = cl.Close() }()
+		c := consume(t, cl, mq.ConsumerConfig{})
+		_ = consumeOn(t, cl, "orders.dlq", "audit")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- c.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error { return errors.New("undecodable") }),
+				mq.WithMaxAttempts(1), mq.WithConcurrency(4), mq.WithDeadLetter("orders.dlq"),
+				mq.WithRetryBackoff(mq.ConstantBackoff(10*time.Millisecond)))
+		}()
+		publishN(t, cl, 1)
+		synctest.Wait()
+		b.missing.Store(true)
+		publishN(t, cl, 20)
+		time.Sleep(time.Second)
+		if n := b.counts("orders.dlq", "audit").published; n != 1 {
+			t.Fatalf("%d messages in the dead-letter topic before it is back, want the first", n)
+		}
+		// One to begin with, and one at once, 100, 300 and 700 ms after it
+		// finished, for some 2,000 publications.
+		if n := b.tried.Load(); n < 2 || n > 5 {
+			t.Errorf("the run tried to open %d dead-letter publishers within a second, want at most 5", n)
+		}
+		b.missing.Store(false)
+		time.Sleep(time.Second)
+		if n := b.counts("orders.dlq", "audit").published; n != 21 {
+			t.Errorf("%d messages in the dead-letter topic a second after it is back, want 21", n)
+		}
+		if n := b.open.Load(); n != 1 {
+			t.Errorf("%d dead-letter publishers are open, want one", n)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("Run = %v, want context.Canceled", err)
+		}
+		if n := b.open.Load(); n != 0 {
+			t.Errorf("%d dead-letter publishers are open after the run", n)
+		}
+	})
 }

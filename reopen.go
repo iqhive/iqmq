@@ -15,13 +15,15 @@ const (
 )
 
 // keptPublisher is a publisher the client keeps for a caller that holds none:
-// the one Client.Publish has for a topic. When it has finished, no caller can
-// close it and open another, so keptPublisher does. It refused that caller's
-// messages for as long as the client lived otherwise, whatever was put right at
-// the broker.
+// the one Client.Publish has for a topic, and a run's for its dead-letter
+// topic. When it has finished, no caller can close it and open another, so
+// keptPublisher does. It refused every message for as long as the client lived,
+// or the run, whatever was put right at the broker.
 type keptPublisher struct {
 	client *Client
 	cfg    PublisherConfig
+	// maxHeaders is PublisherHandle.maxHeaders, the client's limit.
+	maxHeaders int
 
 	// live is the publisher in use, and nil from when it has finished until
 	// the next is open. A publication reads it without a lock (rule 5).
@@ -51,7 +53,7 @@ func (c *Client) keepPublisher(ctx context.Context, cfg PublisherConfig) (*keptP
 	if err != nil {
 		return nil, err
 	}
-	k := &keptPublisher{client: c, cfg: cfg}
+	k := &keptPublisher{client: c, cfg: cfg, maxHeaders: p.maxHeaders}
 	k.live.Store(p)
 	return k, nil
 }

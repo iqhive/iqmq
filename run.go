@@ -839,7 +839,7 @@ type runner struct {
 	stopFetch context.CancelFunc
 
 	lanes *lanes
-	dlq   *PublisherHandle
+	dlq   *keptPublisher
 	// deadlines derives the handler's context from the lease deadline and
 	// from WithHandlerTimeout. It is nil when neither
 	// narrows anything, which is what keeps a delivery from paying for a
@@ -1048,11 +1048,10 @@ func newRunner(ctx context.Context, c *ConsumerHandle, h Handler, bh BatchHandle
 		r.deadlines = deadlines
 	}
 	if cfg.deadLetter != "" {
-		// Opened once, and now rather than at the first failure: a
-		// dead-letter topic that does not exist is a configuration error,
-		// and discovering it while holding a poison message is the worst
-		// moment to discover it.
-		p, err := c.client.Publisher(ctx, PublisherConfig{
+		// Opened now rather than at the first failure: a dead-letter topic
+		// that does not exist is a configuration error, and discovering it
+		// while holding a poison message is the worst moment to discover it.
+		p, err := c.client.keepPublisher(ctx, PublisherConfig{
 			Topic:        cfg.deadLetter,
 			Confirmation: cfg.dlqConfirm,
 		})
@@ -2241,11 +2240,16 @@ func (r *runner) shutdown() {
 // before the lane that made it finished draining, so there is nothing admitted
 // left to flush.
 func (r *runner) closeDLQ(until time.Time) {
-	r.dlq.beginClose()
+	p := r.dlq.live.Load()
+	if p == nil {
+		// The last one has finished, and no publication opened another.
+		return
+	}
+	p.beginClose()
 	patience := r.c.clock.NewTimer(until.Sub(r.c.clock.Now()))
 	defer patience.Stop()
 	select {
-	case <-r.dlq.finished():
+	case <-p.finished():
 		return
 	case <-patience.C():
 	case <-r.runCtx.Done():
@@ -2253,7 +2257,7 @@ func (r *runner) closeDLQ(until time.Time) {
 	grace := r.c.clock.NewTimer(lifecycle.CloseGrace)
 	defer grace.Stop()
 	select {
-	case <-r.dlq.finished():
+	case <-p.finished():
 	case <-grace.C():
 	}
 }
