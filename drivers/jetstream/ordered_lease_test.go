@@ -46,7 +46,10 @@ func TestOneFailingKeyDoesNotHoldUpTheOthers(t *testing.T) {
 	total, whileItFailed := 0, 0
 	start := time.Now()
 	err := c.Run(ctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
-		id, failing := string(d.Body), time.Since(start) < ackWait*3/2
+		// The run extends leases three quarters of one after they began, and as
+		// long again after that. The message goes through between the two: an
+		// extension fails when its delivery is settled at that moment.
+		id, failing := string(d.Body), time.Since(start) < ackWait*9/8
 		if id == "0" && failing {
 			return errors.New("not yet")
 		}
