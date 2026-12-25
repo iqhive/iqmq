@@ -63,6 +63,14 @@ func newErrorMapper() *driverkit.ErrorMapper {
 	// which is what ClassifyNet's sentAlready argument cannot do on its own:
 	// these are answers the broker gave, not transport failures.
 	publish := []driverkit.Rule{
+		// A topic that was made again under the producer, before the
+		// broker's own answer, which each wraps ([producer.failed]).
+		{Match: driverkit.MatchIs(errTopicMadeAgain), Code: mq.CodeNotFound, Retryable: true},
+		{Match: driverkit.MatchIs(errTopicMadeAgainTx), Code: mq.CodeNotFound},
+		{Match: driverkit.MatchIs(errOlderOffset), Code: mq.CodeSettlementUnknown, Ambiguous: true, Retryable: true},
+		// A purge of the topic from the client failed the record. franz-go
+		// does not export the error, so its message is the one thing to match.
+		{Match: driverkit.MatchContains("topic purged while buffered"), Code: mq.CodeSettlementUnknown, Ambiguous: true, Retryable: true},
 		{Match: driverkit.MatchIs(kerr.MessageTooLarge, kerr.RecordListTooLarge), Code: mq.CodeMessageTooLarge},
 		// The broker wrote the record and could not replicate it far
 		// enough. It is in the leader's log.
@@ -287,6 +295,17 @@ var (
 	// this one would take every other NotFound for retryable.
 	errTopicUnknownToBroker = errors.New(
 		"iqmq/kafka: a broker does not know the topic, which the cluster had reported: it has yet to learn of a new topic, or the topic has been deleted; ask again",
+	)
+	// Not coded either, for the same reason: another NotFound is not one of
+	// these.
+	errTopicMadeAgain = errors.New(
+		"iqmq/kafka: the topic was deleted and made again while the client was open, and the client refuses every record for it until it has taken up the new topic; publish again",
+	)
+	errTopicMadeAgainTx = errors.New(
+		"iqmq/kafka: the topic was deleted and made again while the client was open, and a transactional client refuses every record for it from then on; open a new client",
+	)
+	errOlderOffset = errors.New(
+		"iqmq/kafka: the topic was deleted and made again, and the broker gave this record the offset of an older one, as it does when it takes it for that one sent twice and does not store it",
 	)
 	errNoPosition = errcode.New(errcode.NotFound,
 		"iqmq/kafka: the subscription has no position on the topic: no consumer of it has opened and EnsureSubscription has not made it")

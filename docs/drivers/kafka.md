@@ -303,6 +303,8 @@ buffer** is reported as the specification's `ErrSettlementUnknown` with
 | `kgo.ErrRecordTimeout`, `kgo.ErrRecordRetries` | franz-go gave up after several attempts; one may have landed |
 | `OUT_OF_ORDER_SEQUENCE_NUMBER`, `UNKNOWN_PRODUCER_ID` | the idempotent sequence is broken; the client no longer knows what the broker has |
 | `UNKNOWN_TOPIC_OR_PARTITION` on its own | franz-go fails a record with it only after several attempts; an earlier one may have landed |
+| `UNKNOWN_TOPIC_ID` for a record placed in a partition's buffer | the topic was made again, or the broker has yet to learn of it; a broker before Kafka 4.1 may have stored the record in the new topic by its name (below) |
+| an offset below the end the topic had when the client took it up anew | the broker took the record for one it has already, and did not store it (below) |
 | a context cancellation or deadline after the record is placed in a partition's buffer | the client has the record and the connection is open |
 | `kgo.ErrClientClosed` for a record placed in a partition's buffer | the client's `Close` fails every record it still holds, those whose produce request is at the broker among them, and the broker appends such a record once it gets to the request |
 | a dial that failed, or a broker name that did not resolve, for a record placed in a partition's buffer | once no broker can be reached, franz-go fails the record with the error of the metadata or producer ID request that could not connect, which says nothing about the record's own produce request; that one may have landed before the broker went. A name that did not resolve, as a broker pod gone from a headless service gives, used to be reported as a definite, retryable failure |
@@ -489,6 +491,59 @@ full as they start (above), so either one ends that wait.
 default. A non-zero default looks attractive and is wrong for a synchronous
 publisher: `Publish` waits for the promise, so every publication pays the
 linger before its record is even sent.
+
+### A topic made again under an open publisher
+
+franz-go knows a topic by its ID. When you delete a topic and make it again, the
+client refuses every record for it with `UNKNOWN_TOPIC_ID` from the moment it
+learns of the new ID, which can be up to 5 s after the broker has refused the
+first. The driver then has the client take up the new topic, and publications
+work again. Until then:
+
+- a record the client refused is `CodeNotFound`, definite and retryable, because
+  it was never sent. Publish it again;
+- a record the client had taken already has an unknown outcome, because a broker
+  before Kafka 4.1 takes records by the name of their topic, and may have stored
+  it in the new one;
+- the health is `Degraded`, in every confirmation mode, from when the driver has
+  made certain that the topic was made again until the publisher's next
+  successful publication or its `Close`. The failure of the first record can
+  reach you before that.
+
+The driver cannot always tell the first from the second. It reports an unknown
+outcome for both on a client you passed to `OpenWithClient`, and for a
+`PublishAsync`, a `PublishOwned` or a `ConfirmNone` `Publish` whose context cannot
+end, until it has made certain that the topic was made again.
+
+To make certain, it hands the client a record larger than a batch may be, which
+the client refuses at once and never sends: the error says whether it has given
+the topic up. On a client you passed to `OpenWithClient`, your own `kgo` hooks
+see that record. It has a header `iqmq-never-sent`.
+
+A broker before Kafka 4.1 can also take a record you publish after that for one it
+has stored in the new topic already. It answers with success and the older
+record's offset, and stores nothing. The driver reports such a record as
+`ErrSettlementUnknown`, and not as stored. It looks only at records published
+through the `mq.Client` that took the topic up. Records you produce yourself on a
+client you passed to `OpenWithClient`, or through a second `mq.Client` on it, are
+not looked at.
+
+Two kinds of client do not take up the new topic, and you need to open a new one:
+
+- a transactional client, because the topic may be part of the transaction that
+  is open. Its publications fail with `CodeNotFound`, not retryable, or with an
+  unknown outcome where the driver cannot tell, and the health is `Degraded`
+  until the publisher closes;
+- a client you passed to `OpenWithClient` whose buffer holds fewer bytes than a
+  batch may have (`kgo.MaxBufferedBytes` below `kgo.ProducerBatchMaxBytes`). Its
+  publications have an unknown outcome.
+
+The copy a nack moves to a retry or dead-letter topic follows the same rules. It
+goes through a client of its own when the publishers' is transactional, and that
+one takes up the new topic.
+
+Every publication to such a topic used to fail for as long as the client was
+open, with the health `Ready`.
 
 ## Consume path
 
@@ -899,6 +954,8 @@ open client could not be cut short that way and waited up to
     - a `ConfirmNone` or `PublishOwned` record the broker refused, until that
       publisher's next successful publication or its `Close` (a refusal that
       arrives after the `Close`, which does not flush, clears itself);
+    - a publisher's topic that was deleted and made again, in every confirmation
+      mode, until the same;
     - a fetch error or an undecodable record, until the consumer's next
       error-free fetch round has delivered its records with none failing and
       none left waiting: a poll that brings records, or polls that bring

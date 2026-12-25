@@ -47,7 +47,9 @@ type sink struct {
 	receipts bool
 	// path is the health path of the publications nobody waits for, a
 	// ConfirmNone Publish's and a PublishOwned's: a failure of one is
-	// reported to health, and the sink's next success clears it ([paths]).
+	// reported to health, and the sink's next success clears it ([paths]). A
+	// publication to a topic that was made again reports to it in every mode
+	// ([producer.report]).
 	path healthPath
 
 	once   sync.Once
@@ -163,11 +165,8 @@ func (s *sink) heldBack(ctx context.Context) error {
 // first. The record is still this sink's, and Flush waits for it.
 func (s *sink) produceWaited(ctx context.Context, buf *recbuf) {
 	e := s.pending.admit()
-	s.b.cl.Produce(ctx, &buf.rec, func(_ *kgo.Record, err error) {
-		if err == nil {
-			s.b.recovered(&s.path)
-		}
-		switch buf.finish(err) {
+	s.b.cl.Produce(ctx, &buf.rec, func(rec *kgo.Record, err error) {
+		switch buf.finish(s.b.prod.answer(s, rec, err)) {
 		case handoffRan:
 			buf.ran <- struct{}{}
 		default:
@@ -250,18 +249,15 @@ func (s *sink) publishBuffered(ctx context.Context, m *mq.Message, o *mq.Publish
 	// things that cannot both be true; the receipt slot is left as the
 	// core zeroed it.
 	e := s.pending.admit()
-	s.b.cl.Produce(actx, &buf.rec, func(_ *kgo.Record, err error) {
-		if err == nil {
-			s.b.recovered(&s.path)
-		}
+	s.b.cl.Produce(actx, &buf.rec, func(rec *kgo.Record, err error) {
+		err = s.b.prod.answer(s, rec, err)
 		switch buf.finish(err) {
 		case handoffLeft:
 			if err != nil {
 				// Nobody is waiting, so the specification makes this a background
 				// failure: it goes to health, which is the only place a
 				// caller can see it.
-				s.b.failed(&s.path, s.produceFailed(&buf.rec, err))
-				s.closedSinkFailed()
+				s.unheard(rec, err)
 			}
 			s.b.putRecbuf(buf)
 		case handoffAnswered:
@@ -406,7 +402,7 @@ func (s *sink) admitForRoom(ctx context.Context, m *mq.Message) (context.Context
 	if ctx.Done() == nil && !full {
 		return ctx, keepAlways
 	}
-	p := newPlacement(context.WithoutCancel(ctx))
+	p := newPlacement(context.WithoutCancel(ctx), s.b.prod.hooked)
 	stopCtx, stopLife := keepAlways, keepAlways
 	if ctx.Done() != nil {
 		stopCtx = context.AfterFunc(ctx, p.cut)
@@ -451,6 +447,8 @@ func (b *Backend) bufferFull(m *mq.Message) bool {
 // call, not once for each record of a batch, so a record costs one context.
 type admission struct {
 	base context.Context
+	// hooked is the producer's ([producer.hooked]).
+	hooked bool
 
 	mu    sync.Mutex
 	cur   *placement // the record inside Produce; nil between records
@@ -461,7 +459,7 @@ type admission struct {
 
 // admit starts the admission of a call's records. The call ends it with done.
 func (s *sink) admit(ctx context.Context) *admission {
-	a := &admission{base: context.WithoutCancel(ctx)}
+	a := &admission{base: context.WithoutCancel(ctx), hooked: s.b.prod.hooked}
 	a.stopLife = context.AfterFunc(s.life, a.end) //nolint:contextcheck // the sink's Close ends the admission as ctx does
 	if ctx.Done() != nil {
 		a.stopCtx = context.AfterFunc(ctx, a.end)
@@ -485,7 +483,7 @@ func (a *admission) end() {
 // enter returns the placement the next record is produced under, and false
 // once ctx has ended or the sink has closed: that record is held back.
 func (a *admission) enter() (*placement, bool) {
-	p := newPlacement(a.base)
+	p := newPlacement(a.base, a.hooked)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.ended {
@@ -548,6 +546,10 @@ type placement struct {
 	// ([sink.build]); [requestedPartition] reads it through Value.
 	partition int32
 	routed    bool
+	// batched is set once franz-go has taken the record into a batch, on a
+	// producer whose franz-go says so ([producer.hooked]).
+	batched atomic.Bool
+	hooked  bool
 }
 
 // The states of a [placement].
@@ -557,9 +559,10 @@ const (
 	placeCut                // the call ended first, and the record's context is ended
 )
 
-// newPlacement returns a placement for one record, derived from base.
-func newPlacement(base context.Context) *placement {
-	p := &placement{}
+// newPlacement returns a placement for one record of a producer, derived from
+// base. hooked is the producer's.
+func newPlacement(base context.Context, hooked bool) *placement {
+	p := &placement{hooked: hooked}
 	p.Context, p.cancel = context.WithCancel(base)
 	return p
 }
@@ -742,9 +745,9 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 	}
 	e := s.pending.admit()
 	s.b.cl.Produce(actx, &buf.rec, func(rec *kgo.Record, err error) {
+		err = s.b.prod.answer(s, rec, err)
 		switch {
 		case err == nil:
-			s.b.recovered(&s.path)
 			s.fillOpen(m, rec)
 			done(nil)
 		case s.cutBeforePlaced(rec):
@@ -810,16 +813,13 @@ func (s *sink) PublishOwned(ctx context.Context, om mq.OwnedMessage, o *mq.Publi
 	}
 	e := s.pending.admit()
 	s.b.cl.Produce(actx, &buf.rec, func(rec *kgo.Record, err error) {
-		if err == nil {
-			s.b.recovered(&s.path)
-		}
+		err = s.b.prod.answer(s, rec, err)
 		switch buf.finish(err) {
 		case handoffLeft:
 			if err == nil {
 				s.fillReceipt(om.Message, rec)
 			} else {
-				s.b.failed(&s.path, s.produceFailed(rec, err))
-				s.closedSinkFailed()
+				s.unheard(rec, err)
 			}
 			s.b.putRecbuf(buf)
 			release()
@@ -1036,6 +1036,16 @@ func (s *sink) Close() error {
 	return nil
 }
 
+// unheard reports to the health a failure that no caller is told of. A topic made
+// again is on the health already ([producer.report]).
+func (s *sink) unheard(rec *kgo.Record, err error) {
+	if errors.Is(err, errTopicMadeAgain) || errors.Is(err, errTopicMadeAgainTx) {
+		return
+	}
+	s.b.failed(&s.path, s.produceFailed(rec, err))
+	s.closedSinkFailed()
+}
+
 // closedSinkFailed clears the failure a publication nobody waited for has
 // just reported when the sink has closed since. Close does not flush, so such
 // a record can fail after Close cleared the sink's path, and the sink will
@@ -1096,7 +1106,12 @@ func (s *sink) check(ctx context.Context, m *mq.Message, o *mq.PublishOptions) e
 		return mq.ErrMessageTooLarge
 	}
 	if s.meta == metaStrict {
-		return Representable(m)
+		if err := Representable(m); err != nil {
+			return err
+		}
+	}
+	if err := s.b.prod.refuse(s, s.name); err != nil {
+		return s.b.errs.Map(mq.OpPublish, s.topic, "", err)
 	}
 	return nil
 }
@@ -1163,9 +1178,10 @@ const unplaced int32 = -1
 
 // maySend reports whether franz-go may have put rec in a produce request,
 // which is what makes a failure reported for it ambiguous. It answers yes for
-// a nil rec and for a client whose records [sink.build] does not mark.
+// a nil rec, and no for a record franz-go is known to have refused
+// ([neverBatched]) and for one that still carries the mark of [sink.build].
 func (b *Backend) maySend(rec *kgo.Record) bool {
-	return rec == nil || !b.marks || rec.Partition != unplaced
+	return rec == nil || !neverBatched(rec) && (!b.marks || rec.Partition != unplaced)
 }
 
 // produceFailed maps a produce failure onto the model, and is the one

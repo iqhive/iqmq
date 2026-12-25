@@ -35,9 +35,20 @@ type clientHooks struct {
 
 // compile-time proof of which of franz-go's hooks this driver takes.
 var (
-	_ kgo.HookBrokerConnect = (*clientHooks)(nil)
-	_ kgo.HookBrokerE2E     = (*clientHooks)(nil)
+	_ kgo.HookBrokerConnect            = (*clientHooks)(nil)
+	_ kgo.HookBrokerE2E                = (*clientHooks)(nil)
+	_ kgo.HookProduceRecordPartitioned = (*clientHooks)(nil)
 )
+
+// OnProduceRecordPartitioned is franz-go's report that it has taken a record
+// into a batch. It makes none of a record it refuses, and nothing else tells the
+// two apart: it writes the partition into both, which is the mark of a record
+// that may have been sent ([Backend.maySend]).
+func (h *clientHooks) OnProduceRecordPartitioned(r *kgo.Record, _ int32) {
+	if p, ok := r.Context.(*placement); ok {
+		p.batched.Store(true)
+	}
+}
 
 // OnBrokerConnect is franz-go's per-attempt dial report: it fires once per
 // attempt, failures included, which is exactly what the specification wants reported.
@@ -173,9 +184,9 @@ type paths struct {
 	linkPath healthPath
 }
 
-// healthPath is one background path: a sink's unconfirmed publications, a
-// source's fetches, its commits or its missing topic, or the broker
-// connections.
+// healthPath is one background path: a sink's unconfirmed publications and
+// those to a topic made again, a source's fetches, its commits or its missing
+// topic, or the broker connections.
 type healthPath struct {
 	// failing is set while the path's latest outcome is a failure. It is
 	// written under healthMu, and read without it, so that a success on a

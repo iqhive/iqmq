@@ -44,6 +44,11 @@ type Backend struct {
 	// Config named, DefaultBroker when it named nothing.
 	reach []kgo.Opt
 	cl    *kgo.Client
+	// borrowed is whether cl is the caller's, which stays open when the backend
+	// closes.
+	borrowed bool
+	// prod is cl as the publishers and the nack moves produce through it.
+	prod  *producer
 	adm   *kadm.Client
 	caps  mq.Capabilities
 	env   *driverkit.Envelope
@@ -87,7 +92,7 @@ type Backend struct {
 	// moves is the producer that dead-letter and retry-topic copies go
 	// through when cl is transactional, built on first use under mu. See
 	// [Backend.mover].
-	moves *kgo.Client
+	moves *producer
 
 	paths
 }
@@ -106,7 +111,8 @@ type counters struct {
 
 // init finishes construction once a client exists.
 func (b *Backend) init(ctx context.Context, cl *kgo.Client, own driverkit.Ownership) error {
-	b.cl = cl
+	b.cl, b.borrowed = cl, own == driverkit.ClientBorrowed
+	b.prod = b.newProducer(cl)
 	b.adm = kadm.NewClient(cl)
 	b.clock = b.cfg.Clock
 	b.part = Partitioner()
@@ -144,7 +150,7 @@ func (b *Backend) init(ctx context.Context, cl *kgo.Client, own driverkit.Owners
 		Capabilities: caps,
 		Native:       cl,
 		Ownership:    own,
-		CloseNative:  func() error { cl.Close(); return nil },
+		CloseNative:  func() error { cl.Close(); b.prod.wait(); return nil },
 		Health:       b.health,
 	}, b.teardown)
 	if err != nil {
@@ -417,7 +423,14 @@ func (b *Backend) teardown() error {
 	b.moves = nil
 	b.mu.Unlock()
 	if moves != nil {
-		moves.Close()
+		moves.stop()
+		moves.cl.Close()
+		moves.wait()
+	}
+	b.prod.stop()
+	if b.borrowed {
+		// Nothing closes the client, so what is under way there ends by itself.
+		b.prod.wait()
 	}
 	return first
 }
@@ -436,9 +449,9 @@ func (b *Backend) teardown() error {
 // the configuration's producer options. On a transactional client the caller
 // built it used to take Config's brokers and security instead of the
 // client's, so with no Config.Brokers every move dialled DefaultBroker.
-func (b *Backend) mover() (*kgo.Client, error) {
+func (b *Backend) mover() (*producer, error) {
 	if !transactional(b.cl) {
-		return b.cl, nil
+		return b.prod, nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -454,8 +467,8 @@ func (b *Backend) mover() (*kgo.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.moves = cl
-	return cl, nil
+	b.moves = b.newProducer(cl)
+	return b.moves, nil
 }
 
 // transactional reports whether cl was built with a transactional id, which

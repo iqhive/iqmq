@@ -351,9 +351,13 @@ func (s *source) republish(ctx context.Context, p *partState, d *mq.DriverDelive
 	// franz-go places a copy produced on a client that is already closed
 	// before it fails it, so the failure would read as one that may have
 	// been sent ([closedHolding]). Nothing was, as [sink.check] says for a
-	// publication.
-	if mover.Context().Err() != nil {
-		return s.b.errs.Map(mq.OpNack, TopicOf(s.b.cfg.TopicPrefix, dest), s.group, kgo.ErrClientClosed)
+	// publication, and nothing is to a topic franz-go has given up.
+	refused := mover.refuse(nil, dest)
+	if mover.cl.Context().Err() != nil {
+		refused = kgo.ErrClientClosed
+	}
+	if refused != nil {
+		return s.b.errs.Map(mq.OpNack, TopicOf(s.b.cfg.TopicPrefix, dest), s.group, refused)
 	}
 	// The mark tells a copy franz-go never sent from one it may have, as it
 	// does for a publication ([sink.build]). The mover is the producer, or a
@@ -377,10 +381,10 @@ func (s *source) republish(ctx context.Context, p *partState, d *mq.DriverDelive
 	// partition. The copy stays with franz-go and the promise frees it.
 	pctx, cancel := s.b.bound(ctx)
 	defer cancel()
-	place := newPlacement(context.WithoutCancel(pctx))
+	place := newPlacement(context.WithoutCancel(pctx), mover.hooked)
 	stopCut := context.AfterFunc(pctx, place.cut)
-	mover.Produce(place, &buf.rec, func(_ *kgo.Record, err error) { //nolint:contextcheck // place is pctx without its cancellation, which pctx cuts until franz-go places the copy
-		switch buf.finish(err) {
+	mover.cl.Produce(place, &buf.rec, func(rec *kgo.Record, err error) { //nolint:contextcheck // place is pctx without its cancellation, which pctx cuts until franz-go places the copy
+		switch buf.finish(mover.answer(nil, rec, err)) {
 		case handoffRan:
 			buf.ran <- struct{}{}
 		default:

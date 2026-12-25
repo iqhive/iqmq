@@ -122,10 +122,11 @@ func TestAClientBesideTheCallersTakesItsClientOptionsAndNoOthers(t *testing.T) {
 	}
 
 	// The mover the transactional producer's nacks go through.
-	mover, err := b.mover()
+	moves, err := b.mover()
 	if err != nil {
 		t.Fatalf("mover: %v", err)
 	}
+	mover := moves.cl
 	reached(t, "the mover", mover, c.ListenAddrs(), dial, versions)
 	if transactional(mover) {
 		t.Error("the mover took the caller's transactional id")

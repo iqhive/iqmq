@@ -502,7 +502,8 @@ func TestANackConfirmedAfterTheRevocationReadItsBoundaryIsRefused(t *testing.T) 
 	}
 	defer producer.Close()
 	s, p := lostFixture(t, 20*time.Millisecond)
-	s.cl, s.b.cl = cl, producer
+	s.cl, s.b.cl, s.b.prod = cl, producer, s.b.newProducer(producer)
+	defer s.b.prod.stop()
 	s.b.cfg.RequestTimeout = 5 * time.Second
 	if s.strategy, err = nack.New(nack.Auto, nack.Config{DeadLetterTopic: dlq}); err != nil {
 		t.Fatal(err)
