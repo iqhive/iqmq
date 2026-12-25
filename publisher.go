@@ -454,7 +454,7 @@ func (p *PublisherHandle) splitBatch(ctx context.Context, ms []*Message, o *Publ
 		if errs == nil {
 			errs = make([]error, len(ms))
 		}
-		p.alignPiece(err, errs[lo:hi])
+		p.alignPiece(ms[lo:hi], err, errs[lo:hi])
 		if fatal := firstFatal(errs[lo:hi]); fatal != nil {
 			// The sink cannot continue. Everything the batch did not reach
 			// is refused, so the results stay aligned with the messages:
@@ -522,7 +522,7 @@ func (p *PublisherHandle) sendHeld(ctx context.Context, ms []*Message, o *Publis
 		}
 		dst := got[:len(piece)]
 		clear(dst)
-		p.alignPiece(err, dst)
+		p.alignPiece(piece, err, dst)
 		for j, i := range at {
 			errs[i] = dst[j]
 			hold(ms[i], dst[j])
@@ -534,8 +534,8 @@ func (p *PublisherHandle) sendHeld(ctx context.Context, ms []*Message, o *Publis
 	}
 }
 
-// alignPiece writes the driver's answer for one native piece into dst, the
-// piece's slice of the batch's results.
+// alignPiece writes the driver's answer for ms, one native piece, into dst,
+// the piece's slice of the batch's results.
 //
 // A *BatchError aligned with the piece that blames at least one of its
 // messages is the driver's per-item answer and is copied entry by entry. If an
@@ -551,7 +551,10 @@ func (p *PublisherHandle) sendHeld(ctx context.Context, ms []*Message, o *Publis
 // answer instead. And a definite stop, a closed sink or an ended context, is
 // the first message's answer only: the messages behind it were never
 // attempted (stoppedAtFirst).
-func (p *PublisherHandle) alignPiece(err error, dst []error) {
+//
+// A message that gets the core's ambiguous answer loses its receipt with it.
+// The driver filled one for each message it took, and only a success has one.
+func (p *PublisherHandle) alignPiece(ms []*Message, err error, dst []error) {
 	be, aroundAmbiguous := batchErrorIn(err)
 	if be != nil && len(be.Errs) == len(dst) && be.Failed() > 0 {
 		copy(dst, be.Errs)
@@ -563,6 +566,7 @@ func (p *PublisherHandle) alignPiece(err error, dst []error) {
 						unknown = p.unattributed(err)
 					}
 					dst[i] = unknown
+					p.resetReceipt(ms[i])
 				}
 			}
 		}
@@ -572,6 +576,9 @@ func (p *PublisherHandle) alignPiece(err error, dst []error) {
 	var any *BatchError
 	if errors.As(err, &any) {
 		fill = p.unattributed(err)
+		for _, m := range ms {
+			p.resetReceipt(m)
+		}
 	}
 	if stoppedAtFirst(fill) {
 		dst[0] = fill
@@ -929,6 +936,11 @@ func (p *PublisherHandle) pastMaxDelay(o *PublishOptions) bool {
 // empties every message's slot first, so a batch refused at one message
 // leaves no stale receipt on the messages either side of it. A nil message is
 // skipped: the path that meets it refuses it.
+//
+// The core calls it once more where it reports an unknown outcome in the
+// driver's place, for a publication a close abandons (deliverResult) and for a
+// batch whose answer it cannot attribute (alignPiece): the driver may have
+// filled the receipt by then.
 func (p *PublisherHandle) resetReceipt(m *Message) {
 	if p.receipts && m != nil && m.Receipt != nil {
 		m.Receipt.reset()

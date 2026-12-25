@@ -133,4 +133,6 @@ holds a key back across them the same way.
 `mq.PublisherConfig.Receipts` asks the driver to fill `Message.Receipt` with
 what the broker returned — partition and offset on Kafka, sequence on
 JetStream. It is a capability (`FeatureReceipts`) and it costs something on
-some drivers, which is why it is opt-in rather than always populated.
+some drivers, which is why it is opt-in rather than always populated. Only a
+success has a receipt: a publication that fails, or whose outcome is unknown,
+leaves it zeroed.

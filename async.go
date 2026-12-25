@@ -334,8 +334,13 @@ func (ap *asyncPub) deliverResult(res completion.Result) {
 	case abandoned:
 		// The publication was outstanding at the driver when the publisher
 		// closed. The answer for an outcome nobody knows is an *OpError
-		// with Ambiguous set, preallocated per handle.
+		// with Ambiguous set, preallocated per handle. The driver may have
+		// filled the receipt already, and only a success has one. It writes
+		// nothing more there: the table posts this outcome once the sink's
+		// Close has returned (closeStep), and the driver has let go of the
+		// message by then (AsyncSink).
 		err = p.abandoned
+		p.resetReceipt(m)
 	}
 	hookCtx := ap.ctx
 	if hookCtx == nil {

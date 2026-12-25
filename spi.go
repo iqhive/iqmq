@@ -186,6 +186,13 @@ type BatchSink interface {
 //
 // Like Sink.Publish, a sink opened with SinkConfig.Receipts fills m.Receipt
 // before it calls done.
+//
+// The sink's Close ends the borrow of every publication whose done has not
+// run. Once Close has returned, the sink neither reads such a message nor
+// writes its receipt. The core then reports the publication with an unknown
+// outcome, clears its receipt, because only a success has one, and gives the
+// message back to the caller. A done that comes before that report is still
+// taken, and one that comes after it changes nothing.
 type AsyncSink interface {
 	// PublishAsync admits one message and reports its outcome to done. m and
 	// o are both borrowed until done runs.

@@ -3,7 +3,10 @@ package iqmq_test
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	mq "github.com/iqhive/iqmq"
@@ -338,6 +341,143 @@ func TestReceiptsFilledInPlace(t *testing.T) {
 		}
 	})
 
+	t.Run("zeroed-when-a-close-abandons-it", func(t *testing.T) {
+		t.Parallel()
+		// The driver has filled the receipt and the publisher closes before
+		// the driver's done arrives, so the outcome reported is an unknown
+		// one, which used to come with the receipt of a success. The driver
+		// fills it just before its sink closes, and its done comes too late,
+		// or from inside the sink's Close, with no done at all. The message
+		// is the driver's until that Close has returned, also behind a
+		// Shutdown that has returned at its bound.
+		for name, tc := range map[string]struct {
+			before bool
+			takes  time.Duration
+		}{
+			"filled-before-the-sink-closes":              {before: true},
+			"filled-as-the-sink-closes":                  {},
+			"filled-behind-a-shutdown-that-has-returned": {takes: time.Minute},
+		} {
+			for _, mode := range []mq.CallbackMode{mq.CallbackInline, mq.CallbackDeferred} {
+				t.Run(name+"/"+mode.String(), func(t *testing.T) {
+					t.Parallel()
+					synctest.Test(t, func(t *testing.T) {
+						b, p := advClient(t, openCloseAnswering(nil), mq.PublisherConfig{Receipts: true, Callbacks: mode})
+						sink := advSinkOf[*closeAnsweringSink](t, b)
+						sink.takes = tc.takes
+						var r mq.PublishReceipt
+						seen := make(chan mq.PublishReceipt, 2)
+						if err := p.PublishAsync(t.Context(), &mq.Message{Body: []byte("x"), Receipt: &r}, func(res mq.PublishResult) {
+							if !mq.IsAmbiguous(res.Err) {
+								t.Errorf("the callback reported %v, want an unknown outcome", res.Err)
+							}
+							seen <- r
+						}); err != nil {
+							t.Fatalf("PublishAsync: %v", err)
+						}
+						late := func(error) {}
+						if tc.before {
+							call := sink.takeHeld(1)[0]
+							if err := b.accept(call.m, call.o, true); err != nil {
+								t.Fatalf("the broker refused the publication: %v", err)
+							}
+							late = call.done
+						}
+						var cut error
+						if tc.takes > 0 {
+							ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+							defer cancel()
+							if err := p.Shutdown(ctx); !saysUnfinished(err) {
+								t.Fatalf("Shutdown = %v, want it to return while the sink still closes", err)
+							}
+							if len(seen) != 0 {
+								t.Error("the callback ran while the driver still had the message")
+							}
+							cut = ctx.Err() // it cut the flush short, which the run reports
+						}
+						if err := p.Close(); !errors.Is(err, cut) {
+							t.Fatalf("Close = %v, want %v", err, cut)
+						}
+						late(nil)
+						if got := b.bodies(); len(got) != 1 {
+							t.Fatalf("the broker accepted %v, want the one publication: nothing filled its receipt", got)
+						}
+						if got := len(seen); got != 1 {
+							t.Fatalf("%d callbacks ran, want 1", got)
+						}
+						if got := <-seen; got != (mq.PublishReceipt{}) {
+							t.Errorf("the callback of an unknown outcome saw the receipt %+v, want the zero receipt", got)
+						}
+						if r != (mq.PublishReceipt{}) {
+							t.Errorf("the receipt of an unknown outcome is %+v once the publisher has closed, want the zero receipt", r)
+						}
+					})
+				})
+			}
+		}
+	})
+
+	t.Run("zeroed-when-the-driver-cannot-say-which-it-took", func(t *testing.T) {
+		t.Parallel()
+		// The driver takes a message of a batch and fills its receipt, and
+		// then answers in a way that leaves the message's outcome unknown.
+		// The core gives that outcome in the driver's place, and used to
+		// leave the receipt of a success beside it. The second piece of the
+		// first batch goes the way a client that keeps order per key sends
+		// what comes after a failure. In the other batch the pieces before and
+		// after the one with that answer succeed, and keep their receipts.
+		type batch struct {
+			bodies []string // published in pieces of two
+			want   []string // the message ID each one's receipt is left with
+		}
+		batches := []batch{
+			{[]string{"refused", "first", "refused", "second"}, []string{"", "", "", ""}},
+			{[]string{"first", "second", "refused", "third", "fourth", "fifth"}, []string{"srv-first", "srv-second", "", "", "srv-fourth", "srv-fifth"}},
+		}
+		for name, answer := range map[string]func(errs []error) error{
+			"an-ambiguous-error-around-the-answer": func(errs []error) error {
+				return &mq.OpError{
+					Driver: "adv", Operation: mq.OpPublish, Code: mq.CodeUnavailable, Ambiguous: true,
+					Err: &mq.BatchError{Errs: errs},
+				}
+			},
+			"an-answer-not-aligned-with-the-batch": func(errs []error) error { return &mq.BatchError{Errs: errs[:1]} },
+		} {
+			for _, tc := range batches {
+				t.Run(name+"/"+strings.Join(tc.bodies, "-"), func(t *testing.T) {
+					t.Parallel()
+					b := newAdvBroker(func(b *advBroker, cfg mq.SinkConfig) mq.Sink {
+						return &recastBatchSink{advSink: advSink{b: b, receipts: cfg.Receipts}, answer: answer}
+					})
+					b.caps = advCapsWithBatchLimit(2)
+					refused := func(body string) bool { return body == "refused" }
+					b.setFail(func(_ int, m *mq.Message) error {
+						if refused(string(m.Body)) {
+							return errors.New("refused")
+						}
+						return nil
+					})
+					p := advPublisher(t, b, mq.PublisherConfig{Receipts: true})
+					ms := surfaceMessages(tc.bodies)
+					for _, m := range ms {
+						m.Receipt = &mq.PublishReceipt{}
+					}
+					if err := p.PublishBatch(context.Background(), ms); !mq.IsAmbiguous(err) {
+						t.Fatalf("PublishBatch = %v, want an unknown outcome", err)
+					}
+					if got, want := b.bodies(), slices.DeleteFunc(slices.Clone(tc.bodies), refused); !slices.Equal(got, want) {
+						t.Fatalf("the broker accepted %v, want %v: nothing filled their receipts", got, want)
+					}
+					for i, m := range ms {
+						if m.Receipt.MessageID != tc.want[i] || tc.want[i] == "" && *m.Receipt != (mq.PublishReceipt{}) {
+							t.Errorf("message %d (%s) has the receipt %+v, want the message ID %q", i, m.Body, *m.Receipt, tc.want[i])
+						}
+					}
+				})
+			}
+		}
+	})
+
 	t.Run("no-slot", func(t *testing.T) {
 		t.Parallel()
 		b, p := advClient(t, openPlain, mq.PublisherConfig{Receipts: true})
@@ -404,4 +544,22 @@ func TestReceiptsFilledInPlace(t *testing.T) {
 			t.Fatal("Reset left the receipt slot in place: a pooled message would leak the previous one's receipt")
 		}
 	})
+}
+
+// recastBatchSink is advBatchSink with the per-message answer of a batch that
+// has a failure handed on in another shape.
+type recastBatchSink struct {
+	advSink
+	answer func(errs []error) error
+}
+
+func (s *recastBatchSink) PublishBatch(_ context.Context, ms []*mq.Message, o *mq.PublishOptions) error {
+	errs := make([]error, len(ms))
+	for i, m := range ms {
+		errs[i] = s.b.accept(m, o, s.receipts)
+	}
+	if errors.Join(errs...) == nil {
+		return nil
+	}
+	return s.answer(errs)
 }

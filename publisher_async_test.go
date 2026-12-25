@@ -324,10 +324,11 @@ func TestPublishAsyncAbandonedOutcomeIsUnknown(t *testing.T) {
 // connection never sent them. Without one it writes each out and calls no
 // done, as a connection does whose last write leaves as it closes and whose
 // confirmation never comes back: the message is the driver's to read until
-// its Close returns.
+// its Close returns. takes is how long that Close waits first.
 type closeAnsweringSink struct {
 	advAsyncSink
 	answer error
+	takes  time.Duration
 }
 
 func openCloseAnswering(answer error) func(*advBroker, mq.SinkConfig) mq.Sink {
@@ -337,6 +338,7 @@ func openCloseAnswering(answer error) func(*advBroker, mq.SinkConfig) mq.Sink {
 }
 
 func (s *closeAnsweringSink) Close() error {
+	time.Sleep(s.takes)
 	for _, c := range s.takeHeld(s.heldCount()) {
 		s.b.leave()
 		if s.answer != nil {
