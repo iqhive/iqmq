@@ -282,10 +282,11 @@ func (s *source) oweUnplaced(ctx context.Context, only map[tp]bool) {
 }
 
 // dropStartsLocked forgets what this source owed for partitions it no longer
-// has.
+// has, and where they were to go on from.
 func (s *source) dropStartsLocked(only map[tp]bool) {
 	for key := range only {
 		delete(s.owed, key.partition)
+		delete(s.began, key.partition)
 		delete(s.unplaced, key.partition)
 	}
 }

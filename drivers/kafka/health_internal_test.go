@@ -307,7 +307,7 @@ func TestASequenceClampThatCannotReadTheLogIsReported(t *testing.T) {
 	clamp := func(ctx context.Context) (kgo.Offset, error) {
 		s := &source{
 			b: b, cl: cl, topic: topic, group: group, cfg: mq.SourceConfig{Start: start}, held: 1,
-			startAt: map[int32]kgo.EpochOffset{}, owed: map[int32]kgo.EpochOffset{},
+			startAt: map[int32]kgo.EpochOffset{}, owed: map[int32]kgo.EpochOffset{}, began: map[int32]int64{},
 		}
 		offsets, err := s.adjustStart(ctx, map[string]map[int32]kgo.Offset{topic: {0: noPosition}})
 		return offsets[topic][0], err

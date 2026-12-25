@@ -167,16 +167,19 @@ type source struct {
 
 	// startAt is where this source starts each partition the group has no
 	// position on, under mu: what the open resolved, or, for a partition the
-	// open could not read, what was read when the group assigned it.
+	// open could not read, what was read when the group assigned it, or, for one
+	// whose log lost records, where it goes on ([source.oweLocked]). Once the group
+	// has a position on a partition it is the beginning of the log ([logStart]).
 	startAt map[int32]kgo.EpochOffset
 	// held is how many partitions the topic had at the open: none when it did
 	// not exist, and -1 when the broker did not say. The partitions from there
 	// on are newer than the open ([source.startLocked]).
 	held int32
 	// owed are the starts this source has yet to commit, under mu: one for
-	// every partition assigned to it that the group has no position on, until a
-	// commit of the partition lands. A start nobody could read is negative
-	// until the partition's first record shows it.
+	// every partition assigned to it that the group has no position on, or whose
+	// log lost records ([source.oweLocked]), until a commit of the partition lands.
+	// A start nobody could read is negative until the partition's first record
+	// shows it.
 	//
 	// The open commits the start of a subscription no consumer is connected
 	// to. A live group refuses that, and the start stays owed: this source
@@ -186,6 +189,15 @@ type source struct {
 	// and everything published while the subscription had no consumer, was
 	// skipped by the next one, which resolved its own start.
 	owed map[int32]kgo.EpochOffset
+	// began is where each partition this source has is to go on from, under mu,
+	// until a record of it comes: the group's position on it, the start this
+	// source owes, or where a loss of records left it ([source.rewind]).
+	//
+	// A record from below that says that the log has lost records meanwhile
+	// ([source.ensurePartLocked]). franz-go goes on from the beginning of a log
+	// that ends below the offset, and reports nothing when it had consumed none of
+	// the partition's records.
+	began map[int32]int64
 	// holds are the partitions the group has assigned this source, nil until it
 	// has assigned it some or none, and unplaced those of them whose committed
 	// positions franz-go has not handed it yet, both under mu. What this source
@@ -194,12 +206,13 @@ type source struct {
 	// looking ends the look for the topic that the last assignment started, under
 	// mu, and is nil when it started none ([source.checkTopic]).
 	looking context.CancelFunc
-	// shown is set when a record has shown where a partition starts that nobody
-	// could read the start of, until that start is committed.
+	// shown is set when a poll has shown where a partition starts, because
+	// nobody could read its start before or because its log lost records
+	// ([source.oweLocked]), until that start is committed.
 	shown atomic.Bool
-	// rewinds counts the partitions re-based below what was consumed of them
-	// ([source.rewind]), under mu, so that a commit can tell whether one was
-	// while it was on its way.
+	// rewinds counts the starts that [source.oweLocked] has put in place of a
+	// position or of another start, under mu, so that a commit can tell whether
+	// one was replaced while it was on its way.
 	rewinds uint64
 	// ready is closed once cl is set. The group can assign partitions before
 	// newSource has the client in hand, and their starts are committed
@@ -225,7 +238,8 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 		meta: meta, strategy: strategy, cfg: cfg,
 		trcfg:   b.trackerFor(cfg.Prefetch),
 		parts:   map[tp]*partState{},
-		startAt: map[int32]kgo.EpochOffset{}, owed: map[int32]kgo.EpochOffset{}, unplaced: map[int32]bool{},
+		startAt: map[int32]kgo.EpochOffset{}, owed: map[int32]kgo.EpochOffset{},
+		began: map[int32]int64{}, unplaced: map[int32]bool{},
 	}
 	s.released, s.ready = make(chan struct{}, 1), make(chan struct{})
 	s.ctx, s.cancel = context.WithCancel(context.Background())
@@ -265,6 +279,9 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 	// subscription was opened.
 	for _, o := range start.offsets {
 		s.startAt[o.Partition] = kgo.EpochOffset{Epoch: o.LeaderEpoch, Offset: o.At}
+	}
+	for _, p := range start.positions {
+		s.startAt[p] = logStart
 	}
 	s.held = start.held
 	if err := start.failure(); err != nil {
@@ -389,6 +406,19 @@ func (b *Backend) groupOptions(s *source, cfg mq.SourceConfig, topic string) []k
 // taken for no position and moved.
 var noPosition = kgo.NewOffset().AtEnd()
 
+// logStart is the beginning of a partition's log, where a source starts a
+// partition that is newer than its open. franz-go goes on from the earliest
+// record left when retention has taken the first.
+//
+// A partition the group had a position on, and has none on now, counts as newer
+// too. A group keeps its positions on a topic for as long as it consumes it, and
+// loses them with the topic, so the topic was deleted and made again. What the
+// open resolved or found is an offset of the old log, and a start there skipped
+// as many records of the new one. A subscription that was deleted while its
+// consumer was cut off from the group looks the same, and that consumer reads
+// its topic from the beginning again.
+var logStart = kgo.EpochOffset{Epoch: -1}
+
 // adjustStart puts each newly assigned partition that the group has no position
 // on where this source starts it, and commits those starts ([source.owed])
 // before franz-go fetches a record of them. A partition that has a position
@@ -408,7 +438,8 @@ var noPosition = kgo.NewOffset().AtEnd()
 // the log as it was at opening, and a live group starts there too.
 //
 // A partition the topic did not have then starts at its beginning
-// ([source.startLocked]).
+// ([source.startLocked]), and so does one whose position the group has lost
+// since ([logStart]).
 //
 // A start the open could not read is read here, once, so that one partition
 // that cannot be read holds up the others for no longer than that. If it still
@@ -432,6 +463,8 @@ func (s *source) adjustStart(ctx context.Context, offsets map[string]map[int32]k
 	for p, o := range parts {
 		delete(s.unplaced, p)
 		if o != noPosition {
+			s.startAt[p] = logStart
+			s.began[p] = o.EpochOffset().Offset
 			continue
 		}
 		if at, ok := read.Lookup(s.topic, p); ok {
@@ -445,6 +478,7 @@ func (s *source) adjustStart(ctx context.Context, offsets map[string]map[int32]k
 		}
 		parts[p] = kgo.NewOffset().At(at.Offset)
 		s.owed[p] = at
+		s.began[p] = at.Offset
 	}
 	s.mu.Unlock()
 	s.commitStarts(ctx)
@@ -475,7 +509,7 @@ func (s *source) startLocked(partition int32) (kgo.EpochOffset, bool) {
 	if at, known := s.startAt[partition]; known {
 		return at, true
 	}
-	return kgo.EpochOffset{Epoch: -1}, s.held >= 0 && partition >= s.held
+	return logStart, s.held >= 0 && partition >= s.held
 }
 
 // readStarts reads the start position, as it is now, of the partitions in
@@ -676,6 +710,9 @@ func (s *source) absorbPoll(p *poll, dst []mq.DriverDelivery) (int, error) {
 	failed, err := s.fetchErr(p.fetches)
 	if err != nil {
 		return 0, err
+	}
+	if failed {
+		s.logsLost(p.fetches)
 	}
 	return s.absorb(p.fetches, dst, failed, p.waited)
 }
@@ -904,14 +941,6 @@ func (s *source) fetchErr(fetches kgo.Fetches) (failed bool, err error) {
 		if errors.Is(fe.Err, kgo.ErrClientClosed) {
 			return false, mq.ErrClosed
 		}
-		// Handled before absorb sees any record of this poll: franz-go
-		// reports the loss before it fetches from where it reset to, but a
-		// poll can carry that fetch and the report together, the report
-		// last.
-		var lost *kgo.ErrDataLoss
-		if errors.As(fe.Err, &lost) && lost.ResetTo < lost.ConsumedTo {
-			s.rewind(tp{fe.Topic, fe.Partition}, lost.ResetTo, lost.ResetToEpoch)
-		}
 		if fe.Partition < 0 && unknownTopic(fe.Err) {
 			continue // from reading the topic's metadata: see [source.checkTopic]
 		}
@@ -928,11 +957,53 @@ func (s *source) fetchErr(fetches kgo.Fetches) (failed bool, err error) {
 	return failed, nil
 }
 
-// rewind re-bases a partition the client has moved back to off, below the
-// offset it had consumed to, because the log lost records under it: the topic
-// was recreated without topic IDs to tell, or the log was truncated.
+// logsLost begins again each partition whose log a poll reports to have lost
+// records under this source ([source.rewind]).
 //
-// Left as it was, the tracker refused every record from off up to its newest
+// It runs before absorb sees any record of the poll: franz-go reports the loss
+// before it fetches from where it went back to, but a poll can carry that fetch
+// and the report together, the report last. It can carry two reports of one
+// partition as well, and the client is where the last one says.
+//
+// Where the partition is to go on from below that, the client is sent back, and
+// the poll's records of the partition are dropped, because they come again behind
+// the ones between. franz-go asks for SetOffsets to be called between a poll and
+// its AllowRebalance, while no partition can be revoked. It takes the consumer's
+// own locks, so s.mu must not be held ([source.flushPauses]).
+func (s *source) logsLost(fetches kgo.Fetches) {
+	again := map[int32]kgo.EpochOffset{}
+	for _, fe := range fetches.Errors() {
+		lost, ok := errors.AsType[*kgo.ErrDataLoss](fe.Err)
+		if !ok || lost.ResetTo >= lost.ConsumedTo {
+			continue
+		}
+		to := kgo.EpochOffset{Epoch: lost.ResetToEpoch, Offset: lost.ResetTo}
+		delete(again, fe.Partition)
+		if from := s.rewind(tp{fe.Topic, fe.Partition}, to); from != to {
+			again[fe.Partition] = from
+		}
+	}
+	if len(again) == 0 {
+		return
+	}
+	for i := range fetches {
+		for _, t := range fetches[i].Topics {
+			for j := range t.Partitions {
+				if _, dropped := again[t.Partitions[j].Partition]; dropped {
+					t.Partitions[j].Records = nil
+				}
+			}
+		}
+	}
+	s.cl.SetOffsets(map[string]map[int32]kgo.EpochOffset{s.topic: again})
+}
+
+// rewind re-bases a partition that the client has moved back to the offset to,
+// below the one it had consumed to, because the log lost records under it: the
+// topic was made again without topic IDs to tell, or the log was cut. It returns
+// where the partition goes on from.
+//
+// Left as it was, the tracker refused every record from there up to its newest
 // offset as out of order, and the record was dropped unseen. The reset also
 // bumps the tracker's generation: a delivery handed out before the loss
 // carries an offset the log may since have given to another record, and
@@ -941,29 +1012,56 @@ func (s *source) fetchErr(fetches kgo.Fetches) (failed bool, err error) {
 // records the source kept back and the redeliveries a nack held are from
 // before the loss too, and are discarded. The leader epoch the next commit
 // carries is the one the client reset to, because a recreated log numbers its
-// epochs again from the start. A start still owed was an offset of the log as
-// it was before, and is the one the client reset to from now on.
-func (s *source) rewind(key tp, off int64, epoch int32) {
+// epochs again from the start.
+//
+// At or below the watermark, that offset is owed to the group as a start is
+// ([source.oweLocked]). A deleted topic takes the group's positions with it, and a
+// position left over from the log as it was says nothing of this one. The group
+// had no position until something from there on was settled, so a rebalance before
+// that skipped the records nobody had settled: the partition's next owner started
+// it at the end of the log.
+//
+// Above the watermark, the log holds records between the two, and nobody has
+// settled the first of them. The partition goes on from the watermark then, and
+// that is owed in the same way: a topic made again under another leader comes here
+// like a log that was cut, and has taken the group's position with it. Going on
+// from above skipped the records between: at once when that offset was committed,
+// and otherwise when the first record from there was settled.
+//
+// franz-go keeps a report for the next poll. By then the partition may have gone
+// to another consumer, or have come back from one, and a report from before that
+// says nothing of it as it is now: a commit for it moved the position that the
+// partition's owner had left. This source has had no record of such a partition
+// since, and its first one says where it goes on ([source.ensurePartLocked]).
+func (s *source) rewind(key tp, to kgo.EpochOffset) kgo.EpochOffset {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.rewinds++
-	if _, owing := s.owed[key.partition]; owing {
-		s.startAt[key.partition] = kgo.EpochOffset{Epoch: epoch, Offset: off}
-		s.owed[key.partition] = s.startAt[key.partition]
-	}
 	p := s.parts[key]
-	if p == nil {
-		return
+	if p == nil || p.stale {
+		return to
 	}
-	p.tr.Reset(off)
+	from := kgo.EpochOffset{Epoch: to.Epoch, Offset: min(to.Offset, p.tr.Watermark())}
+	s.oweLocked(key.partition, from)
+	p.committed, p.dirty = from.Offset, false
+	s.began[key.partition] = from.Offset
+	p.tr.Reset(from.Offset)
 	p.backlog, p.held = nil, nil
 	p.inflight = 0
-	p.committed, p.dirty = off, false
-	p.epoch = epoch
+	p.epoch = to.Epoch
 	clear(p.firstAt)
 	// A partition paused for a full window is fetched by nothing until it is
 	// resumed, and the window it was paused for is gone.
 	s.maybeResumeLocked(p)
+	return from
+}
+
+// oweLocked owes the group at as the position of a partition whose log begins
+// there for this source, in place of any start owed before, with s.mu held. It is
+// committed before a record from there is handed out.
+func (s *source) oweLocked(partition int32, at kgo.EpochOffset) {
+	s.rewinds++
+	s.startAt[partition], s.owed[partition] = at, at
+	s.shown.Store(true)
 }
 
 // absorb turns polled records into deliveries, tracking each offset as it
@@ -1243,12 +1341,14 @@ func (s *source) ensurePartLocked(key tp, recs []*kgo.Record) (*partState, error
 		return p, nil
 	}
 	first := recs[0].Offset
-	if at, owing := s.owed[key.partition]; owing && at.Offset < 0 {
-		// Nobody could read where the partition starts, and franz-go has
-		// started it here.
-		s.startAt[key.partition] = kgo.EpochOffset{Epoch: recs[0].LeaderEpoch, Offset: first}
-		s.owed[key.partition] = s.startAt[key.partition]
-		s.shown.Store(true)
+	at, owing := s.owed[key.partition]
+	began, unread := s.began[key.partition]
+	lost := unread && first < began
+	delete(s.began, key.partition)
+	if lost || (owing && at.Offset < 0) {
+		// Nobody could read where the partition starts, or its log ended below
+		// that, and franz-go has started it here.
+		s.oweLocked(key.partition, kgo.EpochOffset{Epoch: recs[0].LeaderEpoch, Offset: first})
 	}
 	if p == nil {
 		tr, err := offset.New(s.b.cfg.Tracker, s.trackerBase(first))
@@ -1266,8 +1366,9 @@ func (s *source) ensurePartLocked(key tp, recs []*kgo.Record) (*partState, error
 		s.order = append(s.order, p)
 		return p, nil
 	}
-	if p.stale {
-		// The partition has come back. Re-basing at the offset the broker
+	if p.stale || lost {
+		// The partition has come back, or its log has lost records twice with
+		// nothing received in between. Re-basing at the offset the broker
 		// is delivering from bumps the tracker's generation, so every
 		// handle from the previous assignment is stale for good — which
 		// is why this state is kept for the life of the source rather
@@ -1674,6 +1775,7 @@ func (s *source) commit(ctx context.Context, offsets map[string]map[int32]kgo.Ep
 	if s.rewinds == rewinds {
 		for partition, at := range pending {
 			delete(s.owed, partition)
+			s.startAt[partition] = logStart
 			if p := s.parts[tp{s.topic, partition}]; p != nil && at.Offset > p.committed {
 				p.committed = at.Offset
 				p.dirty = p.tr.Watermark() > at.Offset

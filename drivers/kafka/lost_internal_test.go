@@ -31,7 +31,7 @@ func lostFixture(t *testing.T, revokeWait time.Duration) (*source, *partState) {
 	p := &partState{tp: key, tr: tr, inflight: 1, committed: 9, dirty: true, firstAt: map[int64]time.Time{}}
 	b := &Backend{cfg: Config{RevokeWait: revokeWait}, errs: newErrorMapper()}
 	b.health = driverkit.NewHealth(b.onHealth)
-	s := &source{b: b, topic: "t", parts: map[tp]*partState{key: p}, order: []*partState{p}}
+	s := &source{b: b, topic: "t", parts: map[tp]*partState{key: p}, order: []*partState{p}, startAt: map[int32]kgo.EpochOffset{}}
 	s.released = make(chan struct{}, 1)
 	return s, p
 }

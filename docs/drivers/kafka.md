@@ -998,9 +998,67 @@ resumes at the log's earliest offset, as the kafka-go driver does, and no
 longer at the start position. That delivers again every record the partition
 still holds, those consumed before the loss among them, which on a topic with
 long retention is a great many: it is the price of never skipping a record.
-The driver then re-bases the partition the way a new assignment does. The records from the reset point on are delivered, and
-a delivery handed out before the loss reports `ErrLeaseLost` when it is
-settled, because its offset may now name a different record.
+The driver then re-bases the partition the way a new assignment does. Where it
+goes on depends on the group's position, the offset below which you have settled
+every record:
+
+- **The position is at or above the offset franz-go went back to.** The records
+  from that offset on are delivered, and it is committed as the group's position
+  first. A topic that is deleted takes the group's positions with it, and nothing
+  used to give the group one in the new log before a record of it was settled, so
+  a rebalance in between could skip the records nobody had settled yet.
+- **The position is below that offset.** The log still holds a record you have yet
+  to settle, or a new one in its place. The position is committed again first,
+  because a topic that was made again has lost it, and the partition is read again
+  from there. Every record from the position on comes again, those you settled out
+  of order among them, and one that a nack held back comes without the rest of its
+  delay. The consumer used to go on from the offset franz-go went back to, and the
+  first record settled there moved the position past the ones it had not settled,
+  so they were never delivered again.
+
+Either way, the first record after the loss waits for that commit. When the group
+coordinator does not answer, that takes up to `Config.RequestTimeout` (30 s by
+default), or until the deadline of your `Receive` where that is later. A delivery
+handed out before the loss reports `ErrLeaseLost` when it is settled, because its
+offset may now name a different record, and it moves no position.
+
+A rebalance can also come before any consumer has seen the new log. The partition
+is then assigned without the position the group had on it. A consumer that knew
+of that position, from its open, an assignment or a commit of its own, starts at
+the beginning of the log, whatever start position it was opened with. It used to
+start at its own start position, by default the end of the log, and skipped the
+records below. The same holds for a topic that is made again after a consumer has
+opened and before the group first assigns it a partition. With topic IDs, though,
+a client that had learnt of the old topic by then receives nothing of the new one,
+as with any topic made again under an open consumer.
+
+A group that loses its positions while its topic stays looks the same to such a
+consumer, which then reads the whole log again. Kafka deletes or expires a
+group's positions on a topic only while no consumer of the topic is connected,
+so that takes a consumer that was cut off for longer than its session and came
+back. A broker older than Kafka 2.1 also expires a connected group's position on
+a partition it has committed nothing on for `offsets.retention.minutes`.
+
+Records of a topic made again without topic IDs are still lost in four cases:
+
+- **Another broker leads the new log than led the old one.** Kafka chooses the
+  leaders of a new topic afresh, so this is common on a cluster of several brokers.
+  Reading goes on from where the new log ends at the consumer's next fetch, or from
+  the group's position where that is lower, and the records below it are not
+  delivered.
+- **The new log has grown past the offset the consumer had read to.** Its next
+  fetch goes on from there, and the records below it are not delivered. Nothing
+  tells the new log from the old one then.
+- **The new log has had a second leader by the consumer's next fetch.** The leader
+  epochs can then say that the old log was cut where that leader's records begin.
+  Reading goes on from there, or from the group's position where that is lower, and
+  the records below it are not delivered.
+- **The partition goes to a consumer that knew of no position.** It opened before
+  the group had one, or after the topic was made again and before the group had a
+  position in the new log. It starts where it was asked to: with `StartLatest`,
+  where the log ended when it opened.
+
+Close a topic's consumers before you delete it and make it again.
 
 `Attempt` is 1 on a first delivery, rises on an in-place retry, and comes from
 the `iqmq-attempts` header on a retry topic. A record redelivered because its

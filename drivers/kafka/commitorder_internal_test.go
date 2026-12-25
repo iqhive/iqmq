@@ -120,7 +120,7 @@ func startFixture(t *testing.T, group string, at int64) (*source, *kfake.Cluster
 		b: b, cl: cl, ctx: t.Context(), topic: topic, group: group, parts: map[tp]*partState{},
 		released: make(chan struct{}, 1), ready: make(chan struct{}),
 		held: 1, startAt: map[int32]kgo.EpochOffset{0: start}, owed: map[int32]kgo.EpochOffset{0: start},
-		unplaced: map[int32]bool{},
+		began: map[int32]int64{0: at}, unplaced: map[int32]bool{},
 	}
 	close(s.ready)
 	return s, c
@@ -240,32 +240,64 @@ func TestAStartReadBeforeALossIsNotSent(t *testing.T) {
 // the old one that was on its way lands all the same, and must not be taken
 // for the new one's: the group would keep a position the consumer no longer
 // starts at, above records it has not received.
+//
+// The source hears of the loss from franz-go's report when it has had records of
+// the partition, and otherwise from the first one, which comes from below.
 func TestAStartOwedMovesWithItsLog(t *testing.T) {
 	const group = "g-start-rewound"
-	s, c := startFixture(t, group, 7)
-	reached, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	c.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
-		once.Do(func() { close(reached) })
-		c.SleepControl(func() { <-release })
-		return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers
-	})
-	done := make(chan error, 1)
-	go func() { done <- s.commitNow(t.Context()) }()
-	<-reached
-	s.rewind(tp{s.topic, 0}, 2, -1)
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatalf("the commit of the old start: %v", err)
+	receive := func(t *testing.T, s *source, off int64) {
+		t.Helper()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if _, err := s.ensurePartLocked(tp{s.topic, 0}, []*kgo.Record{{Topic: s.topic, Offset: off}}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := committedOffset(t, c, group, s.topic); got != 7 {
-		t.Fatalf("the commit that was on its way landed at %d, want 7", got)
-	}
-	if err := s.commitNow(t.Context()); err != nil {
-		t.Fatalf("the next commit: %v", err)
-	}
-	if got := committedOffset(t, c, group, s.topic); got != 2 {
-		t.Errorf("the group's position after the next commit = %d, want the start the log was moved back to, 2", got)
+	for _, tc := range []struct {
+		name string
+		// before and after are what the source hears of the partition before the
+		// loss and of it.
+		before, after func(t *testing.T, s *source)
+	}{
+		{
+			name:   "it had received records",
+			before: func(t *testing.T, s *source) { t.Helper(); receive(t, s, 7) },
+			after:  func(_ *testing.T, s *source) { s.rewind(tp{s.topic, 0}, kgo.EpochOffset{Epoch: -1, Offset: 2}) },
+		},
+		{
+			name:   "it had received none",
+			before: func(*testing.T, *source) {},
+			after:  func(t *testing.T, s *source) { t.Helper(); receive(t, s, 2) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, c := startFixture(t, group, 7)
+			tc.before(t, s)
+			reached, release := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			c.ControlKey(int16(kmsg.OffsetCommit), func(kmsg.Request) (kmsg.Response, error, bool) {
+				once.Do(func() { close(reached) })
+				c.SleepControl(func() { <-release })
+				return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers
+			})
+			done := make(chan error, 1)
+			go func() { done <- s.commitNow(t.Context()) }()
+			<-reached
+			tc.after(t, s)
+			close(release)
+			if err := <-done; err != nil {
+				t.Fatalf("the commit of the old start: %v", err)
+			}
+			if got := committedOffset(t, c, group, s.topic); got != 7 {
+				t.Fatalf("the commit that was on its way landed at %d, want 7", got)
+			}
+			if err := s.commitNow(t.Context()); err != nil {
+				t.Fatalf("the next commit: %v", err)
+			}
+			if got := committedOffset(t, c, group, s.topic); got != 2 {
+				t.Errorf("the group's position after the next commit = %d, want the start the log was moved back to, 2", got)
+			}
+		})
 	}
 }
 

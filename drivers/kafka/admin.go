@@ -229,7 +229,7 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 			start, err = a.b.ensureGroupPosition(rctx, name, spec.Name, mq.StartLatest())
 		}
 		if errors.Is(start.refused, kerr.UnknownMemberID) {
-			switch exists := start.positioned; {
+			switch exists := len(start.positions) > 0; {
 			case foreign:
 				start.refused = fmt.Errorf("%w: %w", errOtherGroup, start.refused)
 			case exists && consumed:
@@ -581,8 +581,9 @@ type groupStart struct {
 	// held is how many partitions the topic had, and -1 when the broker did
 	// not say.
 	held int32
-	// positioned is whether the group has a position on one of them already.
-	positioned bool
+	// positions are the partitions the group has a position on: those it was
+	// found to have, and those whose start was committed.
+	positions []int32
 	// offsets is the position resolved for each partition the group was not
 	// found to have one on, whether or not it has been committed.
 	offsets []kadm.Offset
@@ -706,7 +707,7 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, topic, group string, 
 		case has && o.Err != nil:
 			found.unread = cmp.Or(found.unread, o.Err)
 		case has && o.At >= 0:
-			found.positioned = true
+			found.positions = append(found.positions, p)
 			continue
 		case answered:
 			none[p] = true
@@ -728,7 +729,7 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, topic, group string, 
 		if len(commits) == 0 {
 			return
 		}
-		_, err := b.retryCoordinator(ctx, func() (kadm.OffsetResponses, error) {
+		saved, err := b.retryCoordinator(ctx, func() (kadm.OffsetResponses, error) {
 			resp, err := b.adm.CommitOffsets(ctx, group, commits)
 			if err == nil {
 				err = resp.Error()
@@ -736,6 +737,11 @@ func (b *Backend) ensureGroupPosition(ctx context.Context, topic, group string, 
 			return resp, err
 		})
 		found.refused = cmp.Or(found.refused, err)
+		saved.Each(func(o kadm.OffsetResponse) {
+			if o.Err == nil {
+				found.positions = append(found.positions, o.Partition)
+			}
+		})
 	}
 	save(known)
 	found.unresolved = b.startOffsets(ctx, topic, left, start, save)
