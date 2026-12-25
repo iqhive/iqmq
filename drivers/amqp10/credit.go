@@ -51,6 +51,14 @@ import (
 // release or a close moves one out of held and frees room; and a top-up issues
 // whatever the invariant allows.
 //
+// A delivery that waits beside the window ([Source.aside]) has moved out of held.
+// When it goes back it brings one credit ([creditWindow.renew]), or shares one with
+// others whose moves failed ([creditWindow.owe]), which can take the sum past max.
+// While it is, each delivery that a caller gives back still brings one
+// ([creditWindow.gaveBack]), which leaves the sum as it was. The
+// peer's credit and everything the source has not settled are together never more
+// than max and the most deliveries that have waited at one time.
+//
 // # Why a Fetch with a full window does not deadlock
 //
 // A Fetch that finds the window full cannot produce a delivery: the peer has no
@@ -74,6 +82,10 @@ type creditWindow struct {
 	issued  int
 	held    int
 	unknown int
+	// owed is the least that the next top-up issues: one for each delivery that a
+	// caller has given back since the last ([creditWindow.gaveBack]), and at least
+	// one when a move has failed ([creditWindow.owe]).
+	owed int
 	// epoch counts resets. A delivery records the epoch it was taken in and
 	// its settlement is accounted only against that epoch: a settlement in
 	// flight when the link died finishes after the reset, and counting it
@@ -85,6 +97,9 @@ type creditWindow struct {
 	// reason, and a top-up or a take for an older epoch counts nothing: the
 	// link it names has gone, and so has everything it was owed or held.
 	epoch uint64
+	// sessionWaits is how many deliveries taken in this epoch wait for a
+	// session ([Source.awaitSession]), for [Backend.Health].
+	sessionWaits int
 	// room is signalled, non-blockingly, whenever a slot frees. It is
 	// buffered so that a settlement never waits for a fetch to be listening.
 	room   chan struct{}
@@ -110,9 +125,9 @@ func (w *creditWindow) current() uint64 {
 	return w.epoch
 }
 
-// topUp issues whatever credit the invariant allows, on the receiver given,
-// and reports whether epoch, the one [Source.receiver] handed rcv out in, is
-// still the window's.
+// topUp issues whatever credit the invariant allows, and no less than what is owed, on
+// the receiver given. It reports whether epoch, the one [Source.receiver] handed rcv
+// out in, is still the window's.
 //
 // When it is not, the top-up books and issues nothing. A settlement that hears
 // of a detach does not wait for a fetch, so it can drop the link and reset the
@@ -138,7 +153,8 @@ func (w *creditWindow) topUp(rcv client.Receiver, epoch uint64) (bool, error) {
 		w.mu.Unlock()
 		return false, nil
 	}
-	want := w.max - w.issued - w.held
+	want := max(w.max-w.issued-w.held, w.owed)
+	w.owed = 0
 	if want <= 0 {
 		w.mu.Unlock()
 		return true, nil
@@ -195,13 +211,36 @@ func (w *creditWindow) took(epoch uint64) bool {
 // freed records that a delivery left this source's hands: a terminal
 // settlement, an explicit release, or a close. A delivery taken before the
 // last reset was already forgotten by it, so it frees nothing.
-func (w *creditWindow) freed(epoch uint64) {
+func (w *creditWindow) freed(epoch uint64) { w.free(epoch, 0) }
+
+// gaveBack is freed for a delivery that a caller has given back. The next top-up
+// issues a credit for it even while a wait ([creditWindow.renew]) has the window
+// past the prefetch, because RabbitMQ 4.3 may wait for one ([Source.gaveBack]). The
+// sum is then what it was before.
+func (w *creditWindow) gaveBack(epoch uint64) { w.free(epoch, 1) }
+
+// free is both, with the credit that the next top-up owes for the delivery.
+func (w *creditWindow) free(epoch uint64, owes int) {
 	w.mu.Lock()
 	if w.held > 0 && epoch == w.epoch {
 		w.held--
+		w.owed += owes
 	}
 	w.mu.Unlock()
 	w.signal()
+}
+
+// owe has the next top-up issue a credit even when the window has no room, for an
+// undecodable delivery whose move failed ([Source.settleMoved]). One does for any
+// number of them, because RabbitMQ 4.3 goes on with the credit it has once it gets
+// more. A credit for each would come while a caller works on a message, and bring
+// others that wait behind that work.
+func (w *creditWindow) owe(epoch uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if epoch == w.epoch {
+		w.owed = max(w.owed, 1)
+	}
 }
 
 // stuck records a delivery whose settlement outcome is unknown.
@@ -218,6 +257,45 @@ func (w *creditWindow) stuck(epoch uint64) {
 	if epoch == w.epoch {
 		w.unknown++
 	}
+}
+
+// renew issues one credit more, for an undecodable delivery that waited beside the
+// window and has gone back to its queue ([Source.waited]). It takes the window past
+// the prefetch by no more than the deliveries that waited at one time, and until that
+// credit has been spent a top-up issues only what it owes.
+func (w *creditWindow) renew(rcv client.Receiver, epoch uint64) {
+	w.mu.Lock()
+	ok := !w.closed && epoch == w.epoch
+	if ok {
+		w.issued++
+	}
+	w.mu.Unlock()
+	if !ok || rcv.IssueCredit(1) == nil {
+		return
+	}
+	w.mu.Lock()
+	if epoch == w.epoch {
+		w.issued--
+	}
+	w.mu.Unlock()
+}
+
+// awaitsSession records that n more deliveries wait for a session, or -n fewer.
+// One taken before the last reset waits for nothing any more: the node has it
+// back.
+func (w *creditWindow) awaitsSession(epoch uint64, n int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if epoch == w.epoch {
+		w.sessionWaits += n
+	}
+}
+
+// sessionAwaited reports whether a delivery waits for a session.
+func (w *creditWindow) sessionAwaited() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sessionWaits > 0
 }
 
 // signal wakes a parked fetch, without ever blocking a settlement.
@@ -291,7 +369,7 @@ func (w *creditWindow) waitForRoom(ctx context.Context, closing <-chan struct{})
 // redelivery.
 func (w *creditWindow) reset() {
 	w.mu.Lock()
-	w.issued, w.held, w.unknown = 0, 0, 0
+	w.issued, w.held, w.unknown, w.owed, w.sessionWaits = 0, 0, 0, 0, 0
 	w.epoch++
 	w.mu.Unlock()
 	w.signal()

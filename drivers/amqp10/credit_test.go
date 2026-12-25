@@ -305,25 +305,172 @@ func TestAGiveBackIssuesItsCreditToAWaitingFetch(t *testing.T) {
 // the driver gives back itself, because it could neither be decoded nor be moved to
 // the back of its queue. It may have lain in the prefetch for longer than the
 // broker's timeout.
+//
+// One that has been moved before waits beside the window first, where its slot has
+// its credit already. It brings one more once it has gone back, unless the broker
+// has no such timeout. One that does not go back, because it was moved or refused
+// for good, brings none.
 func TestAFailedMoveIssuesItsCreditToAWaitingFetch(t *testing.T) {
+	full := &amqp.StateRejected{}
+	forbidden := &amqp.StateRejected{Error: &amqp.Error{Condition: amqp.ErrCondUnauthorizedAccess}}
+	for _, tc := range []struct {
+		name   string
+		answer amqp.DeliveryState // to the copy
+		moves  any
+		past   bool // another one has gone back after a wait, with a credit of its own
+		lease  time.Duration
+		at     uint32 // the peer's credit when the delivery is settled
+		credit uint32 // and after it
+	}{
+		{"in its slot", full, nil, false, time.Minute, 1, 2},
+		{"in its slot with the window past the prefetch", full, nil, true, time.Minute, 2, 3},
+		{"after a wait beside the window", full, int64(1), false, time.Minute, 2, 3},
+		{"after a wait on a broker without a lease", full, int64(1), false, 0, 2, 2},
+		{"refused for good after a wait", forbidden, int64(1), false, time.Minute, 2, 2},
+		{"moved after a wait", &amqp.StateAccepted{}, int64(1), false, time.Minute, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := testProfile()
+				p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, tc.lease
+				f := open(t, p, aq.Config{})
+				f.peer.PlanSends(client.SendPlan{State: tc.answer})
+				src := f.source(mq.SourceConfig{Prefetch: 2})
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				go func() { _, _ = src.Fetch(ctx, make([]mq.DriverDelivery, 1)) }()
+				synctest.Wait()
+				rcv := f.receiver(budget)
+				if tc.past {
+					f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+					rcv.Deliver(movedBefore("tag-1", nil))
+					time.Sleep(tc.lease / 2)
+					synctest.Wait()
+					f.peer.AllowAttach("topic::sub")
+				}
+				rcv.Deliver(movedBefore("tag-0", tc.moves))
+				time.Sleep(time.Second)
+				synctest.Wait()
+				want := client.OutcomeModified
+				if _, moved := tc.answer.(*amqp.StateAccepted); moved {
+					want = client.OutcomeAccepted
+				}
+				ds := rcv.Dispositions()
+				if len(ds) == 0 || ds[len(ds)-1].Tag != "tag-0" || ds[len(ds)-1].Disposition.Outcome != want {
+					t.Fatalf("the source settled %+v, want tag-0 last and as %v", ds, want)
+				}
+				if at, got := ds[len(ds)-1].Credit, rcv.Credit(); at != tc.at || got != tc.credit {
+					t.Errorf("the peer has %d credit when the delivery is settled and %d after it, want %d and %d", at, got, tc.at, tc.credit)
+				}
+			})
+		})
+	}
+}
+
+// TestFailedMovesOweTheNextFetchOneCredit has two moves fail while the caller works on
+// a message and no fetch waits. A credit for each brought messages that lay behind
+// that work, while another consumer could have had them.
+func TestFailedMovesOweTheNextFetchOneCredit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := testProfile()
+		p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, time.Minute
+		f := open(t, p, aq.Config{})
+		full := client.SendPlan{State: &amqp.StateRejected{}}
+		f.peer.PlanSends(full, full)
+		src := f.source(mq.SourceConfig{Prefetch: 2})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		fetch := func() { _, _ = src.Fetch(ctx, make([]mq.DriverDelivery, 1)) }
+		go fetch()
+		synctest.Wait()
+		rcv := f.receiver(budget)
+		for _, m := range []*amqp.Message{movedBefore("bad-0", int64(1)), movedBefore("bad-1", int64(1)), message("good", "x")} {
+			rcv.Deliver(m)
+			synctest.Wait() // the fetch tops the window up before the next one
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if ds := rcv.Dispositions(); len(ds) != 2 {
+			t.Fatalf("the source settled %+v, want the two that could not be moved", ds)
+		}
+		if got := rcv.Credit(); got != 1 {
+			t.Errorf("the peer has %d credit while no fetch waits, want 1 beside the message in hand", got)
+		}
+		go fetch()
+		synctest.Wait()
+		if got := rcv.Credit(); got != 2 {
+			t.Errorf("the peer has %d credit in the next fetch, want one more for the two of them", got)
+		}
+	})
+}
+
+// TestAFetchThatWaitsForRoomGetsNoCreditForFailedMoves has the next fetch begin while
+// the caller holds all that the prefetch allows. That fetch takes nothing before the
+// caller has settled, so what a credit brought would lie behind the caller's work.
+func TestAFetchThatWaitsForRoomGetsNoCreditForFailedMoves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := testProfile()
+		p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, time.Minute
+		f := open(t, p, aq.Config{})
+		full := client.SendPlan{State: &amqp.StateRejected{}}
+		f.peer.PlanSends(full, full)
+		src := f.source(mq.SourceConfig{Prefetch: 1})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		held := make([]mq.DriverDelivery, 1)
+		go func() { _, _ = src.Fetch(ctx, held) }()
+		synctest.Wait()
+		rcv := f.receiver(budget)
+		for _, m := range []*amqp.Message{movedBefore("bad-0", int64(1)), movedBefore("bad-1", int64(1)), message("good", "x")} {
+			rcv.Deliver(m)
+			synctest.Wait()
+		}
+		go func() { _, _ = src.Fetch(ctx, make([]mq.DriverDelivery, 1)) }()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		if ds := rcv.Dispositions(); len(ds) != 2 {
+			t.Fatalf("the source settled %+v, want the two that could not be moved", ds)
+		}
+		if got := rcv.Credit(); got != 0 {
+			t.Errorf("the peer has %d credit while the caller holds the one message it may, want 0", got)
+		}
+		if err := src.Settler().Ack(ctx, &held[0]); err != nil {
+			t.Fatalf("Ack: %v", err)
+		}
+		synctest.Wait()
+		if got := rcv.Credit(); got != 1 {
+			t.Errorf("the peer has %d credit once the fetch has room, want 1", got)
+		}
+	})
+}
+
+// TestAMoveThatFailsDuringATopUpIssuesItsCredit has a move fail between the credit a
+// fetch books and its wait on the link. No later top-up of that fetch brings what the
+// move is owed, so the fetch has to count as under way before it books.
+func TestAMoveThatFailsDuringATopUpIssuesItsCredit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := testProfile()
 		p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, time.Minute
 		f := open(t, p, aq.Config{})
 		f.peer.PlanSends(client.SendPlan{State: &amqp.StateRejected{}})
-		src := f.source(mq.SourceConfig{Prefetch: 2})
+		src := f.source(mq.SourceConfig{Prefetch: 1})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go func() { _, _ = src.Fetch(ctx, make([]mq.DriverDelivery, 1)) }()
 		synctest.Wait()
 		rcv := f.receiver(budget)
-		rcv.Deliver(movedBefore("tag-0", nil))
+		release := rcv.HoldCredits()
+		defer release()
+		rcv.Deliver(movedBefore("bad", int64(1)))
+		time.Sleep(time.Second)
 		synctest.Wait()
-		if ds := rcv.Dispositions(); len(ds) != 1 || ds[0].Disposition.Outcome != client.OutcomeModified {
-			t.Fatalf("the source settled %+v, want one delivery given back", ds)
+		if ds, got := rcv.Dispositions(), rcv.Credit(); len(ds) != 1 || got != 0 {
+			t.Fatalf("the source settled %+v and the peer has %d credit during the top-up, want the one that could not be moved and 0", ds, got)
 		}
+		release()
+		synctest.Wait()
 		if got := rcv.Credit(); got != 2 {
-			t.Errorf("the peer has %d credit once the delivery has gone back, want the prefetch of 2", got)
+			t.Errorf("the peer has %d credit while the fetch waits, want its own and the failed move's", got)
 		}
 	})
 }

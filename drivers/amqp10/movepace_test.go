@@ -2,9 +2,12 @@ package amqp10_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	amqp "github.com/iqhive/go-amqp"
@@ -198,6 +201,7 @@ func TestADeliveryThatCameBackOftenIsMovedBeforeItsSourceCloses(t *testing.T) {
 			} else {
 				awaitPaused(t, clock, 1)
 			}
+			granted := rcv.Granted()
 			closed := make(chan error, 1)
 			go func() { closed <- src.Close() }()
 			if tc.moved {
@@ -240,6 +244,10 @@ func TestADeliveryThatCameBackOftenIsMovedBeforeItsSourceCloses(t *testing.T) {
 			}
 			if n := f.b.Stats().MovesRepeated; n != 1 {
 				t.Errorf("Stats().MovesRepeated = %d, want 1", n)
+			}
+			// It would get what it releases straight back.
+			if n := rcv.Granted() - granted; n != 0 {
+				t.Errorf("the source issued %d credit while it closed", n)
 			}
 		})
 	}
@@ -311,6 +319,400 @@ func TestOnlySoManyDeliveriesWaitForTheirNextMove(t *testing.T) {
 	rcv.Deliver(message("good-later", "readable"))
 	fetchOne(t, src, budget)
 	awaitPaused(t, clock, 1)
+}
+
+// TestAMoveWaitsForASession has a peer that allows the connection no more
+// sessions, so that no link can be attached for a move to the back.
+//
+// The message is not at fault, and the client has that for as long as its other
+// links are open. A failed move gives the delivery back 20 times, and the next
+// failure drops it on a broker without a route for it: all that took 20 round
+// trips.
+func TestAMoveWaitsForASession(t *testing.T) {
+	const beside = 256
+	for _, tc := range []struct {
+		name                 string
+		prefetch, deliveries int
+	}{
+		{"beside the prefetch", 1, 1},
+		{"in the prefetch when many wait beside it", 2, beside + 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, clock := openPaced(t)
+			src := f.source(mq.SourceConfig{Prefetch: tc.prefetch})
+			go func() {
+				rcv := f.receiver(budget)
+				f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+				for i := range tc.deliveries {
+					rcv.Deliver(movedBefore("bad-"+strconv.Itoa(i), nil))
+				}
+				rcv.Deliver(message("good", "readable"))
+			}()
+			fetching, cancel := context.WithTimeout(t.Context(), budget)
+			defer cancel()
+			fetched := make(chan string, 1)
+			go func() {
+				dst := make([]mq.DriverDelivery, 1)
+				if n, err := src.Fetch(fetching, dst); n != 1 {
+					fetched <- fmt.Sprintf("nothing, %v", err)
+					return
+				}
+				fetched <- string(dst[0].Message.Body)
+			}()
+			for range 25 {
+				awaitPaused(t, clock, tc.deliveries)
+				clock.Advance(5 * time.Second)
+			}
+			awaitPaused(t, clock, tc.deliveries)
+			if tc.deliveries < beside {
+				if got := <-fetched; got != "readable" {
+					t.Fatalf("the fetch handed over %s, want the message behind the waiting one", got)
+				}
+			}
+			rcv := f.receiver(budget)
+			if disps := rcv.Dispositions(); len(disps) != 0 {
+				t.Fatalf("%d deliveries were settled without a move, the first %+v", len(disps), disps[0])
+			}
+			f.peer.AllowAttach("topic::sub")
+			clock.Advance(5 * time.Second)
+			for _, disp := range waitDispositions(t, rcv, tc.deliveries) {
+				if disp.Disposition.Outcome != client.OutcomeAccepted {
+					t.Errorf("a delivery was settled %+v, want accepted once its copy was", disp)
+				}
+			}
+			if moved := movedToTheBack(f); len(moved) != tc.deliveries {
+				t.Errorf("%d copies went to the back, want %d", len(moved), tc.deliveries)
+			}
+			if got := f.b.Stats(); got.MovesAbandoned != 0 || got.MovesRepeated != 0 {
+				t.Errorf("Stats() = %+v, want no move abandoned or repeated", got)
+			}
+		})
+	}
+}
+
+// awaitingSession opens a source with a prefetch of 1 on a peer that allows the
+// connection no more sessions, and returns once a delivery waits for one to be
+// moved to the back. The message behind it has been received and settled.
+func awaitingSession(t *testing.T, lease time.Duration) (*fixture, *testkit.Clock, *aq.Source) {
+	t.Helper()
+	p := testProfile()
+	p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, lease
+	clock := testkit.NewClock(time.Time{})
+	f := openWith(t, p, aq.Config{Clock: clock}, newPeer())
+	src := f.source(mq.SourceConfig{Prefetch: 1})
+	go func() {
+		rcv := f.receiver(budget)
+		f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+		rcv.Deliver(movedBefore("bad", nil), message("good", "readable"))
+	}()
+	d := fetchOne(t, src, budget)
+	if string(d.Message.Body) != "readable" {
+		t.Fatalf("the fetch handed over %q", d.Message.Body)
+	}
+	if err := src.Settler().Ack(context.Background(), &d); err != nil {
+		t.Fatalf("Ack: %v", err)
+	}
+	awaitPaused(t, clock, 1)
+	return f, clock, src
+}
+
+// TestAWaitForASessionEndsAtHalfTheLease: a broker takes a delivery back that is
+// held past its lease, and RabbitMQ 4.3 then sends a quorum queue's consumer
+// nothing more until it has been settled. The wait had no end, so one message
+// stopped a client at its session limit once the consumer timeout had passed.
+func TestAWaitForASessionEndsAtHalfTheLease(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		allow bool
+		want  client.Outcome
+	}{
+		{"without a session", false, client.OutcomeReleased},
+		{"with one just in time", true, client.OutcomeAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, clock, _ := awaitingSession(t, 22*time.Second)
+			rcv := f.receiver(budget)
+			for _, step := range []time.Duration{5 * time.Second, 5 * time.Second, time.Second - 1} {
+				clock.Advance(step)
+				awaitPaused(t, clock, 1)
+			}
+			if disps := rcv.Dispositions(); len(disps) != 1 {
+				t.Fatalf("the source has settled %+v before half the lease, want the good message only", disps)
+			}
+			if tc.allow {
+				f.peer.AllowAttach("topic::sub")
+			}
+			clock.Advance(1)
+			got := waitDispositions(t, rcv, 2)[1]
+			if want := (client.Disposition{Outcome: tc.want}); got.Tag != "bad" || !reflect.DeepEqual(got.Disposition, want) {
+				t.Errorf("%s was settled %+v at half the lease, want bad %+v", got.Tag, got.Disposition, want)
+			}
+			// The broker may have taken it back already, and RabbitMQ 4.3 then sends
+			// this consumer nothing more until new credit follows the release.
+			if !tc.allow {
+				waitFor(t, budget, "one credit more", func() bool { return rcv.Credit() == 1 })
+			}
+			if got := f.b.Stats(); got.MovesAbandoned != 0 {
+				t.Errorf("Stats() = %+v, want no move abandoned", got)
+			}
+		})
+	}
+}
+
+// TestWhatWaitedGoesBackWithOneCreditEach gives back deliveries that waited for a
+// session beside a prefetch of 2, twice three of them and each with one credit more
+// for the peer.
+//
+// What the peer may send and what is not settled stay at five together, the
+// prefetch and what waited at one time. The caller gets two messages at a time all
+// the same, and the source issues nothing until it is back at its prefetch.
+func TestWhatWaitedGoesBackWithOneCreditEach(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const prefetch, waiting, good = 2, 3, 10
+		p := testProfile()
+		p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, 8*time.Second
+		f := open(t, p, aq.Config{})
+		src := f.source(mq.SourceConfig{Prefetch: prefetch})
+		fetched := make(chan []mq.DriverDelivery)
+		go func() {
+			defer close(fetched)
+			for {
+				ds := make([]mq.DriverDelivery, good)
+				n, err := src.Fetch(context.Background(), ds)
+				if err != nil {
+					return
+				}
+				fetched <- ds[:n]
+			}
+		}()
+		defer func() {
+			_ = src.Close()
+			<-fetched
+		}()
+		rcv := f.receiver(budget)
+		f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+		sent := 0
+		within := func(want int, when string) {
+			t.Helper()
+			synctest.Wait()
+			unsettled := sent - rcv.Queued() - len(rcv.Dispositions())
+			if got := int(rcv.Credit()) + unsettled; got > want {
+				t.Errorf("%s the peer has %d credit beside %d unsettled messages, want %d together at most",
+					when, rcv.Credit(), unsettled, want)
+			}
+		}
+		for range 2 {
+			for range waiting {
+				rcv.Deliver(movedBefore("bad-"+strconv.Itoa(sent), nil))
+				sent++
+			}
+			within(prefetch+waiting, "while three messages wait")
+			before := rcv.Credit()
+			time.Sleep(4 * time.Second)
+			within(prefetch+waiting, "once they have gone back")
+			if got := rcv.Credit(); got != before+waiting {
+				t.Fatalf("the peer has %d credit once they have gone back, want one more for each than its %d", got, before)
+			}
+		}
+		for i := range good {
+			rcv.Deliver(message("good-"+strconv.Itoa(i), "readable"))
+			sent++
+		}
+		for n := 0; n < good; {
+			within(prefetch+waiting, "with "+strconv.Itoa(n)+" good messages settled")
+			ds := <-fetched
+			if len(ds) > prefetch {
+				t.Fatalf("a fetch handed over %d messages with a prefetch of %d", len(ds), prefetch)
+			}
+			for i := range ds {
+				if err := src.Settler().Ack(t.Context(), &ds[i]); err != nil {
+					t.Fatalf("Ack: %v", err)
+				}
+			}
+			n += len(ds)
+		}
+		within(prefetch, "at the end")
+	})
+}
+
+// TestANackBringsItsCreditAfterAWaitHasGoneBack gives a message back while the
+// window is one past its prefetch, because a message that waited for a session has
+// gone back with a credit of its own.
+//
+// The Nack brought no credit then. After the consumer timeout of RabbitMQ 4.3 the
+// fetch that waited received nothing more.
+func TestANackBringsItsCreditAfterAWaitHasGoneBack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := testProfile()
+		p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, 8*time.Second
+		f := open(t, p, aq.Config{})
+		src := f.source(mq.SourceConfig{Prefetch: 2})
+		rcv, d := deliverAndFetch(t, f, src, "held", "x")
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { _, _ = src.Fetch(ctx, make([]mq.DriverDelivery, 1)) }()
+		synctest.Wait()
+		f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+		rcv.Deliver(movedBefore("bad", nil))
+		synctest.Wait()
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		before := rcv.Credit()
+		if before != 2 {
+			t.Fatalf("the peer has %d credit once the message that waited has gone back, want 2 beside the one held", before)
+		}
+		if err := src.Settler().Nack(t.Context(), &d, mq.NackOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if got := rcv.Credit(); got != before+1 {
+			t.Errorf("the peer has %d credit after the Nack, want one more than %d", got, before)
+		}
+	})
+}
+
+// TestAGiveBackOnALinkThatWentLeavesTheNextOneItsCredit has the link go while the
+// last try to move a waiting delivery is under way. The credit that comes with the
+// give-back is for that link. Counted for the next one, it would never be spent,
+// and with a prefetch of 1 no message would arrive there.
+func TestAGiveBackOnALinkThatWentLeavesTheNextOneItsCredit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := testProfile()
+		p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, 8*time.Second
+		f := open(t, p, aq.Config{})
+		src := f.source(mq.SourceConfig{Prefetch: 1})
+		fetched := make(chan error, 1)
+		go func() {
+			_, err := src.Fetch(context.Background(), make([]mq.DriverDelivery, 1))
+			fetched <- err
+		}()
+		rcv := f.receiver(budget)
+		f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+		rcv.Deliver(movedBefore("bad", nil))
+		synctest.Wait()
+		letGo := f.peer.HoldSessions()
+		defer letGo()
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		if n := f.peer.LastConn().ParkedSessions(); n != 1 {
+			t.Fatalf("%d sessions wait for the peer at half the lease, want the move's", n)
+		}
+		rcv.Detach(&amqp.LinkError{RemoteErr: &amqp.Error{Condition: amqp.ErrCondDetachForced}})
+		if err := <-fetched; err == nil {
+			t.Fatal("a fetch on a detached link has no error")
+		}
+		letGo()
+		synctest.Wait()
+		if stats := src.CreditStats(); stats.Issued != 0 || stats.Held != 0 {
+			t.Errorf("the window of the next link is %+v before there is one", stats)
+		}
+		f.peer.AllowAttach("topic::sub")
+		go func() { f.receiverExcept([]*client.FakeReceiver{rcv}, budget).Deliver(message("good", "readable")) }()
+		fetchOne(t, src, budget)
+	})
+}
+
+// TestACloseGivesBackADeliveryThatFindsNoSession closes a source while the peer is
+// slow to refuse a session for the delivery's move. The delivery was left to the
+// detach, which RabbitMQ counts as a failed attempt on a classic queue.
+func TestACloseGivesBackADeliveryThatFindsNoSession(t *testing.T) {
+	f, _ := openPaced(t)
+	src := f.source(mq.SourceConfig{Prefetch: 2})
+	rcv, _ := deliverAndFetch(t, f, src, "good", "readable")
+	letGo := f.peer.HoldSessions()
+	defer letGo()
+	fetching, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { _, _ = src.Fetch(fetching, make([]mq.DriverDelivery, 1)) }()
+	rcv.Deliver(movedBefore("bad", nil))
+	conn := f.peer.LastConn()
+	waitFor(t, budget, "the session of the move's link", func() bool { return conn.ParkedSessions() == 1 })
+	closed := make(chan error, 1)
+	go func() { closed <- src.Close() }()
+	waitFor(t, budget, "the source to close", func() bool {
+		_, err := src.Fetch(t.Context(), make([]mq.DriverDelivery, 1))
+		return errors.Is(err, mq.ErrClosed)
+	})
+	f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+	letGo()
+	if err := <-closed; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	var got []client.Disposition
+	for _, d := range rcv.Dispositions() {
+		if d.Tag == "bad" {
+			got = append(got, d.Disposition)
+		}
+	}
+	if len(got) != 1 || got[0].Outcome != client.OutcomeReleased {
+		t.Errorf("the delivery was settled %+v by the close, want released once", got)
+	}
+}
+
+// TestHealthSaysThatAMessageWaitsForASession: the connection is up and no call
+// has failed, so nothing said why the message was not moved. Health says so while
+// it waits and no longer, and says it of a message on the next link too.
+func TestHealthSaysThatAMessageWaitsForASession(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		end      func(t *testing.T, f *fixture, clock *testkit.Clock, src *aq.Source)
+		nextLink bool
+	}{
+		{"until there is one", func(_ *testing.T, f *fixture, clock *testkit.Clock, _ *aq.Source) {
+			f.peer.AllowAttach("topic::sub")
+			clock.Advance(5 * time.Second)
+		}, false},
+		{"until the source closes", func(t *testing.T, _ *fixture, _ *testkit.Clock, src *aq.Source) {
+			if err := src.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}, false},
+		{"until the link goes", func(_ *testing.T, f *fixture, _ *testkit.Clock, _ *aq.Source) {
+			f.receiver(budget).Detach(nil)
+		}, true},
+		{"until the connection goes", func(_ *testing.T, f *fixture, _ *testkit.Clock, _ *aq.Source) {
+			f.peer.LastConn().Kill(nil)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, clock, src := awaitingSession(t, 0)
+			fetching, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() {
+				for fetching.Err() == nil {
+					_, _ = src.Fetch(fetching, make([]mq.DriverDelivery, 1))
+				}
+			}()
+			waiting := func() {
+				t.Helper()
+				awaitPaused(t, clock, 1)
+				if h := f.b.Health(); h.State != mq.HealthDegraded || mq.CodeOf(h.Err) != mq.CodeResourceExhausted {
+					t.Fatalf("Health() = %+v while a message waits for a session, want Degraded and %v", h, mq.CodeResourceExhausted)
+				}
+			}
+			for range 3 {
+				waiting()
+				clock.Advance(5 * time.Second)
+			}
+			waiting()
+			first := f.receiver(budget)
+			tc.end(t, f, clock, src)
+			waitFor(t, budget, "a healthy client", func() bool { return f.b.Health() == mq.HealthSnapshot{State: mq.HealthReady} })
+			if !tc.nextLink {
+				return
+			}
+			// The wait on the first link comes to its end only now.
+			clock.Advance(5 * time.Second)
+			f.peer.AllowAttach("topic::sub")
+			next := f.receiverExcept([]*client.FakeReceiver{first}, budget)
+			f.peer.RefuseAttach("topic::sub", &amqp.Error{Condition: amqp.ErrCondResourceLimitExceeded})
+			next.Deliver(movedBefore("next", nil))
+			for range 20 {
+				waiting()
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}
 }
 
 // TestTheCountOfMovesStaysOutOfHandlersAndCopies: a message that one consumer

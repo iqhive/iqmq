@@ -277,6 +277,22 @@ broker can read the same outcome differently, and RabbitMQ 4 reads
   v1.1.6 there was no wait, and such a message went round an otherwise empty
   queue at the broker's speed.
 
+  A delivery that cannot be moved waits as well, and its move does not count as a
+  failed one. Some find no session left on the connection. The source tries their
+  move again every 5 seconds, and `Health` is Degraded with `ResourceExhausted`
+  meanwhile, so a readiness probe that asks for `HealthReady` fails until a sink
+  or source has closed. Others have no copy that can be sent: go-amqp decodes
+  text that is not UTF-8 and does not encode it, and a message at the broker's
+  size limit has no room for the count of its moves. Both kinds wait beside the
+  credit window, among the 256. Any more keep their slots in it, and hold up what
+  is behind them. At half of `Profile.DeliveryLease`, and when the source closes,
+  they go back to the broker `released`, their attempt not counted. Past its lease
+  a broker takes a delivery itself, and RabbitMQ 4.3 then sends the consumer
+  nothing more until it is settled and new credit follows. The half counts from the
+  fetch, so a delivery that lay in the prefetch for long can go back that late. The
+  source issues one credit with each it gives back while it is open, and holds no
+  more than its prefetch and what waited.
+
   A copy has the sections go-amqp could not decode byte for byte, behind the
   ones it could. Message annotations it could not decode are left out, because
   the count goes there and because a broker can act on them again. The next

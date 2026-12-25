@@ -406,8 +406,9 @@ type Config struct {
 	// one session per link, so it also bounds the sinks and sources one
 	// client may have open; a source may add two links to its own, one for
 	// dead letters and one for moves to the back. The peer has a bound too,
-	// 64 on RabbitMQ by default, and the lower one counts. Zero means
-	// go-amqp's default of 65536.
+	// 64 on RabbitMQ by default, and the lower one counts. A sink or source
+	// over it fails with CodeResourceExhausted until another has closed. Zero
+	// means go-amqp's default of 65536.
 	MaxSessions uint16
 
 	// SenderSettle is how a sending link settles its transfers. The zero

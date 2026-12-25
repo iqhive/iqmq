@@ -294,7 +294,8 @@ type Profile struct {
 	// long as the link lives. A broker may still take one back, as RabbitMQ's
 	// consumer timeout does, and a runner that held a delivery past that
 	// would lose it. The lease cannot be extended, so FeatureExtendLease stays
-	// unsupported; a runner reads it to give a held delivery back in time.
+	// unsupported; a runner reads it to give a held delivery back in time, and
+	// so does the core for one it holds itself ([UndecodableToBack]).
 	DeliveryLease time.Duration
 
 	// AutoCreates reports that the broker creates the address or queue an
@@ -629,8 +630,8 @@ const (
 	// a copy the broker rejects among them, gives the original back `modified`
 	// with `delivery-failed`, so the broker offers it again and the move is
 	// tried again, until the broker has given it back 20 times: the next
-	// failure settles it as UndecodableNotHere does. The copy is a new
-	// message, so a broker's count of delivery attempts starts again with it.
+	// failure settles it as UndecodableNotHere does. The copy is a new message,
+	// so a broker's count of delivery attempts starts again with it.
 	//
 	// The first move of a message is immediate. Before each later one the
 	// delivery waits, for 100 ms at first, then twice as long each time, up to
@@ -639,6 +640,15 @@ const (
 	// meanwhile, with a prefetch of 1 too. At most 256 deliveries of a source
 	// wait at a time, and any more are moved at once, as is one that the broker
 	// has taken back 10 times.
+	//
+	// A delivery that cannot be moved waits as well, and its move does not count
+	// as a failed one. For want of a session on the connection the move is tried
+	// again every 5 seconds, and [Backend.Health] is Degraded meanwhile. No copy
+	// can be sent of a message whose text is not UTF-8, which go-amqp decodes
+	// and does not encode, or of one at the broker's size limit, for which the
+	// count is too much. Both kinds are released at half of
+	// [Profile.DeliveryLease] and when the source closes. Those over the 256
+	// keep their slots in the prefetch.
 	//
 	// The copy has what go-amqp could not decode as it came, with two
 	// exceptions. Annotations are left out, because the count goes there, and a

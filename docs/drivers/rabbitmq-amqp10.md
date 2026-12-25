@@ -359,6 +359,29 @@ second, measured on 4.3.5). A copy the broker accepts starts at a count of 0.
 On a classic queue RabbitMQ 4.0 to 4.2 counts nothing (measured on 4.0.9 and
 4.2.9), so there the move is tried until it succeeds.
 
+**A message that cannot be moved waits in its consumer.** The move needs a
+session for its link, and a client with 64 sinks and sources has none left (see
+[Known gotchas](#known-gotchas)). go-amqp also decodes text that is not UTF-8 and
+does not encode it, so no copy of such a message can be sent. Nor can a copy of
+one at the broker's size limit, 16 MiB by default, because the count of its moves
+makes the copy larger. The consumer holds both kinds as it holds a message before
+its next move, and the messages behind them keep arriving. Past 256 of them a
+message keeps its place in the prefetch and holds the others up.
+
+For want of a session the move is tried again every 5 seconds, and `Health` is
+Degraded with `ResourceExhausted` meanwhile. The consumer gives a message back at
+half of `Config.ConsumerTimeout`, before RabbitMQ 4.3 would take it and send the
+consumer nothing more, and when it closes. The half counts from the end of its
+time in the prefetch, so a message that lay there for over half the timeout goes
+back after RabbitMQ 4.3 has taken it, and the consumer receives nothing in
+between. With a `Prefetch` the consumer works through in half the timeout, that
+does not happen. The consumer asks for one message more with each it gives back,
+and RabbitMQ goes on sending. RabbitMQ 4.0 to 4.2 counts each return towards a
+quorum queue's delivery limit, 20 by default, and drops or dead-letters the
+message past it. Up to v1.1.6 a message without a copy was gone after 21 rounds at
+the broker's speed. With `Config.DeadLetter` nothing is moved, and such messages
+go to the dead-letter exchange with the others.
+
 No disposition does better on RabbitMQ 4 (measured on 4.3.5, classic and
 quorum queues): `modified` with `undeliverable-here` is a rejection, which
 dead-letters the message or, with no dead-letter exchange, drops it, and
@@ -668,9 +691,15 @@ doing it silently.
     1.0 connection 64 sessions (`session_max_per_connection`), where it allows
     an AMQP 0-9-1 one 2,047 channels. Each sink and source takes a session, and
     a source takes another when it first moves an undecodable message to the
-    back of its queue. One too many closes the connection for all of them, and
-    can leave the client hanging for good. Open a second client, or raise the
-    broker's limit.
+    back of its queue. With none left, the next sink or source fails with
+    `ResourceExhausted`, which is retryable, and works once another has closed.
+    The undecodable message waits in its consumer, which tries the move again
+    every 5 seconds and gives the message back at half of
+    `Config.ConsumerTimeout`. `Health` is Degraded while one waits. With no
+    session free nothing can be moved, and RabbitMQ 4.0 to 4.2 still counts each
+    time the message is given back. Open a second client, or raise the broker's
+    limit. Up to v1.1.6 one too many closed the connection for all of them, and
+    could leave the client hanging for good.
 
 The specification marks this profile itself **(verify)** and marks `x-delivery-count →
 Attempt (quorum queues)` **(verify)**. Nothing in this increment ran against a

@@ -882,6 +882,10 @@ type FakeReceiver struct {
 	// [FakeReceiver.HoldDrains].
 	drainHold chan struct{}
 
+	// creditHold parks every IssueCredit while it is non-nil. See
+	// [FakeReceiver.HoldCredits].
+	creditHold chan struct{}
+
 	// wake carries "something changed" to a parked Receive. It is buffered
 	// and written non-blockingly, so a peer that delivers a thousand messages
 	// does not block on a driver that is not fetching.
@@ -1004,6 +1008,11 @@ func (r *FakeReceiver) takeLocked() *amqp.Message {
 // in production succeeds.
 func (r *FakeReceiver) IssueCredit(n uint32) error {
 	r.mu.Lock()
+	if hold := r.creditHold; hold != nil {
+		r.mu.Unlock()
+		<-hold
+		r.mu.Lock()
+	}
 	if r.err != nil {
 		r.mu.Unlock()
 		return nil
@@ -1053,6 +1062,18 @@ func (r *FakeReceiver) HoldDrains() func() {
 	hold := make(chan struct{})
 	r.mu.Lock()
 	r.drainHold = hold
+	r.mu.Unlock()
+	return sync.OnceFunc(func() { close(hold) })
+}
+
+// HoldCredits parks every IssueCredit from now until the returned function is
+// called, and returns that function. Calling it twice is harmless.
+//
+// It puts a top-up in flight while something else happens to the credit window.
+func (r *FakeReceiver) HoldCredits() func() {
+	hold := make(chan struct{})
+	r.mu.Lock()
+	r.creditHold = hold
 	r.mu.Unlock()
 	return sync.OnceFunc(func() { close(hold) })
 }

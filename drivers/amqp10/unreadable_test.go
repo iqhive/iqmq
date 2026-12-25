@@ -352,22 +352,85 @@ func TestAMessageCutShortIsMovedFromTheSectionItIsCutIn(t *testing.T) {
 
 // TestAMessageThatCannotBeEncodedAgainIsNotMoved: go-amqp decodes text that is
 // not UTF-8 and does not encode it, so nothing can be cut out of a message with
-// some in front of its annotations. It goes back to the broker as a failed move
-// does, and no copy goes out with the annotations as they came.
+// some in front of its annotations, and no copy of one can be sent. Nor can one
+// that the count of its moves makes larger than the peer takes.
+//
+// Giving it back as a failed move changes nothing about that, and took 21 round
+// trips to have RabbitMQ drop the message. The source holds it, receives what is
+// behind it, and gives it back uncounted at half its lease or when it closes.
 func TestAMessageThatCannotBeEncodedAgainIsNotMoved(t *testing.T) {
-	f, _ := openPaced(t)
-	src := f.source(mq.SourceConfig{Prefetch: 1})
-	fetching, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() { _, _ = src.Fetch(fetching, make([]mq.DriverDelivery, 1)) }()
-	rcv := f.receiver(budget)
-	rcv.DeliverEncoded("bad", append([]byte("\x00\x53\x71\xc1\x09\x02\xa3\x03x-a\xa1\x01\xff"), unreadableAnnotations...))
-	want := client.Disposition{Outcome: client.OutcomeModified, DeliveryFailed: true}
-	if got := waitDispositions(t, rcv, 1)[0]; !reflect.DeepEqual(got.Disposition, want) {
-		t.Errorf("the delivery was settled %+v, want %+v", got.Disposition, want)
-	}
-	if got := len(movedToTheBack(f)); got != 0 {
-		t.Errorf("%d copies went to the back, want none", got)
+	inProperties := &amqp.Message{ApplicationProperties: map[string]any{"k": "\xff"}, Sequence: [][]any{{int64(1)}}}
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		msg     *amqp.Message
+		refusal error
+	}{
+		{
+			name:    "text in front of annotations it could not decode",
+			payload: append([]byte("\x00\x53\x71\xc1\x09\x02\xa3\x03x-a\xa1\x01\xff"), unreadableAnnotations...),
+		},
+		{name: "text in the properties", msg: inProperties, refusal: errors.New("not a valid UTF-8 string")},
+		{name: "the peer's size limit", msg: movedBefore("", nil), refusal: &amqp.Error{Condition: amqp.ErrCondMessageSizeExceeded}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testProfile()
+			p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, 20*time.Second
+			clock, peer := testkit.NewClock(time.Time{}), newPeer()
+			if tc.refusal != nil {
+				peer.PlanSends(client.SendPlan{Err: tc.refusal}, client.SendPlan{Err: tc.refusal})
+			}
+			f := openWith(t, p, aq.Config{Clock: clock}, peer)
+			src := f.source(mq.SourceConfig{Prefetch: 1})
+			deliver := func(tag string) {
+				rcv := f.receiver(budget)
+				if tc.msg == nil {
+					rcv.DeliverEncoded("bad-"+tag, tc.payload)
+				} else {
+					m := *tc.msg
+					m.DeliveryTag = []byte("bad-" + tag)
+					rcv.Deliver(&m)
+				}
+				rcv.Deliver(message("good-"+tag, "readable"))
+			}
+			want := client.Disposition{Outcome: client.OutcomeReleased}
+			for i, end := range []struct {
+				tag  string
+				give func()
+			}{
+				{"1", func() {
+					clock.Advance(5 * time.Second)
+					awaitPaused(t, clock, 1)
+					clock.Advance(5 * time.Second)
+				}},
+				{"2", func() {
+					if err := src.Close(); err != nil {
+						t.Errorf("Close: %v", err)
+					}
+				}},
+			} {
+				go deliver(end.tag)
+				d := fetchOne(t, src, budget)
+				if err := src.Settler().Ack(context.Background(), &d); err != nil {
+					t.Fatalf("Ack: %v", err)
+				}
+				rcv := f.receiver(budget)
+				awaitPaused(t, clock, 1)
+				if disps := rcv.Dispositions(); len(disps) != 2*i+1 {
+					t.Fatalf("the source has settled %+v, want nothing of bad-%s yet", disps, end.tag)
+				}
+				end.give()
+				if got := waitDispositions(t, rcv, 2*i+2)[2*i+1]; got.Tag != "bad-"+end.tag || !reflect.DeepEqual(got.Disposition, want) {
+					t.Errorf("%s was settled %+v, want bad-%s %+v", got.Tag, got.Disposition, end.tag, want)
+				}
+			}
+			if got := len(movedToTheBack(f)); got != 0 {
+				t.Errorf("%d copies went to the back, want none", got)
+			}
+			if got := f.b.Stats().MovesAbandoned; got != 0 {
+				t.Errorf("%d moves were abandoned, want none: nothing was dropped", got)
+			}
+		})
 	}
 }
 

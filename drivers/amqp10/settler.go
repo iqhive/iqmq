@@ -352,7 +352,8 @@ func (s *settler) finish(ctx context.Context, d *mq.DriverDelivery, h *held, op 
 		s.src.forget(h)
 		switch disp.Outcome {
 		case client.OutcomeReleased, client.OutcomeModified:
-			s.src.gaveBack(h.rcv, h.epoch)
+			s.src.window.gaveBack(h.epoch)
+			s.src.creditFetch(h.rcv, h.epoch)
 		default:
 			s.src.window.freed(h.epoch)
 		}

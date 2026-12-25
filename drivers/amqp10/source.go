@@ -108,7 +108,7 @@ type Source struct {
 	// settles it, without another attach ([Source.giveBackUndecodable]).
 	unmovable atomic.Bool
 	// paused holds a place for each delivery that waits to be moved to the
-	// back again ([Source.moveLater]).
+	// back, or for a session to move it with ([Source.aside]).
 	paused chan struct{}
 
 	// fetchMu makes one Fetch at a time, which is the specification's "one active Receive
@@ -117,9 +117,10 @@ type Source struct {
 	// fetch, and a settlement is what frees the room a parked fetch is
 	// waiting for.
 	fetchMu sync.Mutex
-	// fetching is set while a Fetch runs, for [Source.gaveBack]: before the fetch
-	// tops the window up, so that a give-back which does not see it yet has freed
-	// its slot in time for that top-up.
+	// fetching is set while a Fetch that has room tops the window up and waits on the
+	// link, for [Source.creditFetch]: before that top-up, so that a give-back which
+	// does not see it yet has freed its slot in time. A Fetch that waits for room tops
+	// up after its wait.
 	fetching atomic.Bool
 
 	// The per-source diagnostics. Each counts something the portable API
@@ -264,15 +265,16 @@ func (s *Source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 	}
 	s.fetchMu.Lock()
 	defer s.fetchMu.Unlock()
-	s.fetching.Store(true)
 	defer s.fetching.Store(false)
 	for {
 		if err := s.checkFetch(ctx); err != nil {
 			return 0, err
 		}
+		s.fetching.Store(false)
 		if err := s.window.waitForRoom(ctx, s.closing); err != nil {
 			return 0, s.fetchErr(err)
 		}
+		s.fetching.Store(true)
 		link, epoch, err := s.receiver(ctx)
 		if err != nil {
 			return 0, s.fetchErr(err)
@@ -606,6 +608,8 @@ type undecoded struct {
 	msg   *amqp.Message
 	rcv   client.Receiver
 	epoch uint64
+	// since is when the source took it ([Source.waited]).
+	since time.Time
 	// partial is set when go-amqp could not decode the message either. msg then
 	// has the sections in front of the first one it could not decode, and the
 	// rest goes out behind them as it came when a copy is sent.
@@ -629,7 +633,7 @@ func (u undecoded) movable() (undecoded, error) {
 	}
 	b, err := u.msg.MarshalBinary()
 	if err != nil {
-		return u, err
+		return u, errNoCopy
 	}
 	var (
 		front, rest []byte
@@ -733,6 +737,7 @@ func (u undecoded) annotateOrigin(out *amqp.Message) {
 // this source, the delivery is settled as the zero rule settles it instead,
 // and counted in Stats.MovesAbandoned.
 func (s *Source) giveBackUndecodable(u undecoded) {
+	u.since = s.b.clock.Now()
 	s.undecodable.Add(1)
 	s.b.undecodable.Add(1)
 	rule := s.b.profile.Undecodable
@@ -740,8 +745,23 @@ func (s *Source) giveBackUndecodable(u undecoded) {
 		rule = UndecodableNotHere
 		s.b.movesAbandoned.Add(1)
 	}
-	if rule == UndecodableToBack && s.moveLater(u) {
-		return
+	if rule == UndecodableToBack {
+		pause := movePause(movesBefore(u.msg))
+		if pause > 0 {
+			s.b.movesRepeated.Add(1)
+		}
+		// A source that closes during the pause releases the delivery, which
+		// RabbitMQ 4.0 to 4.2 counts towards a quorum queue's delivery limit.
+		// Consumers that all close early would use the limit up, so one that
+		// has come back often does not pause. Its copy is counted from zero.
+		if pause > 0 && returnsOf(u.msg) < returnsBeforeMove && s.aside(func() {
+			if s.waited(u, pause) {
+				s.toBack(u)
+			}
+		}) {
+			s.window.freed(u.epoch)
+			return
+		}
 	}
 	if s.offFetch(func() {
 		defer s.gaveBack(u.rcv, u.epoch)
@@ -776,68 +796,82 @@ func (s *Source) giveBackUndecodable(u undecoded) {
 // none. When no fetch is under way the next one does: a consumer that stops would
 // only be sent more to give back, which a quorum queue of RabbitMQ 4.0 to 4.2
 // counts towards its delivery limit.
+//
+// The slot counts as freed and not as given back ([creditWindow.gaveBack]). A
+// delivery whose move failed is owed its credit already ([Source.settleMoved]).
+// One whose move found no session leaves its slot here too, but waits beside the
+// window, and brings its credit later ([creditWindow.renew]).
 func (s *Source) gaveBack(rcv client.Receiver, epoch uint64) {
 	s.window.freed(epoch)
+	s.creditFetch(rcv, epoch)
+}
+
+// creditFetch tops the window up when a fetch is under way, which does not do so
+// itself while it waits on the link ([Source.gaveBack]).
+func (s *Source) creditFetch(rcv client.Receiver, epoch uint64) {
 	if s.b.profile.DeliveryLease > 0 && s.fetching.Load() {
 		// One that fails has lost its link, which the fetch hears of too.
 		_, _ = s.window.topUp(rcv, epoch)
 	}
 }
 
-// moveLater has a delivery that was moved to the back before wait before it is
-// moved again ([movePause]), and reports false when it is to be moved at once:
-// on its first move, when it has come back [returnsBeforeMove] times, and while
-// [maxPausedMoves] others wait.
-//
-// A message that no consumer of a queue can decode is back as soon as it has
-// been moved, and one that was alone in its queue went round at the broker's
-// round-trip speed: about 570 times a second on a quorum queue and 3,000 on a
-// classic one (measured on RabbitMQ 4.3.5).
-//
-// The delivery's slot in the credit window is free while it waits, so that a
-// source with a prefetch of 1 goes on receiving the messages behind it.
-//
-// A source that closes during the wait releases the delivery, which RabbitMQ 4.0
-// to 4.2 counts towards a quorum queue's delivery limit. Consumers that all close
-// early would use the limit up, so a delivery that has come back often does not
-// wait. Its copy is counted from zero.
-func (s *Source) moveLater(u undecoded) bool {
-	pause := movePause(movesBefore(u.msg))
-	if pause == 0 {
-		return false
-	}
-	s.b.movesRepeated.Add(1)
-	if returnsOf(u.msg) >= returnsBeforeMove {
-		return false
-	}
+// aside runs give, which waits with a delivery that is to be moved to the back,
+// off the fetch ([Source.offFetch]). It reports false when the source is closing,
+// and while [maxPausedMoves] others wait. The caller frees the delivery's slot in
+// the credit window, so that a source with a prefetch of 1 goes on receiving the
+// messages behind it.
+func (s *Source) aside(give func()) bool {
 	select {
 	case s.paused <- struct{}{}:
 	default:
 		return false
 	}
-	s.window.freed(u.epoch)
-	if !s.offFetch(func() {
+	if s.offFetch(func() {
 		defer func() { <-s.paused }()
+		give()
+	}) {
+		return true
+	}
+	<-s.paused
+	return false
+}
+
+// waited waits for pause and reports whether u is still there to be moved. The
+// source's close gives it back instead, and the broker has it back when its link
+// has gone.
+//
+// Half of the profile's [Profile.DeliveryLease] ends the wait early, and the next
+// one gives u back at once. The half counts from the fetch, and the broker's lease
+// from the delivery, so one that lay in the prefetch for longer than the other half
+// goes back too late. RabbitMQ 4.3 has taken it back by then, and sends the
+// consumer nothing more until it is settled and new credit follows
+// ([Source.gaveBack]). So each brings one credit, but for a source that closes.
+func (s *Source) waited(u undecoded, pause time.Duration) bool {
+	if half := s.b.profile.DeliveryLease / 2; half > 0 {
+		pause = min(pause, half-s.b.clock.Now().Sub(u.since))
+	}
+	if pause > 0 {
 		t := s.b.clock.NewTimer(pause)
 		defer t.Stop()
 		select {
 		case <-t.C():
+			return s.window.current() == u.epoch
 		case <-s.closing:
-			s.release(s.b.superCtx, u.rcv, u.msg, false)
-			return
 		}
-		if s.window.current() != u.epoch {
-			// The link went meanwhile, and the broker has the delivery back.
-			return
-		}
-		s.toBack(u)
-	}) {
-		<-s.paused
 	}
-	return true
+	s.release(s.b.superCtx, u.rcv, u.msg, false)
+	if !s.isClosing() {
+		s.window.renew(u.rcv, u.epoch)
+	}
+	return false
 }
 
 // The pace of the moves to the back of one message.
+//
+// A message that no consumer of a queue can decode is back as soon as it has
+// been moved, and one that was alone in its queue went round at the broker's
+// round-trip speed: about 570 times a second on a quorum queue and 3,000 on a
+// classic one (measured on RabbitMQ 4.3.5).
 const (
 	// firstMovePause is the wait before its second move, and each later one
 	// waits twice as long as the one before, up to maxMovePause.
@@ -846,7 +880,8 @@ const (
 	// maxPausedMoves is how many deliveries of one source wait at a time. They
 	// are held in memory beside the prefetch, so the number is bounded, and
 	// what comes on top of it is moved without a wait: holding it instead
-	// would hold up the messages behind it.
+	// would hold up the messages behind it. One that cannot be moved does so,
+	// in its slot of the credit window.
 	maxPausedMoves = 256
 	// returnsBeforeMove is half a quorum queue's default delivery limit, so
 	// that a delivery whose move fails can still come back as often again.
@@ -944,14 +979,65 @@ func (s *Source) offFetch(give func()) bool {
 // Nor is the refusal of an unauthorised copy final when go-amqp could not decode
 // its properties. They may name another user, which says nothing about the next
 // message.
+//
+// A move that found no session for its link ([noSession]), or whose copy cannot
+// be sent at all ([errNoCopy]), is no failed move. The source holds the delivery
+// ([Source.hold]), beside the prefetch if it can.
 func (s *Source) toBack(u undecoded) {
-	ctx, cancel := s.b.bound(s.b.superCtx)
-	defer cancel()
-	d := client.Disposition{Outcome: client.OutcomeModified, DeliveryFailed: true}
 	from, err := u.movable()
 	if err == nil {
-		err = s.moved(ctx, from)
+		err = s.moved(from)
 	}
+	if !noSession(err) && !errors.Is(err, errNoCopy) {
+		s.settleMoved(u, from, err)
+		return
+	}
+	hold := func() { s.hold(u, from, err) }
+	if !s.aside(hold) {
+		hold()
+	}
+}
+
+// hold keeps a delivery whose move ended with err until there is a session for
+// the move, or until [Source.waited] gives it back.
+//
+// Without a copy that can be sent nothing but the second ends it. That delivery
+// is held all the same, because it is back at once when it is given back.
+func (s *Source) hold(u, from undecoded, err error) {
+	if noSession(err) {
+		var held bool
+		if held, err = s.awaitSession(u, from); !held {
+			return
+		}
+	}
+	if errors.Is(err, errNoCopy) {
+		for s.waited(u, maxMovePause) {
+		}
+		return
+	}
+	s.settleMoved(u, from, err)
+}
+
+// awaitSession tries the move of u again until there is a session for its link,
+// and returns how it ended. It reports false once u has been given back.
+// [Backend.Health] says that a delivery waits here.
+func (s *Source) awaitSession(u, from undecoded) (held bool, err error) {
+	s.window.awaitsSession(u.epoch, 1)
+	defer s.window.awaitsSession(u.epoch, -1)
+	for {
+		if !s.waited(u, maxMovePause) {
+			return false, nil
+		}
+		if err := s.moved(from); !noSession(err) {
+			return true, err
+		}
+	}
+}
+
+// settleMoved settles u once a move of it has ended with err. from is what was
+// copied.
+func (s *Source) settleMoved(u, from undecoded, err error) {
+	d := client.Disposition{Outcome: client.OutcomeModified, DeliveryFailed: true}
 	switch {
 	case err == nil:
 		d = client.Disposition{Outcome: client.OutcomeAccepted}
@@ -966,11 +1052,18 @@ func (s *Source) toBack(u undecoded) {
 		}
 	}
 	// Under a bound of its own: a move the operation timeout ended has used
-	// ctx up, and go-amqp drops a disposition whose context has ended, which
+	// its own up, and go-amqp drops a disposition whose context has ended, which
 	// left the broker with a delivery nobody held.
-	dctx, dcancel := s.b.bound(s.b.superCtx)
-	defer dcancel()
-	_ = u.rcv.Dispose(dctx, u.msg, d)
+	ctx, cancel := s.b.bound(s.b.superCtx)
+	defer cancel()
+	_ = u.rcv.Dispose(ctx, u.msg, d)
+	if err != nil && !d.UndeliverableHere && s.b.profile.DeliveryLease > 0 && !s.isClosing() {
+		// It can go back past the lease too, so new credit follows it, as it follows
+		// what a caller gives back ([Source.gaveBack]). One that does not go back needs
+		// none: RabbitMQ 4.3 goes on without it.
+		s.window.owe(u.epoch)
+		s.creditFetch(u.rcv, u.epoch)
+	}
 }
 
 // moveAttempts is how many times a delivery whose move failed is given back
@@ -998,7 +1091,9 @@ func (s *Source) givenBackTooOften(m *amqp.Message) bool {
 // know that user by another name, so a copy refused with it is sent again
 // without it. After that nothing a message carries is left for a broker to
 // refuse that way, and the refusal is about the address.
-func (s *Source) moved(ctx context.Context, u undecoded) error {
+func (s *Source) moved(u undecoded) error {
+	ctx, cancel := s.b.bound(s.b.superCtx)
+	defer cancel()
 	user := s.b.ownUser()
 	err := s.sendToBack(ctx, u, user)
 	if moveForbidden(err) && u.msg.Properties != nil && isUser(u.msg.Properties.UserID, user) {
@@ -1021,6 +1116,9 @@ func (s *Source) sendToBack(ctx context.Context, u undecoded, user string) error
 	rec, err := link.snd.SendWithReceipt(ctx, out, nil)
 	s.back.sent(ctx, link, err)
 	if err != nil {
+		if unsendable(out, err) {
+			return errNoCopy
+		}
 		return err
 	}
 	state, err := rec.Wait(ctx)
@@ -1029,6 +1127,33 @@ func (s *Source) sendToBack(ctx context.Context, u undecoded, user string) error
 		return err
 	}
 	return outcomeError(state)
+}
+
+// errNoCopy is a move that fails however often it is tried, because no copy of
+// the message can be sent. No caller sees it.
+var errNoCopy = errors.New("iqmq/amqp10: no copy of the message can be sent")
+
+// unsendable reports whether the refusal err of a send of m is one that every
+// other try meets as well: go-amqp decodes text that is not UTF-8 and does not
+// encode it, and a copy is larger than its original by the count of its moves,
+// which one at the peer's size limit has no room for.
+func unsendable(m *amqp.Message, err error) bool {
+	if c, ok := condOf(err); ok && c == amqp.ErrCondMessageSizeExceeded {
+		return true
+	}
+	_, err = m.MarshalBinary()
+	return err != nil
+}
+
+// noSession reports a move whose link could not be attached because the
+// connection has as many sessions as the peer allows. A copy that the peer
+// rejects over a limit of its own, a full queue's, is an [OutcomeError].
+func noSession(err error) bool {
+	if _, answered := errors.AsType[*OutcomeError](err); answered || isLinkGone(err) {
+		return false
+	}
+	c, ok := condOf(err)
+	return ok && c == amqp.ErrCondResourceLimitExceeded
 }
 
 // moveForbidden reports a move the broker refused as unauthorised, on the link

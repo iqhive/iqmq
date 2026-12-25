@@ -2,6 +2,7 @@ package amqp10
 
 import (
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/internal/errcode"
 )
 
 // Health is the backend's current state.
@@ -12,8 +13,8 @@ import (
 // deployment asks continuously.
 //
 // The state machine is
-// [github.com/iqhive/iqmq/driverkit.Health]'s and it is driven by the dial loop
-// and by nothing else:
+// [github.com/iqhive/iqmq/driverkit.Health]'s and it is driven by the dial loop,
+// but for the one state below that is read here:
 //
 //   - Configured is the instant between construction and the first dial, which
 //     a caller of [Open] never observes because Open dials before it returns.
@@ -26,7 +27,10 @@ import (
 //   - Degraded is a connection that died, for as long as the dial loop is
 //     trying to replace it — and terminally when [Config.NoReconnect] is set or
 //     [Config.ReconnectAttempts] has been reached, which is the state a caller
-//     polling health is looking for.
+//     polling health is looking for. It is also a connection with as many
+//     sessions as the peer allows, for as long as a message waits for one to be
+//     moved to the back of its queue ([UndecodableToBack]). The driver moves
+//     that message itself, so no call of the caller's fails and says so.
 //   - Closed is terminal. A driver whose loop reported Ready after the client
 //     was closed would hand a caller a client it can poll for ever, which is
 //     the one rule driverkit's Health enforces for every driver.
@@ -44,5 +48,24 @@ func (b *Backend) Health() mq.HealthSnapshot {
 		// it is what makes a failed Open's health readable.
 		return b.health.Snapshot()
 	}
-	return b.BaseBackend.Health()
+	snap := b.BaseBackend.Health()
+	if snap.State == mq.HealthReady && b.sessionAwaited() {
+		return mq.HealthSnapshot{State: mq.HealthDegraded, Err: errSessionAwaited}
+	}
+	return snap
 }
+
+// sessionAwaited reports whether a message of any source waits for a session.
+func (b *Backend) sessionAwaited() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for s := range b.srcs {
+		if s.window.sessionAwaited() {
+			return true
+		}
+	}
+	return false
+}
+
+var errSessionAwaited = errcode.New(errcode.ResourceExhausted,
+	"iqmq/amqp10: a message that could not be decoded waits to be moved to the back of its queue, because the connection has as many sessions as the peer allows; close a publisher or a consumer, or give some of them a client of their own")
