@@ -57,18 +57,19 @@ set them too.
 | lane | partition |
 | `DeliveryInfo.Offset` | record offset (Kafka's sequence IS the offset, so `Sequence` stays unset) |
 
-kafka-go counts no delivery timeout from a record's timestamp, so a publication
-keeps its `CreatedAt` as the record's timestamp however old it is, and is not
-restamped as the franz-go driver restamps one whose `CreatedAt` is too old for
-franz-go's delivery timeout. A record the franz-go driver restamped, or a copy
-either driver moved, carries the creation time as the `iqmq-created` marker's
-value, and this driver reads it back as `CreatedAt`. A consumer on v1.1.2 or
-earlier reads the marker's presence alone and takes such a record's timestamp,
-the produce or move time, as `CreatedAt`, so upgrade consumers first if they
-rely on it. A broker's
-`INVALID_TIMESTAMP`, a timestamp outside the topic's
-`message.timestamp.before.max.ms` or `message.timestamp.after.max.ms`, is
-`CodeInvalidArgument` and not retryable on both drivers.
+A publication keeps its `CreatedAt` as the record's timestamp however old it is.
+A topic's time-based retention counts from record timestamps, so a message
+created longer ago than the retention can be deleted soon after it is published.
+The franz-go driver guards against that and gives a message whose `CreatedAt` is
+older than its producer's delivery timeout, or nearly, the produce time as its
+timestamp. This driver does not. A record the franz-go driver restamped, or a
+copy either driver moved, carries the creation time as the `iqmq-created`
+marker's value, and this driver reads it back as `CreatedAt`. A consumer on
+v1.1.2 or earlier reads the marker's presence alone and takes such a record's
+timestamp, the produce or move time, as `CreatedAt`, so upgrade consumers first
+if they rely on it. A broker's `INVALID_TIMESTAMP`, a timestamp outside the
+topic's `message.timestamp.before.max.ms` or `message.timestamp.after.max.ms`,
+is `CodeInvalidArgument` and not retryable on both drivers.
 
 The topic mapping is the identity plus the prefix. Kafka's grammar —
 `[a-zA-Z0-9._-]`, at most 249 characters, never `.` or `..` — is a subset of
