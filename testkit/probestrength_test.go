@@ -13,6 +13,7 @@ import (
 	"time"
 
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/memory"
 	"github.com/iqhive/iqmq/testkit"
 )
@@ -260,6 +261,70 @@ func (s dedupByContent) Publish(ctx context.Context, m *mq.Message, o *mq.Publis
 	c := *o
 	c.DedupKey = string(m.Body)
 	return s.Sink.Publish(ctx, m, &c)
+}
+
+// bodyOnlyBatches is a sink that stores the bodies of a batch and nothing else
+// of its messages, which is what drivers/jetstream did to a batch it had to
+// wrap in the envelope. A single publication keeps everything.
+type bodyOnlyBatches struct{ mq.Sink }
+
+// PublishBatch publishes each message's body.
+func (s bodyOnlyBatches) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.PublishOptions) error {
+	for _, m := range ms {
+		if err := s.Publish(ctx, &mq.Message{Topic: m.Topic, Body: m.Body}, o); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// bodyOnlyAsync is bodyOnlyBatches for an asynchronous publication.
+type bodyOnlyAsync struct{ mq.Sink }
+
+// PublishAsync publishes the message's body.
+func (s bodyOnlyAsync) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOptions, done func(error)) error {
+	done(s.Publish(ctx, &mq.Message{Topic: m.Topic, Body: m.Body}, o))
+	return nil
+}
+
+// bodyOnlyOwned is bodyOnlyBatches for a publication that hands its message
+// over to the driver.
+type bodyOnlyOwned struct{ mq.Sink }
+
+// PublishOwned publishes the message's body and releases the message.
+func (s bodyOnlyOwned) PublishOwned(ctx context.Context, om mq.OwnedMessage, o *mq.PublishOptions) error {
+	defer om.Release(om.Message)
+	return s.Publish(ctx, &mq.Message{Topic: om.Message.Topic, Body: om.Message.Body}, o)
+}
+
+// refusesBatching is a backend that refuses the sinks of a publisher that
+// batches in the core, as SinkConfig.Batching tells one to that needs each
+// publication while the caller is still in the call. drivers/kafka does so on a
+// transactional producer.
+type refusesBatching struct {
+	mq.Backend
+	code errcode.Code
+}
+
+// OpenSink refuses a batching publisher.
+func (b refusesBatching) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, error) {
+	if cfg.Batching {
+		return nil, errcode.New(b.code, "this sink needs each publication while the caller is in the call")
+	}
+	return b.Backend.OpenSink(ctx, cfg)
+}
+
+// bodyOnlyWhenBatching is bodyOnlyBatches for the sinks of a publisher that
+// batches in the core, and for no other.
+type bodyOnlyWhenBatching struct{ mq.Backend }
+
+// OpenSink breaks the sink of a batching publisher.
+func (b bodyOnlyWhenBatching) OpenSink(ctx context.Context, cfg mq.SinkConfig) (mq.Sink, error) {
+	s, err := b.Backend.OpenSink(ctx, cfg)
+	if err != nil || !cfg.Batching {
+		return s, err
+	}
+	return bodyOnlyBatches{s}, nil
 }
 
 // scaledDelay is a sink that holds a scheduled publication back for factor
@@ -619,6 +684,45 @@ func TestAProbeFailsTheDefectItIsNamedFor(t *testing.T) {
 			wants: "DeleteTopic returned nil and ListTopics still named",
 		},
 		{
+			// The scenario published one message at a time and passed
+			// drivers/jetstream, whose other routes stored messages no
+			// consumer could decode.
+			name:     "a batch that loses everything but the bodies",
+			scenario: "metadata/envelope-roundtrip",
+			open: func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				return &rewired{Backend: b, sink: func(s mq.Sink) mq.Sink { return bodyOnlyBatches{s} }}, err
+			},
+			wants: `"enveloped by PublishBatch`,
+		},
+		{
+			name:     "an asynchronous publication that loses everything but the body",
+			scenario: "metadata/envelope-roundtrip",
+			open: func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				return &rewired{Backend: b, sink: func(s mq.Sink) mq.Sink { return bodyOnlyAsync{s} }}, err
+			},
+			wants: `"enveloped by PublishAsync `,
+		},
+		{
+			name:     "an owned publication that loses everything but the body",
+			scenario: "metadata/envelope-roundtrip",
+			open: func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				return &rewired{Backend: b, sink: func(s mq.Sink) mq.Sink { return bodyOnlyOwned{s} }}, err
+			},
+			wants: `"enveloped by PublishOwned `,
+		},
+		{
+			name:     "a batching publisher that loses everything but the bodies",
+			scenario: "metadata/envelope-roundtrip",
+			open: func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				return bodyOnlyWhenBatching{b}, err
+			},
+			wants: `"enveloped by PublishAsync with Batching`,
+		},
+		{
 			// On a movable clock, which does not move while the probe
 			// waits, the 300ms the probe looked for an early delivery
 			// in saw nothing of any delay at all. A fifth of the delay
@@ -674,6 +778,45 @@ func TestAProbeFailsTheDefectItIsNamedFor(t *testing.T) {
 			}
 			if healthy.Outcome != testkit.OutcomePass {
 				t.Fatalf("the unbroken driver reported %q for %s, want pass: %s", healthy.Outcome, tc.scenario, healthy.Note)
+			}
+		})
+	}
+}
+
+// TestARefusalOfBatchingLeavesOutThatRouteAlone runs the envelope scenario over
+// a driver that refuses a publisher that batches in the core. With the code
+// SinkConfig.Batching names, or with Unsupported, that is the right answer: the
+// scenario passes and says which route it left out. It used to fail such a driver
+// on the first code and to skip every route on the second. A driver that loses
+// the envelope on one of the other routes fails all the same, and so does one
+// that refuses for another reason.
+func TestARefusalOfBatchingLeavesOutThatRouteAlone(t *testing.T) {
+	const leftOut = "refuses a publisher that batches in the core, so that route is not checked"
+	for _, tc := range []struct {
+		name  string
+		code  errcode.Code
+		sink  func(mq.Sink) mq.Sink
+		want  testkit.Outcome
+		notes string
+	}{
+		{"InvalidConfig", errcode.InvalidConfig, nil, testkit.OutcomePass, leftOut},
+		{"Unsupported", errcode.Unsupported, nil, testkit.OutcomePass, leftOut},
+		{"InvalidConfig, and a batch loses the metadata", errcode.InvalidConfig, func(s mq.Sink) mq.Sink { return bodyOnlyBatches{s} }, testkit.OutcomeFail, `"enveloped by PublishBatch`},
+		{"Unsupported, and a batch loses the metadata", errcode.Unsupported, func(s mq.Sink) mq.Sink { return bodyOnlyBatches{s} }, testkit.OutcomeFail, `"enveloped by PublishBatch`},
+		{"InvalidConfig, and an asynchronous publication loses it", errcode.InvalidConfig, func(s mq.Sink) mq.Sink { return bodyOnlyAsync{s} }, testkit.OutcomeFail, `"enveloped by PublishAsync `},
+		{"InvalidConfig, and an owned publication loses it", errcode.InvalidConfig, func(s mq.Sink) mq.Sink { return bodyOnlyOwned{s} }, testkit.OutcomeFail, `"enveloped by PublishOwned `},
+		{"Unavailable", errcode.Unavailable, nil, testkit.OutcomeFail, "opening an enveloping publisher that batches"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := testkit.RunOne(t.Context(), hookedHarness(func(_ context.Context, n testkit.Need) (mq.Backend, error) {
+				b, err := selftestBroker(n, 0)
+				return refusesBatching{&rewired{Backend: b, sink: tc.sink}, tc.code}, err
+			}), "metadata/envelope-roundtrip")
+			if err != nil {
+				t.Fatalf("RunOne: %v", err)
+			}
+			if res.Outcome != tc.want || !strings.Contains(res.Note, tc.notes) {
+				t.Errorf("the scenario reports %q with the note %q, want %q and a note that mentions %q", res.Outcome, res.Note, tc.want, tc.notes)
 			}
 		})
 	}

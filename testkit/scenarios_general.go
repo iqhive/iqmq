@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1438,6 +1440,11 @@ func metadataAndLeaseScenarios() []Scenario {
 			},
 		},
 		{
+			// By every method of a sink that takes a message, and through the
+			// core's batching, because a driver hands the envelope to its
+			// client library in each of them by itself. drivers/jetstream
+			// lost it in all but Publish, the only one this scenario used
+			// to check.
 			Name: "metadata/envelope-roundtrip",
 			Run: func(ctx context.Context, e *Env) error {
 				c, err := e.Consumer(ctx, mq.ConsumerConfig{Metadata: mq.MetadataPortableEnvelope})
@@ -1450,29 +1457,88 @@ func metadataAndLeaseScenarios() []Scenario {
 					return SkipUnsupported(err, "opening an enveloping publisher")
 				}
 				defer func() { _ = p.Close() }()
-				m := &mq.Message{Key: []byte("k"), Body: []byte("enveloped"), ID: "id-9"}
-				m.Headers.Add("dup", []byte("one"))
-				m.Headers.Add("dup", []byte{0x00, 0xff})
-				m.Properties.ContentType = "application/json"
-				if err := p.Publish(ctx, m); err != nil {
-					return failf("an enveloped publication: %v", err)
+
+				// Room for the two asynchronous routes.
+				outcomes, pending := make(chan error, 4), 0
+				async := func(p *mq.PublisherHandle, ms []*mq.Message) error {
+					for _, m := range ms {
+						if err := p.PublishAsync(ctx, m, func(r mq.PublishResult) { outcomes <- r.Err }); err != nil {
+							return err
+						}
+						pending++
+					}
+					return nil
 				}
-				return oneDelivery(ctx, c, e.Timeout(), func(d *mq.Delivery) error {
-					if string(d.Body) != "enveloped" {
-						return failf("the envelope round trip gave body %q", d.Body)
-					}
-					if string(d.Key) != "k" || d.ID != "id-9" {
-						return failf("the envelope round trip gave key %q and id %q", d.Key, d.ID)
-					}
-					vals := d.Headers.Values("dup")
-					if len(vals) != 2 || string(vals[0]) != "one" || !bytes.Equal(vals[1], []byte{0x00, 0xff}) {
-						return failf("the envelope lost the duplicate or binary header: %d values", len(vals))
-					}
-					if d.Properties.ContentType != "application/json" {
-						return failf("the envelope lost the content type: %q", d.Properties.ContentType)
-					}
-					return ack(d)
+				owned := func(m *mq.Message) mq.OwnedMessage {
+					return mq.OwnedMessage{Message: m, Release: func(*mq.Message) {}}
+				}
+				type route struct {
+					name    string
+					publish func(ms []*mq.Message) error
+				}
+				routes := []route{
+					{"Publish", func(ms []*mq.Message) error {
+						return errors.Join(p.Publish(ctx, ms[0]), p.Publish(ctx, ms[1]))
+					}},
+					{"PublishBatch", func(ms []*mq.Message) error { return p.PublishBatch(ctx, ms) }},
+					{"PublishAsync", func(ms []*mq.Message) error { return async(p, ms) }},
+					{"PublishOwned", func(ms []*mq.Message) error {
+						return errors.Join(p.PublishOwned(ctx, owned(ms[0])), p.PublishOwned(ctx, owned(ms[1])))
+					}},
+					{"PublishBatchOwned", func(ms []*mq.Message) error {
+						return p.PublishBatchOwned(ctx, []mq.OwnedMessage{owned(ms[0]), owned(ms[1])})
+					}},
+				}
+				batching, err := e.Publisher(ctx, mq.PublisherConfig{
+					Metadata: mq.MetadataPortableEnvelope,
+					Batching: mq.BatchingConfig{MaxMessages: 2},
 				})
+				switch {
+				case err == nil:
+					defer func() { _ = batching.Close() }()
+					routes = append(routes, route{"PublishAsync with Batching", func(ms []*mq.Message) error { return async(batching, ms) }})
+				case mq.CodeOf(err) == mq.CodeInvalidConfig || errors.Is(err, mq.ErrUnsupported):
+					// SinkConfig.Batching tells a sink to refuse when it needs
+					// each publication while the caller is still in the call.
+					e.Note("the driver refuses a publisher that batches in the core, so that route is not checked: %v", err)
+				default:
+					return failf("opening an enveloping publisher that batches: %v", err)
+				}
+
+				waiting := make(map[string]*mq.Message, 2*len(routes))
+				for _, r := range routes {
+					if err := r.publish([]*mq.Message{envelopedMessage(r.name, 0), envelopedMessage(r.name, 1)}); err != nil {
+						return failf("an enveloped publication by %s: %v", r.name, err)
+					}
+					// Not the messages published: an owned one is the
+					// driver's from the call on.
+					for n := range byte(2) {
+						m := envelopedMessage(r.name, n)
+						waiting[string(m.Body)] = m
+					}
+				}
+				if err := receiveEnvelopes(ctx, c, e.Timeout(), waiting); err != nil {
+					// A publication that failed is the reason, when one did.
+					for range len(outcomes) {
+						if oerr := <-outcomes; oerr != nil {
+							return failf("%v; an asynchronous publication failed: %v", err, oerr)
+						}
+					}
+					return err
+				}
+				// After the deliveries, because a driver that confirms on
+				// consumption has no outcome to report before them.
+				for range pending {
+					select {
+					case err := <-outcomes:
+						if err != nil {
+							return failf("an enveloped asynchronous publication: %v", err)
+						}
+					case <-ctx.Done():
+						return failf("an enveloped asynchronous publication was delivered and never reported: %v", ctx.Err())
+					}
+				}
+				return nil
 			},
 		},
 		{
@@ -1731,6 +1797,55 @@ func unrepresentableMessage(caps mq.Capabilities) (*mq.Message, string) {
 		return m, "a duplicate header key"
 	}
 	return nil, ""
+}
+
+// envelopedMessage is a message with every kind of metadata an envelope has to
+// carry. The two messages of a route differ in all of it, so that a driver that
+// mixed up the messages of a batch is seen as well.
+func envelopedMessage(route string, n byte) *mq.Message {
+	name := route + " " + strconv.Itoa(int(n))
+	m := &mq.Message{Key: []byte{'k', '0' + n}, Body: []byte("enveloped by " + name), ID: "id of " + name}
+	m.Headers.Add("dup", []byte("one"))
+	m.Headers.Add("dup", []byte{0x00, 0xff, n})
+	m.Properties.ContentType = "application/x-" + strconv.Itoa(int(n))
+	return m
+}
+
+// receiveEnvelopes receives and settles every message in waiting, which is
+// keyed by body, and fails unless each comes back with the metadata it was
+// published with. A message delivered twice is settled and otherwise ignored:
+// delivery at least once allows it.
+func receiveEnvelopes(ctx context.Context, c *mq.ConsumerHandle, budget time.Duration, waiting map[string]*mq.Message) error {
+	seen := make(map[string]bool, len(waiting))
+	for len(waiting) > 0 {
+		if err := oneDelivery(ctx, c, budget, func(d *mq.Delivery) error {
+			if seen[string(d.Body)] {
+				return ack(d)
+			}
+			m, ok := waiting[string(d.Body)]
+			if !ok {
+				return failf("the envelope round trip gave body %q", d.Body)
+			}
+			if !bytes.Equal(d.Key, m.Key) || d.ID != m.ID {
+				return failf("the envelope round trip gave key %q and id %q for %q", d.Key, d.ID, d.Body)
+			}
+			if !slices.EqualFunc(d.Headers.Values("dup"), m.Headers.Values("dup"), bytes.Equal) {
+				return failf("the envelope lost the duplicate or binary header of %q: %d values", d.Body, len(d.Headers.Values("dup")))
+			}
+			if d.Properties.ContentType != m.Properties.ContentType {
+				return failf("the envelope lost the content type of %q: %q", d.Body, d.Properties.ContentType)
+			}
+			seen[string(d.Body)] = true
+			delete(waiting, string(d.Body))
+			return ack(d)
+		}); err != nil {
+			if !isNoDelivery(err) {
+				return err
+			}
+			return failf("%v; still missing: %s", err, strings.Join(slices.Sorted(maps.Keys(waiting)), ", "))
+		}
+	}
+	return nil
 }
 
 // testingShort reports whether the run is a short one, without depending on the
