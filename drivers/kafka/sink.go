@@ -52,6 +52,9 @@ type sink struct {
 
 	once   sync.Once
 	closed chan struct{}
+	// answering is held while a PublishAsync's promise writes into the
+	// caller's receipt, and while Close closes closed ([sink.fillOpen]).
+	answering sync.Mutex
 	// life ends when Close runs, and with it a synchronous publication's
 	// admission ([admission]) and its wait ([sink.await]), as its caller's
 	// context ends them.
@@ -710,13 +713,19 @@ func BatchSummary(errs []error) error {
 
 // PublishAsync admits one message and reports its outcome to done.
 //
-// m and o are borrowed until done runs, which is exactly franz-go's own
-// contract for a record and its promise, so this path copies nothing and
-// starts no goroutine: the promise IS the callback. The rules hold as
+// It starts no goroutine: the promise IS the callback. The rules hold as
 // written — a non-nil immediate error means done will not run, a nil return
 // means done runs exactly once. A record ctx or the sink's Close cut before
 // franz-go placed it ([sink.admitForRoom]) reports that cut to done, which is
 // definite, because it was never sent.
+//
+// The record is built from a copy of m's storage, for the reason [sink.Publish]
+// copies it. m is borrowed until its callback has run, and that can be before
+// franz-go is done with the record: closing a publisher runs the callback of
+// every publication still unanswered and gives the messages back, while the
+// client, which is the backend's, goes on sending the records. The record used
+// to point at the caller's buffers, so a caller that reused them after such a
+// callback had the new bytes stored in place of the ones it had published.
 func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOptions, done func(error)) error {
 	if done == nil {
 		return errNilCallback
@@ -727,7 +736,7 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 	actx, admitted := s.admitForRoom(ctx, m)
 	defer admitted()
 	buf := s.b.getRecbuf()
-	if err := s.build(actx, buf, m, o, false); err != nil {
+	if err := s.build(actx, buf, m, o, true); err != nil {
 		s.b.putRecbuf(buf)
 		return err
 	}
@@ -736,7 +745,7 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 		switch {
 		case err == nil:
 			s.b.recovered(&s.path)
-			s.fillReceipt(m, rec)
+			s.fillOpen(m, rec)
 			done(nil)
 		case s.cutBeforePlaced(rec):
 			done(s.cutErr(ctx))
@@ -747,6 +756,26 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 		s.pending.done(e)
 	})
 	return nil
+}
+
+// fillOpen is [sink.fillReceipt] for a PublishAsync's message, unless the sink
+// has closed.
+//
+// Closing a publisher closes the sink first and then gives back every message
+// still unanswered, whose record franz-go goes on sending. The answer to such a
+// record used to be written into a receipt the caller had taken for its next
+// publication. An answer that comes once the sink has closed is still reported,
+// and leaves the receipt as it is: nothing here can tell whether the message has
+// gone back yet.
+func (s *sink) fillOpen(m *mq.Message, rec *kgo.Record) {
+	if !s.receipts {
+		return
+	}
+	s.answering.Lock()
+	defer s.answering.Unlock()
+	if !s.isClosed() {
+		s.fillReceipt(m, rec)
+	}
 }
 
 // PublishOwned takes ownership of om's message at invocation and releases it
@@ -989,9 +1018,15 @@ func (p *pending) wakeLocked() {
 // publications still waiting on this sink: a record still waiting for buffer
 // room is refused ([admission]), and the wait for one already buffered ends
 // ([sink.await]) while the record stays with franz-go.
+//
+// It waits for a receipt a promise is writing, and none is written once it has
+// begun, because the messages are the callers' again when it returns
+// ([sink.fillOpen]).
 func (s *sink) Close() error {
 	s.once.Do(func() {
+		s.answering.Lock()
 		close(s.closed)
+		s.answering.Unlock()
 		s.end()
 		s.b.forget(nil, s)
 		// A failure of a publication nobody waited for is the sink's, and

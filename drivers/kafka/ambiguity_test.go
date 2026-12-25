@@ -1055,6 +1055,13 @@ func assertUnknown(t *testing.T, err error) {
 // until the returned release runs, and closes held once it has that request.
 func holdFirstProduce(t *testing.T, cl *kfake.Cluster) (held <-chan struct{}, release func()) {
 	t.Helper()
+	return holdFirstProduceThen(t, cl, false)
+}
+
+// holdFirstProduceThen is [holdFirstProduce], and with cut set the held request
+// is not handled: its connection closes, so franz-go writes the records again.
+func holdFirstProduceThen(t *testing.T, cl *kfake.Cluster, cut bool) (held <-chan struct{}, release func()) {
+	t.Helper()
 	h, released := make(chan struct{}), make(chan struct{})
 	release = sync.OnceFunc(func() { close(released) })
 	t.Cleanup(release)
@@ -1067,6 +1074,9 @@ func holdFirstProduce(t *testing.T, cl *kfake.Cluster) (held <-chan struct{}, re
 		close(h)
 		cl.KeepControl()
 		cl.SleepControl(func() { <-released })
+		if cut {
+			return nil, errors.New("the connection dropped"), true
+		}
 		return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false)
 	})
 	return h, release

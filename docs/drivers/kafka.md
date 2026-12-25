@@ -269,7 +269,7 @@ All four optional publication surfaces are implemented:
 - **`AsyncSink`** — franz-go's produce *is* asynchronous, so the promise is the
   callback. No goroutine per message.
 - **`OwnedSink`** — the release happens in the promise, which is the earliest
-  moment it can: nothing is copied.
+  moment it can, and nothing is copied.
 - **`FlushSink`** — for what `ConfirmNone` left in the buffer.
   A publisher's `Flush` waits for its own records admitted before the call,
   and not for another publisher's, nor for its own admitted while it waits:
@@ -277,13 +277,17 @@ All four optional publication surfaces are implemented:
   so a publisher that called it under steady traffic from another one never
   finished. It does wait for a record whose `Publish` stopped waiting (below).
 
-`Publish` and `PublishBatch` **copy** the key, body and header values into a
-pooled buffer, because the caller may reuse its buffers the instant the call
-returns, and a call can return while franz-go is still reading them: under
-`ConfirmNone` at once, and under the other modes when the caller's context
-ends or the publisher closes first (below). The pool means the steady state
-allocates nothing. `PublishAsync` and `PublishOwned` copy nothing: the message
-is borrowed, or owned, until the promise runs.
+Every publication but a `PublishOwned` **copies** the key, body and header
+values into a pooled buffer, because the caller can have its message back while
+franz-go still holds the record. That is so at once under `ConfirmNone`, and in
+every mode when the caller's context ends or the publisher closes before the
+reply (below): closing a publisher runs the callback of every `PublishAsync`
+still unanswered. A reply that comes after that is not written into the message's
+receipt either. The pool means the steady state allocates nothing. `PublishOwned`
+copies nothing: the message is the driver's until the release, which runs once
+franz-go is done with the record. `PublishAsync` used to copy nothing, so a caller
+that reused its buffers in such a callback could have the new bytes stored in
+place of the ones it had published.
 
 ### The ambiguity, which is the part to read
 
