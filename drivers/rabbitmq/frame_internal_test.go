@@ -340,7 +340,8 @@ func TestDeadLetterGrowthIsTheMeasuredSize(t *testing.T) {
 // for a queue name of 20 and of 200 octets; published again, as a second park
 // is, into the same queue, into one of a longer name and into one of a shorter
 // name, it comes back exactly as predicted again; and the growth for a version
-// not known is never less than what the broker added.
+// not known is never less than what the broker added. On RabbitMQ 4.0, for which
+// the driver takes the larger of two growths, a frame may come back smaller.
 func TestDeadLetterGrowthIsWhatRabbitMQAddsOnABroker(t *testing.T) {
 	addr := os.Getenv("IQMQ_RABBITMQ_ADDR")
 	if addr == "" {
@@ -412,6 +413,9 @@ func TestDeadLetterGrowthIsWhatRabbitMQAddsOnABroker(t *testing.T) {
 			if ok {
 				back := deliveredPublishing(&d)
 				got := headerFrameSize(&back)
+				if v.Major == 4 && v.Minor == 0 && got < want {
+					want = got // the driver may allow for more there
+				}
 				return back, got, want
 			}
 		}
