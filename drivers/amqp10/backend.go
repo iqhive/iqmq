@@ -1,6 +1,7 @@
 package amqp10
 
 import (
+	"cmp"
 	"context"
 	"sync"
 	"sync/atomic"
@@ -361,7 +362,7 @@ func (b *Backend) Ping(ctx context.Context) error {
 	}
 	select {
 	case <-conn.Done():
-		return b.errs.Map(mq.OpOpen, "", "", conn.Err())
+		return b.errs.Map(mq.OpOpen, "", "", cmp.Or(conn.Err(), errNoReason))
 	default:
 	}
 	return nil

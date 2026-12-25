@@ -397,10 +397,14 @@ func (c *FakeConn) Properties() map[string]any { return c.props }
 // Done is closed when the connection has died or been closed.
 func (c *FakeConn) Done() <-chan struct{} { return c.done }
 
-// Err is why the connection died.
+// Err is why the connection died. Like go-amqp's it is nil when either side
+// closed the connection and named no error.
 func (c *FakeConn) Err() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if ce, ok := errors.AsType[*amqp.ConnError](c.err); ok && ce.RemoteErr == nil {
+		return nil
+	}
 	return c.err
 }
 

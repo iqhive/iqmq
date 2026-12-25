@@ -3,6 +3,7 @@ package amqp10_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -120,6 +121,71 @@ func TestReconnectInvalidatesEveryDeliveryBeforeItRedials(t *testing.T) {
 	}
 	if errors.Is(ferr, mq.ErrClosed) {
 		t.Fatalf("a fetch inside the reconnect window reported a closed source: %v", ferr)
+	}
+}
+
+// TestACallAfterACloseWithoutAReasonCanBeRetried has the peer close the
+// connection and name no error, and calls each operation while the client dials.
+//
+// go-amqp gives no reason for such an end. The calls answered Closed, which says
+// that the client is finished and that trying again is of no use.
+func TestACallAfterACloseWithoutAReasonCanBeRetried(t *testing.T) {
+	f := open(t, testProfile(), aq.Config{})
+	src := f.source(mq.SourceConfig{})
+	snk := f.sink(mq.SinkConfig{Topic: "topic"})
+	letGo := f.peer.HoldDials()
+	defer letGo()
+	f.peer.LastConn().Kill(nil)
+	waitFor(t, budget, "the client to dial again", func() bool { return f.b.Health().State == mq.HealthConnecting })
+
+	m := &mq.Message{Body: []byte("x")}
+	for name, call := range map[string]func() error{
+		"Publish":      func() error { return snk.Publish(context.Background(), m, nil) },
+		"PublishAsync": func() error { return snk.PublishAsync(context.Background(), m, nil, func(error) {}) },
+		"Fetch": func() error {
+			_, err := src.Fetch(context.Background(), make([]mq.DriverDelivery, 1))
+			return err
+		},
+	} {
+		err := call()
+		assertCode(t, err, mq.CodeUnavailable, name+" while the client reconnects")
+		if !mq.IsRetryable(err) || mq.IsAmbiguous(err) {
+			t.Errorf("%s while the client reconnects: %v, retryable %v, ambiguous %v; want a definite failure to try again",
+				name, err, mq.IsRetryable(err), mq.IsAmbiguous(err))
+		}
+	}
+	letGo()
+	if !aq.AwaitReconnectForTest(f.b, 1, budget) {
+		t.Fatal("the client did not reconnect")
+	}
+	if err := snk.Publish(context.Background(), m, nil); err != nil {
+		t.Errorf("publishing after the reconnection: %v", err)
+	}
+}
+
+// TestPingOnAConnectionClosedWithoutAReason pings while the client has yet to
+// notice that the peer closed the connection and named no error.
+//
+// Ping answered with what go-amqp says about the end, which is nothing here, and so
+// called the connection alive.
+func TestPingOnAConnectionClosedWithoutAReason(t *testing.T) {
+	f := open(t, testProfile(), aq.Config{})
+	src := f.source(mq.SourceConfig{})
+	letGo := sync.OnceFunc(aq.HoldSlotRecordsForTest(src))
+	defer letGo()
+	f.peer.LastConn().Kill(nil)
+
+	err := f.b.Ping(context.Background())
+	assertCode(t, err, mq.CodeUnavailable, "Ping on a closed connection")
+	if !mq.IsRetryable(err) {
+		t.Errorf("Ping on a closed connection: %v is not retryable, and the client is about to dial again", err)
+	}
+	letGo()
+	if !aq.AwaitReconnectForTest(f.b, 1, budget) {
+		t.Fatal("the client did not reconnect")
+	}
+	if err := f.b.Ping(context.Background()); err != nil {
+		t.Errorf("Ping after the reconnection: %v", err)
 	}
 }
 
@@ -477,7 +543,9 @@ func TestABorrowedClientClosesTheConnectionItDialledItself(t *testing.T) {
 	if err := b.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if own.Err() == nil {
+	select {
+	case <-own.Done():
+	default:
 		t.Fatal("Close left open the connection the driver dialled itself after the lent one died")
 	}
 }

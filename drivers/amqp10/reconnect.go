@@ -1,7 +1,10 @@
 package amqp10
 
 import (
+	"cmp"
 	"context"
+	"fmt"
+	"io"
 	"time"
 
 	mq "github.com/iqhive/iqmq"
@@ -66,7 +69,7 @@ func (b *Backend) supervise() {
 		case <-b.superCtx.Done():
 			return
 		}
-		lost := conn.Err()
+		lost := cmp.Or(conn.Err(), errNoReason)
 		b.losses.Add(1)
 
 		// Steps 1 to 4 in one call, in the order the helper guarantees: the
@@ -216,3 +219,10 @@ func (b *Backend) onReconnect(ctx context.Context, ev mq.ReconnectEvent) {
 func (b *Backend) Backoff(attempt int, prev time.Duration) time.Duration {
 	return b.reconn.Backoff(attempt, prev)
 }
+
+// errNoReason is why a connection was lost when go-amqp says nothing: the other
+// side, or the owner of a borrowed connection, closed it and named no error. A
+// call that finds no connection answers with it, retryable as an [io.EOF] is.
+// Without a reason it would say that the client is closed ([Backend.connection]),
+// and a [Backend.Ping] just before that would call the connection alive.
+var errNoReason = fmt.Errorf("iqmq/amqp10: the connection was closed without a reason: %w", io.EOF)
