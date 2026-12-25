@@ -208,11 +208,18 @@ func partitionOfAny(name string, topics []string) bool {
 // EnsureSubscription creates the subscription if it does not exist. It is
 // idempotent.
 //
-// The position it is created at is the END of the topic, which is row
-// the default and the same answer [mq.StartPosition]'s zero value resolves
-// to: a subscription created by provisioning must not replay a topic's history
-// by omission. A consumer that wants the beginning opens with StartEarliest,
-// which creates the subscription itself when this one did not.
+// The position it is created at is the END of the topic, which is the default
+// and the same answer [mq.StartPosition]'s zero value resolves to: a
+// subscription created by provisioning must not replay a topic's history by
+// omission. A consumer that wants the beginning opens with StartEarliest, which
+// creates the subscription itself when this one did not.
+//
+// The cursors in the metadata store are asked for first, and only a partition
+// that has none is sent a create request. A broker with
+// lazyCursorRecovery=true does not know a subscription that nobody has asked
+// for since it loaded the topic, and a create request moves the stored cursor
+// there, past every unread message, and is answered with a success. So nothing
+// is created either while that question has no answer.
 func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec) error {
 	topic, err := TopicOf(a.b.cfg, spec.Topic)
 	if err != nil {
@@ -222,11 +229,29 @@ func (a *admin) EnsureSubscription(ctx context.Context, spec mq.SubscriptionSpec
 	if err != nil {
 		return err
 	}
-	// Pulsar's REST API takes a message identifier as the cursor's starting
-	// position; (-1, -1) is the latest.
-	return a.put(ctx, a.path(topic)+"/subscription/"+url.PathEscape(sub),
-		`{"ledgerId":-1,"entryId":-1}`, spec.Topic)
+	stored, err := a.storedCursors(ctx, topic, sub)
+	if err != nil {
+		return err
+	}
+	lacking := make([]string, 0, len(stored))
+	for partition, found := range stored {
+		if !found {
+			lacking = append(lacking, partition)
+		}
+	}
+	if len(lacking) == len(stored) {
+		// The topic's own request makes it on every partition, and makes a
+		// topic that is not there.
+		lacking = []string{""}
+	}
+	return eachPartition(ctx, lacking, func(ctx context.Context, partition string) error {
+		return a.put(ctx, a.path(topic)+partition+"/subscription/"+url.PathEscape(sub), latestPosition, spec.Topic)
+	})
 }
+
+// latestPosition is the end of a topic as the administrative API takes a
+// position (MessageId.latest). (-1, -1) is its beginning.
+const latestPosition = `{"ledgerId":9223372036854775807,"entryId":9223372036854775807}`
 
 // hasSubscription reports whether the topic, which is fully qualified, or any
 // partition of it has the subscription, as far as the broker has loaded them.
@@ -282,6 +307,10 @@ func (a *admin) findSubscription(ctx context.Context, topic, sub string) (bool, 
 // not there, and it deletes a partition that nobody has used for a while, so
 // each is then asked about by itself.
 func (a *admin) storedCursors(ctx context.Context, t TopicName, sub string) (map[string]bool, error) {
+	if t.Domain == DomainNonPersistent {
+		// It has no cursors, and the broker fails the question.
+		return map[string]bool{"": false}, nil
+	}
 	var info struct {
 		cursorInfo
 		Partitions map[string]cursorInfo `json:"partitions"`

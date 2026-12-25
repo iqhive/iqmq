@@ -299,6 +299,9 @@ func TestEnsureTopicCreatesThePartitionedFormOnlyWhenAskedTo(t *testing.T) {
 func TestEnsureTopicTreatsAConflictAsSuccess(t *testing.T) {
 	t.Parallel()
 	p, admin := newAdmin(t, nil)
+	// The cursors the topic has say nothing yet of one that another client
+	// makes at the same time.
+	p.on(http.MethodGet, "/orders/internal-info", http.StatusOK, `{"cursors":{}}`)
 	p.on("", "/admin/v2/", http.StatusConflict, "")
 
 	if err := admin.EnsureTopic(t.Context(), mq.TopicSpec{Name: "orders"}); err != nil {
@@ -309,16 +312,19 @@ func TestEnsureTopicTreatsAConflictAsSuccess(t *testing.T) {
 	}
 }
 
-// TestEnsureSubscriptionStartsAtTheEndOfTheTopic is default,
-// and the same answer mq.StartPosition's zero value resolves to.
+// TestEnsureSubscriptionStartsAtTheEndOfTheTopic is the default, and the same
+// answer mq.StartPosition's zero value resolves to.
 //
-// Pulsar takes a message identifier as the cursor's starting position and
-// (-1, -1) is the latest. A subscription created by PROVISIONING that started
-// at the beginning would replay a topic's entire history to whoever opened it
-// next, by omission rather than by anyone's choice.
+// Pulsar takes a message identifier as the cursor's starting position, and
+// both halves of the latest one are the largest int64 there is. (-1, -1) is
+// the EARLIEST. This test used to ask for it, so a subscription created by
+// provisioning replayed everything the topic still held to whoever opened it
+// next. [TestBrokerEnsureSubscriptionStartsAtTheEndOfTheTopic] is the broker's
+// own answer.
 func TestEnsureSubscriptionStartsAtTheEndOfTheTopic(t *testing.T) {
 	t.Parallel()
 	p, admin := newAdmin(t, nil)
+	p.on(http.MethodGet, "/orders/internal-info", http.StatusOK, `{"cursors":{}}`)
 	if err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders", Name: "workers"}); err != nil {
 		t.Fatalf("EnsureSubscription: %v", err)
 	}
@@ -335,9 +341,134 @@ func TestEnsureSubscriptionStartsAtTheEndOfTheTopic(t *testing.T) {
 	if path == "" {
 		t.Fatalf("EnsureSubscription sent %v, want a request to the subscription endpoint", p.requests)
 	}
-	if !strings.Contains(body, `"ledgerId":-1`) || !strings.Contains(body, `"entryId":-1`) {
-		t.Errorf("EnsureSubscription created the cursor at %q, want the (-1,-1) latest position: a "+
-			"subscription created by provisioning must not replay a topic's history by omission", body)
+	if want := `{"ledgerId":9223372036854775807,"entryId":9223372036854775807}`; body != want {
+		t.Errorf("EnsureSubscription created the cursor at %s, want the latest position, %s: a "+
+			"subscription created by provisioning must not replay a topic's history by omission", body, want)
+	}
+}
+
+// TestEnsureSubscriptionLeavesAStoredCursorAlone is a create request for each
+// partition that has no cursor of the subscription, and for no other.
+//
+// A broker with lazyCursorRecovery=true does not know a subscription that
+// nobody has asked for since it loaded the topic. A create request makes it
+// open the stored cursor and move it to the position in the request, the end
+// of the topic, so the messages that were unread are lost and the answer is a
+// success. [TestBrokerEnsureSubscriptionLeavesUnreadMessages] is the broker's
+// own answer.
+func TestEnsureSubscriptionLeavesAStoredCursorAlone(t *testing.T) {
+	t.Parallel()
+	const (
+		topic = "/admin/v2/persistent/public/default/orders"
+		has   = `{"cursors":{"audit":{},"billing%3Anz":{}}}`
+		lacks = `{"cursors":{"audit":{}}}`
+	)
+	type answer struct {
+		path   string
+		status int
+		body   string
+	}
+	// asked is what the broker answers about the topic itself.
+	asked := func(status int, body string) []answer {
+		return []answer{{"/orders/internal-info", status, body}}
+	}
+	partitions := func(cursors ...string) string {
+		for i, c := range cursors {
+			cursors[i] = `"persistent://public/default/orders-partition-` + strconv.Itoa(i) + `":` + c
+		}
+		return `{"version":0,"partitions":{` + strings.Join(cursors, ",") + `}}`
+	}
+	// threeWithoutOne is a topic of three partitions: the first has the
+	// subscription, the second does not, and the third is not there. One
+	// of rest takes the place of an answer.
+	threeWithoutOne := func(rest ...answer) []answer {
+		return append(rest,
+			answer{"/orders/internal-info", http.StatusInternalServerError, "<html>"},
+			answer{"/orders/partitions", http.StatusOK, `{"partitions":3,"deleted":false}`},
+			answer{"/orders-partition-0/internal-info", http.StatusOK, has},
+			answer{"/orders-partition-1/internal-info", http.StatusOK, lacks},
+			answer{"/orders-partition-2/internal-info", http.StatusInternalServerError, "<html>"},
+			answer{"/orders-partition-2/subscriptions", http.StatusNotFound, "{}"},
+		)
+	}
+	for _, tc := range []struct {
+		name    string
+		answers []answer
+		// creates is where a create request goes.
+		creates []string
+		// fails is the status that the error has to name, or 0.
+		fails int
+	}{
+		{name: "the topic has it", answers: asked(http.StatusOK, has)},
+		{name: "the topic lacks it", answers: asked(http.StatusOK, lacks), creates: []string{topic}},
+		{name: "every partition has it", answers: asked(http.StatusOK, partitions(has, has, has))},
+		{
+			name:    "every partition lacks it",
+			answers: asked(http.StatusOK, partitions(lacks, lacks, lacks)),
+			creates: []string{topic},
+		},
+		{
+			name:    "some partitions lack it",
+			answers: asked(http.StatusOK, partitions(lacks, has, lacks)),
+			creates: []string{topic + "-partition-0", topic + "-partition-2"},
+		},
+		{
+			name:    "a partition is not there",
+			answers: threeWithoutOne(),
+			creates: []string{topic + "-partition-1", topic + "-partition-2"},
+		},
+		{
+			name: "the topic is not there",
+			answers: []answer{
+				{"/orders/internal-info", http.StatusInternalServerError, "<html>"},
+				{"/orders/partitions", http.StatusNotFound, "{}"},
+				{"/orders/subscriptions", http.StatusNotFound, "{}"},
+			},
+			creates: []string{topic},
+		},
+		{name: "the question is refused", answers: asked(http.StatusForbidden, "{}"), fails: http.StatusForbidden},
+		{name: "the question fails", answers: asked(http.StatusServiceUnavailable, "{}"), fails: http.StatusServiceUnavailable},
+		{
+			name: "the number of partitions cannot be had",
+			answers: []answer{
+				{"/orders/internal-info", http.StatusInternalServerError, "<html>"},
+				{"/orders/partitions", http.StatusServiceUnavailable, "{}"},
+			},
+			fails: http.StatusServiceUnavailable,
+		},
+		{
+			name: "the question fails for one partition that is there",
+			answers: threeWithoutOne(
+				answer{"/orders-partition-1/internal-info", http.StatusInternalServerError, "<html>"},
+				answer{"/orders-partition-1/subscriptions", http.StatusOK, `["audit"]`},
+			),
+			fails: http.StatusInternalServerError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, admin := newAdmin(t, nil)
+			for _, a := range tc.answers {
+				p.on(http.MethodGet, a.path, a.status, a.body)
+			}
+			err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders", Name: "billing:nz"})
+			switch {
+			case tc.fails == 0 && err != nil:
+				t.Errorf("EnsureSubscription: %v", err)
+			case tc.fails != 0 && (err == nil || !strings.Contains(err.Error(), "HTTP "+strconv.Itoa(tc.fails))):
+				t.Errorf("EnsureSubscription = %v, want the HTTP %d that the question was answered with", err, tc.fails)
+			}
+			var creates []string
+			for _, r := range p.adminSeen() {
+				if path, ok := strings.CutPrefix(r, "PUT "); ok {
+					creates = append(creates, strings.TrimSuffix(path, "/subscription/billing:nz"))
+				}
+			}
+			slices.Sort(creates)
+			if !slices.Equal(creates, tc.creates) {
+				t.Errorf("EnsureSubscription asked for the subscription on %q, want %q", creates, tc.creates)
+			}
+		})
 	}
 }
 
@@ -726,6 +857,13 @@ func TestTheNonPersistentDomainChangesEveryPath(t *testing.T) {
 	}
 	if err := admin.EnsureTopic(t.Context(), mq.TopicSpec{Name: "orders"}); err != nil {
 		t.Fatalf("EnsureTopic: %v", err)
+	}
+	// The broker creates no subscription there, and says so.
+	p.on(http.MethodPut, "/subscription/", http.StatusBadRequest,
+		`{"reason":"Create subscription on non-persistent topic can only be done through client"}`)
+	err := admin.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: "orders", Name: "workers"})
+	if mq.CodeOf(err) != mq.CodeInvalidArgument {
+		t.Errorf("EnsureSubscription = %v (code %v), want the broker's InvalidArgument", err, mq.CodeOf(err))
 	}
 
 	for _, r := range p.adminSeen() {

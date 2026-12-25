@@ -2,7 +2,9 @@ package pulsar_test
 
 import (
 	"context"
+	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -137,6 +139,84 @@ func TestBrokerDeleteTopicRemovesEitherForm(t *testing.T) {
 			if err := adm.DeleteTopic(ctx, "orders"); err != nil {
 				t.Fatalf("DeleteTopic of a topic already gone = %v (code %v), want nil", err, mq.CodeOf(err))
 			}
+		})
+	}
+}
+
+// TestBrokerEnsureSubscriptionStartsAtTheEndOfTheTopic is a subscription
+// provisioned on a topic that holds messages, which another subscription keeps
+// there. Its first consumer is given what is published from then on.
+func TestBrokerEnsureSubscriptionStartsAtTheEndOfTheTopic(t *testing.T) {
+	for _, partitions := range []int{0, 3} {
+		t.Run("Partitions="+strconv.Itoa(partitions), func(t *testing.T) {
+			d := deploy(t, liveBroker(t), pd.SubscriptionShared, partitions)
+			d.cfg.AdminURL = d.admin
+			b := d.replica(t, d.client(t))
+			if _, err := b.OpenSource(t.Context(), mq.SourceConfig{
+				Topic: d.topic, Subscription: "audit", Prefetch: 16, Metadata: mq.MetadataNativeStrict,
+			}); err != nil {
+				t.Fatalf("OpenSource: %v", err)
+			}
+			d.publish(t, "old-1", "old-2")
+			adm, err := b.Admin()
+			if err != nil {
+				t.Fatalf("Admin: %v", err)
+			}
+			if err := adm.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: d.topic, Name: startSub}); err != nil {
+				t.Fatalf("EnsureSubscription: %v", err)
+			}
+			src, err := d.open(t.Context(), b, mq.StartLatest())
+			if err != nil {
+				t.Fatalf("OpenSource: %v", err)
+			}
+			d.expect(t, "the subscription's first consumer", src, d.publish(t, "new"))
+		})
+	}
+}
+
+// TestBrokerEnsureSubscriptionLeavesUnreadMessages is a service that ensures
+// its topology each time it starts, on a broker that has loaded the topic
+// again since the messages came. With lazyCursorRecovery=true the broker does
+// not know the subscription then, and moved it to the end of the topic. A
+// partition that never had the subscription is given one at the end.
+func TestBrokerEnsureSubscriptionLeavesUnreadMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		partitions int
+		// lacks is the partition without the subscription, or -1.
+		lacks int
+	}{{"a topic", 0, -1}, {"three partitions", 3, -1}, {"one of three partitions without it", 3, 1}} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := deploy(t, liveBroker(t), pd.SubscriptionShared, tc.partitions)
+			d.cfg.AdminURL = d.admin
+			b := d.replica(t, d.client(t))
+			adm, err := b.Admin()
+			if err != nil {
+				t.Fatalf("Admin: %v", err)
+			}
+			ensure := func() {
+				t.Helper()
+				if err := adm.EnsureSubscription(t.Context(), mq.SubscriptionSpec{Topic: d.topic, Name: startSub}); err != nil {
+					t.Fatalf("EnsureSubscription: %v", err)
+				}
+			}
+			ensure()
+			if tc.lacks >= 0 {
+				d.operate(t, http.MethodDelete, pd.PartitionSuffix+strconv.Itoa(tc.lacks)+"/subscription/"+startSub, "")
+			}
+			unread := d.publish(t, "unread")
+			if tc.lacks >= 0 {
+				unread = slices.Delete(unread, tc.lacks, tc.lacks+1)
+			}
+			d.operate(t, http.MethodPut, "/unload", "")
+			ensure()
+			unread = append(unread, d.publish(t, "new")...)
+			src, err := d.open(t.Context(), b, mq.StartLatest())
+			if err != nil {
+				t.Fatalf("OpenSource: %v", err)
+			}
+			d.expect(t, "the subscription's first consumer", src, unread)
 		})
 	}
 }

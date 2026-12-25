@@ -162,7 +162,15 @@ for a non-partitioned topic and 404 for one that does not exist, as 4.2.4
 answers. Any other failure of the first is the answer, retryable or not as its
 status says. It used to fall through on any failure, and the non-partitioned
 endpoint answers a partitioned topic with 409, so a 503 a retry would have
-cured came back as a `CodeConflict` no retry cures.
+cured came back as a `CodeConflict` no retry cures. `EnsureSubscription` creates
+the subscription at the end of the topic, so its first consumer is given what is
+published from then on, and leaves one that exists where it is. To do that it
+first asks which partitions have a cursor of that name in the metadata store
+(`internal-info`), and it sends a create request only for those that have none.
+A broker that runs with `lazyCursorRecovery=true` answers a create request for a
+cursor it has not loaded yet by moving the cursor to the end of the topic, past
+every unread message. When the question fails, `EnsureSubscription` returns its
+error and creates nothing. The consume permission is enough for both.
 
 Under `Config.TopicPrefix`, `ListTopics` yields this deployment's topics alone,
 with the prefix stripped: a name whose last segment does not start with the
@@ -1060,6 +1068,11 @@ never asked for it; a library does not own its host's log stream.
   [Subscriptions that start at a time](#subscriptions-that-start-at-a-time).
   Before v1.1.7 `StartAt` moved an existing subscription at every open, which
   discarded its unread messages or delivered old ones again.
+* **Before v1.1.7 `EnsureSubscription` created a subscription at the beginning of
+  the topic**, on every partition, so its first consumer was given everything the
+  topic still held. If you want that, leave `EnsureSubscription` out and let the
+  first consumer create the subscription with `StartEarliest`, or create it with
+  `pulsar-admin topics create-subscription --messageId earliest`.
 * **pulsar-client-go leaks one goroutine per closed producer for up to one
   `SendTimeout`.** `partitionProducer.failTimeoutMessages` exits only when its
   one-shot timer next fires *and* the producer is closing, and the library
