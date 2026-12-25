@@ -581,8 +581,8 @@ func TestAWithdrawnAdmissionIsNotReleasedAgainWhenCloseInterruptsIt(t *testing.T
 		if err != nil {
 			t.Fatalf("newEncoder: %v", err)
 		}
-		// Two pollers of two messages: the ring holds four.
-		src, err := b.newSource(mq.SourceConfig{Topic: "t", Subscription: "s", Prefetch: 4}, enc, url)
+		// Two pollers of two messages and a prefetch of two: the ring holds four.
+		src, err := b.newSource(mq.SourceConfig{Topic: "t", Subscription: "s", Prefetch: 2}, enc, url)
 		if err != nil {
 			t.Fatalf("newSource: %v", err)
 		}
@@ -730,7 +730,8 @@ func TestARequeueLeavesItsOwnRedeliveryAlone(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newEncoder: %v", err)
 		}
-		// One poller of maxMessages and a prefetch of 2: the ring holds two.
+		// One poller of maxMessages and a prefetch of two: the ring holds two and
+		// one answer more.
 		src, err := b.newSource(mq.SourceConfig{Topic: "t", Subscription: "s", Prefetch: 2}, enc, url)
 		if err != nil {
 			t.Fatalf("newSource: %v", err)
@@ -795,10 +796,13 @@ func TestARequeueLeavesItsOwnRedeliveryAlone(t *testing.T) {
 		}
 		m1 := dst[0]
 		send("m2", "G")
-		send("f1", "F1")
-		send("f2", "F2")
-		if err := src.round(); err != nil {
-			t.Fatalf("round: %v", err)
+		for _, f := range []string{"f1", "f2", "f3", "f4"} {
+			send(f, "group of "+f)
+		}
+		for range 2 {
+			if err := src.round(); err != nil {
+				t.Fatalf("round: %v", err)
+			}
 		}
 		nacked := requeueHeld(t, api, src, &m1)
 		// The round is a poller's, so the source's Close, in the cleanup,
@@ -820,8 +824,8 @@ func TestARequeueLeavesItsOwnRedeliveryAlone(t *testing.T) {
 		if err := <-nacked; err != nil {
 			t.Fatalf("Nack: %v", err)
 		}
-		if n, err := src.Fetch(t.Context(), dst); n != 2 || err != nil {
-			t.Fatalf("Fetch: %d, %v; want f1 and f2", n, err)
+		if n, err := src.Fetch(t.Context(), dst); n != 4 || err != nil {
+			t.Fatalf("Fetch: %d, %v; want the four fillers, f1 to f4", n, err)
 		}
 		if err := <-rounded; err != nil {
 			t.Fatalf("round: %v", err)

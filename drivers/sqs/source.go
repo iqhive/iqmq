@@ -66,17 +66,26 @@ type source struct {
 	mu       sync.Mutex
 	inflight map[string]*delivery
 
-	// asks is how many messages one ReceiveMessage asks for, capacity how many
-	// deliveries the ring takes, and asked how many the requests that are out may
-	// still bring. room is signalled when there may be room for more (awaitRoom).
-	asks, capacity int
-	asked          int
-	room           chan struct{}
+	// asks is how many messages one ReceiveMessage asks for, answers how many
+	// one of every poller does, and capacity how many deliveries the ring takes
+	// at the most. asked is how many the requests that are out may still bring,
+	// and brought how many an answer brought lately. room is signalled when there
+	// may be room for more (awaitRoom).
+	asks, answers, capacity int
+	asked                   int
+	brought                 lately
+	room                    chan struct{}
 
-	// took is when a Fetch last took something out of the ring. waited is the
-	// longest the ring has had to wait for one lately, and waitedAt when that was
-	// (fetched). mu guards them, and asked.
+	// took is when a Fetch last took something out of the ring, and takes how
+	// much one took lately. unfilled reports that the last one found less than it
+	// had room for, or that there has been none yet. taken is how much all of them
+	// took, until that came to the consumer's Prefetch. waited is the longest the
+	// ring has had to wait for a Fetch lately, and waitedAt when that was
+	// (fetched). mu guards them, asked and brought.
 	took, waitedAt time.Time
+	takes          lately
+	unfilled       bool
+	taken          int
 	waited         time.Duration
 
 	// stale counts the superseded deliveries Fetch has dropped.
@@ -128,19 +137,20 @@ func (b *Backend) newSource(cfg mq.SourceConfig, enc *encoder, url string) (*sou
 		// delivery would be expired on admission.
 		return nil, errSourceLeaseGuard
 	}
-	// The ring takes one answer for each poller (awaitRoom).
 	src := &source{
 		b:        b,
 		cfg:      cfg,
 		enc:      enc,
 		url:      url,
 		deadline: deadline,
+		unfilled: true,
 		room:     make(chan struct{}, 1),
 		drops:    make(chan struct{}, 1),
 		stop:     make(chan struct{}),
 	}
 	src.asks = src.receiveSize(resolved.MaxMessages)
-	src.capacity = resolved.Pollers * src.asks
+	src.answers = resolved.Pollers * src.asks
+	src.capacity = max(src.answers, cfg.Prefetch+src.asks)
 	ring, err := driverkit.NewPushAdapter(driverkit.PushConfig{Capacity: src.capacity})
 	if err != nil {
 		return nil, err
@@ -156,8 +166,8 @@ func (b *Backend) newSource(cfg mq.SourceConfig, enc *encoder, url string) (*sou
 	return src, nil
 }
 
-// start launches the pollers, and on a FIFO queue what gives back the messages that
-// Fetch drops.
+// start launches the pollers, what keeps the windows of the deliveries in the ring
+// open, and on a FIFO queue what gives back the messages that Fetch drops.
 //
 // They deliberately do NOT take the opening context. They outlive the call
 // that started them — a source lives until Close — so a poller bound to the
@@ -166,10 +176,11 @@ func (b *Backend) newSource(cfg mq.SourceConfig, enc *encoder, url string) (*sou
 // one that has silently stopped consuming.
 func (s *source) start() {
 	n := s.b.cfg.resolve().Pollers
-	s.wg.Add(n)
+	s.wg.Add(n + 1)
 	for range n {
 		go s.poll()
 	}
+	go s.keepLooking()
 	if s.b.cfg.FIFO {
 		s.giving.Go(s.keepGivingBack)
 	}
@@ -315,6 +326,9 @@ func (s *source) round() error {
 	// reading is not taken before the request either: a long poll can park for
 	// up to WaitTime before the service answers, and none of that is lease.
 	answered := s.b.now()
+	s.mu.Lock()
+	s.brought.note(len(out.Messages))
+	s.mu.Unlock()
 	// undecodable collects the messages of this answer that cannot be
 	// handed out at all and are still on the queue. They are released only
 	// when Close interrupts the answer, with the rest of it in one call, so
@@ -885,12 +899,12 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 		if n == 0 {
 			return 0, err
 		}
-		s.tellRoom()
 		live, now := 0, s.b.now()
 		var back []*delivery
 		if oldest, ok := dst[0].Ref.(*delivery); ok {
-			s.fetched(now, oldest.received)
+			s.fetched(now, oldest.received, n, len(dst))
 		}
+		s.tellRoom()
 		for i := range n {
 			ref, ok := dst[i].Ref.(*delivery)
 			if ok && !ref.handover.CompareAndSwap(handoverQueued, handoverOut) {

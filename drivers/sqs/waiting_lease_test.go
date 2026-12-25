@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -303,7 +304,10 @@ func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
 // TestTheDriverHoldsOneAnswer: beyond what the consumer has taken, the driver
 // holds the messages of one ReceiveMessage for each poller and asks for no more
 // until there is room for all of them. It used to hold as many as the prefetch
-// and one answer more, and the other consumers of the queue did not get them.
+// and one answer more, and the other consumers of the queue did not get them. So a
+// program that wants one message, and sets MaxMessages and its prefetch to one,
+// makes the driver receive two in all. For a consumer that takes many at once see
+// TestTheDriverHoldsWhatAConsumerTakesAtOnce.
 func TestTheDriverHoldsOneAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		pollers, perAnswer, prefetch, want int
@@ -313,6 +317,8 @@ func TestTheDriverHoldsOneAnswer(t *testing.T) {
 		{pollers: 1, perAnswer: 10, prefetch: 1, want: 10},
 		{pollers: 3, perAnswer: 10, prefetch: 128, want: 30},
 		{pollers: 2, perAnswer: 4, prefetch: 128, want: 8},
+		{pollers: 1, perAnswer: 3, prefetch: 3, want: 3},
+		{pollers: 1, perAnswer: 1, prefetch: 1, want: 1},
 		{pollers: 1, perAnswer: 10, prefetch: 4, want: 4, fifo: true},
 	} {
 		t.Run(fmt.Sprintf("%d pollers of %d and a prefetch of %d, FIFO %v", tc.pollers, tc.perAnswer, tc.prefetch, tc.fifo), func(t *testing.T) {
@@ -326,21 +332,379 @@ func TestTheDriverHoldsOneAnswer(t *testing.T) {
 					h.publish(name, &mq.Message{Key: fmt.Appendf(nil, "g%d", i), Body: fmt.Appendf(nil, "m%d", i)})
 				}
 				c := h.consumer(name, tc.prefetch)
-				// The service answers in the order it was asked, so each poller
-				// has what it asked for once nothing moves any more.
-				synctest.Wait()
-				if got := h.invisible(name); got != tc.want {
-					t.Errorf("%d messages received with nothing taken, want %d", got, tc.want)
+				answer := tc.want / tc.pollers
+				for taken := range tc.want + 1 {
+					if taken > 0 {
+						h.receive(c, 1, time.Second)
+					}
+					// The service answers in the order it was asked, so each
+					// poller has what it asked for once nothing moves any more.
+					synctest.Wait()
+					if got, want := h.invisible(name), tc.want+taken/answer*answer; got != want {
+						t.Errorf("%d messages received with %d taken, want %d: an answer needs room for all of it", got, taken, want)
+					}
 				}
-				taken := h.receive(c, 1, time.Second)
-				synctest.Wait()
-				if got := h.invisible(name); got != tc.want {
-					t.Errorf("%d messages received with one taken, want %d still: an answer needs room for all of it", got, tc.want)
+			})
+		})
+	}
+}
+
+// takesAtOnce is a consumer that asks for several messages at a time, on a queue
+// with more of them than it takes.
+type takesAtOnce struct {
+	*harness
+	c     *mq.ConsumerHandle
+	name  string
+	taken int
+}
+
+func newTakesAtOnce(t *testing.T, api sqsapi.API, server *sqsfake.Server, prefetch, messages int) *takesAtOnce {
+	h := openOver(t, api, server, func(c *sq.Config) { c.Clock = bubbleClock{} })
+	name := topic(t, "many")
+	for i := range messages {
+		h.publish(name, &mq.Message{Body: fmt.Appendf(nil, "m%d", i)})
+	}
+	return &takesAtOnce{harness: h, c: h.consumer(name, prefetch), name: name}
+}
+
+// take takes up to n messages once the driver has all that it asks for, and
+// reports how many there were.
+func (a *takesAtOnce) take(n int) int {
+	synctest.Wait()
+	got, err := a.c.Receive(a.t.Context(), make([]mq.Delivery, n))
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	a.taken += got
+	return got
+}
+
+// waiting is how many messages the driver holds for the consumer.
+func (a *takesAtOnce) waiting() int {
+	synctest.Wait()
+	return a.invisible(a.name) - a.taken
+}
+
+// TestTheDriverHoldsWhatAConsumerTakesAtOnce: a consumer that asks for forty
+// messages at a time gets forty, once it has taken a few times all there was. It
+// got one answer each time, ten messages, for as long as the driver held no
+// more. The first forty, its prefetch, are the consumer's as it fills up, and the
+// driver finds out again after those. One that goes on to take them one by one
+// finds one answer again.
+func TestTheDriverHoldsWhatAConsumerTakesAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const prefetch = 40
+		server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+		a := newTakesAtOnce(t, server, server, prefetch, 300)
+		sizes := make([]int, 6)
+		for i := range sizes {
+			sizes[i] = a.take(prefetch)
+		}
+		if want := []int{10, 40, 10, 40, 40, 40}; !slices.Equal(sizes, want) {
+			t.Errorf("a consumer that asks for %d messages at a time gets %v, want %v", prefetch, sizes, want)
+		}
+		for range prefetch + 10 {
+			a.take(1)
+		}
+		if got := a.waiting(); got > 11 {
+			t.Errorf("the driver holds %d messages for a consumer that takes one at a time, want an answer and one at the most", got)
+		}
+	})
+}
+
+// shortAPI is a service that answers with fewer messages than it is asked for, as
+// SQS may: with no more than most, in as many of its first answers as short says.
+type shortAPI struct {
+	sqsapi.API
+	most  int32
+	short atomic.Int64
+}
+
+func newShortAPI(api sqsapi.API, most int32, short int64) *shortAPI {
+	a := &shortAPI{API: api, most: most}
+	a.short.Store(short)
+	return a
+}
+
+func (a *shortAPI) ReceiveMessage(ctx context.Context, in *sqs.ReceiveMessageInput, o ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	if a.short.Add(-1) >= 0 {
+		ask := *in
+		ask.MaxNumberOfMessages = min(ask.MaxNumberOfMessages, a.most)
+		in = &ask
+	}
+	return a.API.ReceiveMessage(ctx, in, o...)
+}
+
+// TestShortAnswersDoNotHoldBackAConsumerThatTakesSeveral: a consumer that asks for
+// eight messages at a time gets eight, although the service puts no more than one
+// or three into an answer. The driver asks again while those wait in it, up to four
+// times what the consumer takes. It waited for room for ten, which there was only
+// once nothing waited any more, so that each Receive got what one answer had
+// brought.
+func TestShortAnswersDoNotHoldBackAConsumerThatTakesSeveral(t *testing.T) {
+	const asks = 8
+	for _, most := range []int32{1, 3, 10} {
+		t.Run(fmt.Sprintf("%d to an answer", most), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				a := newTakesAtOnce(t, newShortAPI(server, most, math.MaxInt64), server, 40, 200)
+				sizes, waiting := make([]int, 10), make([]int, 10)
+				for i := range sizes {
+					sizes[i], waiting[i] = a.take(asks), a.waiting()
 				}
-				taken = append(taken, h.receive(c, tc.want-1, time.Second)...)
-				synctest.Wait()
-				if got := h.invisible(name); got != 2*tc.want {
-					t.Errorf("%d messages received with %d taken, want %d", got, len(taken), 2*tc.want)
+				if slices.Min(sizes) < asks {
+					t.Errorf("a consumer that asks for %d messages at a time gets %v, want %d each time", asks, sizes, asks)
+				}
+				if slices.Max(waiting) > 4*asks {
+					t.Errorf("the driver holds %v messages for it, want no more than %d", waiting, 4*asks)
+				}
+			})
+		})
+	}
+}
+
+// TestAFullAnswerAfterShortOnesIsLessThanOneTooMany: the driver goes by what the
+// last answers brought, and the next one may bring all that it asked for. That
+// makes less than one answer more than it means to hold, and in no case more than
+// the prefetch and one answer, as it was up to v1.1.6.
+func TestAFullAnswerAfterShortOnesIsLessThanOneTooMany(t *testing.T) {
+	for _, tc := range []struct {
+		prefetch, want int
+		short          int64
+	}{
+		{prefetch: 128, short: 9, want: 19},
+		{prefetch: 4, short: 4, want: 14},
+		// With five there is no room for a full answer.
+		{prefetch: 4, short: 9, want: 5},
+	} {
+		t.Run(fmt.Sprintf("a prefetch of %d and %d short answers", tc.prefetch, tc.short), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				a := newTakesAtOnce(t, newShortAPI(server, 1, tc.short), server, tc.prefetch, 100)
+				if got := a.waiting(); got != tc.want {
+					t.Errorf("the driver holds %d messages after up to %d answers of one message, and a full one if it asked again, want %d", got, tc.short, tc.want)
+				}
+			})
+		})
+	}
+}
+
+// TestTheDriverHoldsNoLessWhereItMayNotExtend: a consumer without
+// sqs:ChangeMessageVisibility finds as many at a time in the driver as any other.
+// With less there one slow batch made for small ones, those for a longer wait of
+// what the run holds, and a batch run lost half of its messages to the
+// dead-letter queue.
+func TestTheDriverHoldsNoLessWhereItMayNotExtend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const prefetch = 40
+		server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+		api := &watchedAPI{API: server, received: map[string]int{}}
+		a := newTakesAtOnce(t, api, server, prefetch, 800)
+		for range 5 {
+			a.take(prefetch)
+		}
+		if got := a.waiting(); got < prefetch {
+			t.Fatalf("the driver holds %d messages for a consumer that takes %d at a time, want as many", got, prefetch)
+		}
+		permit := func(allowed bool) {
+			api.mu.Lock()
+			api.refuses = !allowed
+			api.mu.Unlock()
+			// The driver asks for more time for what waits once half of it has gone.
+			time.Sleep(20 * time.Second)
+		}
+		permit(false)
+		a.take(prefetch)
+		a.take(prefetch)
+		if got := a.waiting(); got < prefetch {
+			t.Errorf("the driver holds %d messages while it may not extend them, want as many as the consumer takes at a time, %d", got, prefetch)
+		}
+		permit(true)
+		for range 4 {
+			a.take(prefetch)
+		}
+		if got := a.waiting(); got < prefetch {
+			t.Errorf("the driver holds %d messages now that it may extend them again, want as many as the consumer takes at a time, %d", got, prefetch)
+		}
+	})
+}
+
+// TestOneSlowCallDoesNotMakeTheNextOnesSmall: a program without
+// sqs:ChangeMessageVisibility takes up to a hundred messages at a time, and needs as
+// long for one as for a hundred. Once, it needs two thirds of a window, and the
+// service refuses the driver what that asks for meanwhile. While the driver held
+// less for such a consumer, each call brought ten messages from then on. A batch
+// run could not keep up any more with what it held, and half of its messages went
+// to the dead-letter queue.
+func TestOneSlowCallDoesNotMakeTheNextOnesSmall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const messages, takes, slow = 4000, 500 * time.Millisecond, 20 * time.Second
+		q := newSlowQueue(t, false, true)
+		q.api.API = &farAPI{API: q.server, trip: 10 * time.Millisecond}
+		for i := range messages {
+			q.publish(q.name, &mq.Message{Body: fmt.Appendf(nil, "m%d", i)})
+		}
+		c := q.consumer(q.name, 0)
+		ds := make([]mq.Delivery, 100)
+		calls := 0
+		for got := 0; got < messages; {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			n, err := c.Receive(ctx, ds)
+			cancel()
+			if err != nil {
+				t.Fatalf("Receive = %v after %d of %d messages, want all of them", err, got, messages)
+			}
+			if calls++; calls == 10 {
+				time.Sleep(slow - takes)
+			}
+			time.Sleep(takes)
+			for i := range n {
+				if err := ds[i].Ack(); err != nil {
+					t.Errorf("Ack of %s = %v, want nil", ds[i].Body, err)
+				}
+			}
+			got += n
+		}
+		if most := messages / len(ds) * 3 / 2; calls > most {
+			t.Errorf("the messages came in %d calls, want no more than %d", calls, most)
+		}
+	})
+}
+
+// farAPI is a service at a distance: each request takes a round trip.
+type farAPI struct {
+	sqsapi.API
+	trip time.Duration
+}
+
+func (a *farAPI) ReceiveMessage(ctx context.Context, in *sqs.ReceiveMessageInput, o ...func(*sqs.Options)) (*sqs.ReceiveMessageOutput, error) {
+	time.Sleep(a.trip)
+	return a.API.ReceiveMessage(ctx, in, o...)
+}
+
+func (a *farAPI) DeleteMessage(ctx context.Context, in *sqs.DeleteMessageInput, o ...func(*sqs.Options)) (*sqs.DeleteMessageOutput, error) {
+	time.Sleep(a.trip)
+	return a.API.DeleteMessage(ctx, in, o...)
+}
+
+func (a *farAPI) DeleteMessageBatch(ctx context.Context, in *sqs.DeleteMessageBatchInput, o ...func(*sqs.Options)) (*sqs.DeleteMessageBatchOutput, error) {
+	time.Sleep(a.trip)
+	return a.API.DeleteMessageBatch(ctx, in, o...)
+}
+
+func (a *farAPI) ChangeMessageVisibility(ctx context.Context, in *sqs.ChangeMessageVisibilityInput, o ...func(*sqs.Options)) (*sqs.ChangeMessageVisibilityOutput, error) {
+	time.Sleep(a.trip)
+	return a.API.ChangeMessageVisibility(ctx, in, o...)
+}
+
+func (a *farAPI) ChangeMessageVisibilityBatch(ctx context.Context, in *sqs.ChangeMessageVisibilityBatchInput, o ...func(*sqs.Options)) (*sqs.ChangeMessageVisibilityBatchOutput, error) {
+	time.Sleep(a.trip)
+	return a.API.ChangeMessageVisibilityBatch(ctx, in, o...)
+}
+
+// TestTheDriverDoesNotHoldBackABatchRun: a batch handler takes as long however
+// many messages it is given, as a bulk insert does, and a batch is what one fetch
+// found in the driver. With too few there the batches fall apart into a message or
+// two each, and the run takes that much longer. One poller has to be enough for
+// several workers, as it was when the driver held as many as the prefetch.
+func TestTheDriverDoesNotHoldBackABatchRun(t *testing.T) {
+	const messages, answer, runs = 2000, 10, 5
+	for _, tc := range []struct {
+		workers int
+		takes   time.Duration
+	}{{1, 500 * time.Millisecond}, {4, 50 * time.Millisecond}} {
+		t.Run(fmt.Sprintf("%d workers and %v a batch", tc.workers, tc.takes), func(t *testing.T) {
+			var handled, batches atomic.Int64
+			// How the batches fall depends on which goroutine is the first at an
+			// instant, so it is the sum of several runs that counts.
+			for range runs {
+				synctest.Test(t, func(t *testing.T) {
+					server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+					h := openOver(t, &farAPI{API: server, trip: 10 * time.Millisecond}, server, func(c *sq.Config) { c.Clock = bubbleClock{} })
+					name := topic(t, "batches")
+					for i := range messages {
+						h.publish(name, &mq.Message{Body: fmt.Appendf(nil, "m%d", i)})
+					}
+					ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+					defer cancel()
+					var n atomic.Int64
+					err := h.consumer(name, 0).RunBatch(ctx, mq.BatchHandlerFunc(func(_ context.Context, ds []*mq.Delivery) error {
+						time.Sleep(tc.takes)
+						batches.Add(1)
+						if n.Add(int64(len(ds))) >= messages {
+							cancel()
+						}
+						return nil
+					}), mq.WithConcurrency(tc.workers))
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("RunBatch = %v, want context.Canceled", err)
+					}
+					handled.Add(n.Load())
+				})
+			}
+			if handled.Load() != runs*messages {
+				t.Errorf("%d messages were handled, want all %d", handled.Load(), runs*messages)
+			}
+			const answers = runs * messages / answer
+			// The race detector has the scheduler pick goroutines at random. A fetch
+			// that waits then often runs before the poller has pushed more than the
+			// first messages of an answer, so there are more batches however large the
+			// ring is, and their number says nothing.
+			if most := int64(answers * 3 / 2); !raceEnabled && batches.Load() > most {
+				t.Errorf("there were %d batches, want no more than %d: the service sent the messages in %d answers", batches.Load(), most, answers)
+			}
+		})
+	}
+}
+
+// TestTheDriverHoldsOneAnswerForARunThatHasFilledUp is the other side. A run with
+// one worker takes all there is until it has its prefetch, and one message at a
+// time after that. The driver then holds no more than one answer for it, from the
+// first of those on, so that another consumer finds the rest in the queue. When
+// the service puts one or three messages into an answer, that is one or three: the
+// run finds enough, so the driver does not ask again while any of them waits.
+func TestTheDriverHoldsOneAnswerForARunThatHasFilledUp(t *testing.T) {
+	for _, tc := range []struct{ answer, prefetch, most int }{
+		{answer: 10, prefetch: 100, most: 10},
+		{answer: 3, prefetch: 39, most: 3},
+		{answer: 1, prefetch: 20, most: 1},
+		// The run leaves two of the answer that fills it, and the driver was asking
+		// for the next one already.
+		{answer: 3, prefetch: 40, most: 5},
+	} {
+		t.Run(fmt.Sprintf("%d to an answer and a prefetch of %d", tc.answer, tc.prefetch), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const messages, takes = 500, time.Second
+				server := sqsfake.New(sqsfake.Options{Start: time.Now(), StaleHandleDeletes: true})
+				api := &farAPI{API: newShortAPI(server, int32(tc.answer), math.MaxInt64), trip: 10 * time.Millisecond}
+				h := openOver(t, api, server, func(c *sq.Config) { c.Clock = bubbleClock{} })
+				name := topic(t, "one")
+				for i := range messages {
+					h.publish(name, &mq.Message{Body: fmt.Appendf(nil, "m%d", i)})
+				}
+				c := h.consumer(name, tc.prefetch)
+				ctx, cancel := context.WithCancel(t.Context())
+				ran := make(chan error, 1)
+				go func() {
+					ran <- c.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+						time.Sleep(takes)
+						return nil
+					}))
+				}()
+				time.Sleep(takes / 2)
+				if got := c.Stats().InFlight; got != int64(tc.prefetch) {
+					t.Fatalf("the run holds %d messages by now, want its prefetch of %d", got, tc.prefetch)
+				}
+				for n := range 30 {
+					synctest.Wait()
+					if got := h.invisible(name) - int(c.Stats().InFlight); got > tc.most || n > 5 && got > tc.answer {
+						t.Errorf("the driver holds %d messages after %d were handled, want no more than %d, and one answer (%d) later on", got, n, tc.most, tc.answer)
+					}
+					time.Sleep(takes)
+				}
+				cancel()
+				if err := <-ran; !errors.Is(err, context.Canceled) {
+					t.Errorf("Run = %v, want context.Canceled", err)
 				}
 			})
 		})
@@ -382,7 +746,7 @@ func TestEachPollerAsksOnceThereIsRoom(t *testing.T) {
 		for i := range 40 {
 			h.publish(name, &mq.Message{Body: fmt.Appendf(nil, "m%d", i)})
 		}
-		c := h.consumer(name, 128)
+		c := h.consumer(name, 20)
 		wantAsking := func(want int32, when string) {
 			t.Helper()
 			synctest.Wait()
@@ -437,6 +801,28 @@ func TestTheDriverKeepsWhatWaitsForAFetch(t *testing.T) {
 				}
 				if err := d.Ack(); err != nil {
 					t.Errorf("Ack = %v", err)
+				}
+			}
+			if most := api.most(); most != 1 {
+				t.Errorf("a message was received %d times, want once", most)
+			}
+		})
+	})
+	t.Run("a slow consumer, with the poller out asking", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			api, h, name := open(t)
+			c := h.consumer(name, 40)
+			// The queue is empty by the time that the driver has room for another
+			// answer beside what waits, and the poller asks and asks.
+			for _, n := range []int{3, 3, 3, 1} {
+				time.Sleep(window * 9 / 10)
+				for _, d := range h.receive(c, n, time.Second) {
+					if left := time.Until(d.Info().LeaseExpires); left < window/3 {
+						t.Errorf("%s is handed out with %v of its lease left, want at least a third of %v", d.Body, left, window)
+					}
+					if err := d.Ack(); err != nil {
+						t.Errorf("Ack = %v", err)
+					}
 				}
 			}
 			if most := api.most(); most != 1 {
@@ -679,6 +1065,7 @@ func TestTheDriverExtendsWindowsInTime(t *testing.T) {
 	}{
 		{pollers: 1, answer: 2 * time.Second, all: true},
 		{pollers: 5, answer: 10 * time.Millisecond, all: true},
+		{pollers: 40, answer: time.Second, all: true},
 		{pollers: 10, answer: 7 * time.Second},
 		{pollers: 10, there: 5 * time.Second},
 	} {

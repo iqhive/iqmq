@@ -237,40 +237,50 @@ func TestAnOutageDoesNotCostAnOrderedRunItsMessages(t *testing.T) {
 
 // TestAnOutageThatLetsACallThroughCostsAnOrderedRunNoMoreThanItUsedTo: as above,
 // but one call in twenty succeeds, so every now and then a lane goes on and the
-// run fetches a message. By then the windows of all that waits in the driver
-// have closed. It drops them and receives them again, and each time that uses
-// one of the receipts the redrive policy allows. The lanes are wide when the run
-// finds out that it may not extend a window. It has to count what is on them, or
-// it fetches whenever any of its workers is done.
+// run fetches messages. By then the windows of all that waits in the driver have
+// closed. It drops them and receives them again, and each time that uses one of
+// the receipts the redrive policy allows. The lanes are wide when the run finds
+// out that it may not extend a window. It has to count what is on them, or it
+// fetches whenever any of its workers is done.
 //
-// The driver holds one answer for each poller, so ten messages are at stake each
-// time, and 20 at the most ended as dead letters in 1,300 runs. Without the count
-// 60 do. While the driver held a Prefetch and an answer more, 130 did in three
-// runs of five.
+// Chance has a part in which lane goes on, so this takes the middle one of three
+// outages. None or 10 messages end as dead letters in each of them, and up to 80 in
+// 1 of 30 when the race detector has the scheduler pick goroutines at random.
+// Without the count it is 60 in every one. v1.1.6 lost 140 at the least, and 299 in
+// nine outages of ten. Its runner counts nothing, and with this driver it lost up
+// to 110.
 func TestAnOutageThatLetsACallThroughCostsAnOrderedRunNoMoreThanItUsedTo(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		const messages, most, outage = 300, 40, 10 * time.Minute
-		q := newSlowQueue(t, false, true)
-		q.fill(messages)
-		c := q.consumer(q.name, 0)
-		ctx, cancel := context.WithTimeout(t.Context(), outage+5*time.Minute)
-		defer cancel()
-		start := time.Now()
-		var calls atomic.Int64
-		err := c.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
-			if n := calls.Add(1); n%20 != 0 && time.Since(start) < outage {
-				return errors.New("it is down")
+	const messages, outage = 300, 10 * time.Minute
+	most := 40
+	if _, old := orderedRunsLoseTheirLeases(t); old {
+		most = 140
+	}
+	dead := make([]int, 3)
+	for i := range dead {
+		synctest.Test(t, func(t *testing.T) {
+			q := newSlowQueue(t, false, true)
+			q.fill(messages)
+			c := q.consumer(q.name, 0)
+			ctx, cancel := context.WithTimeout(t.Context(), outage+5*time.Minute)
+			defer cancel()
+			start := time.Now()
+			var calls atomic.Int64
+			err := c.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+				if n := calls.Add(1); n%20 != 0 && time.Since(start) < outage {
+					return errors.New("it is down")
+				}
+				return nil
+			}), mq.WithOrderingByKey(), mq.WithConcurrency(4), mq.WithMaxAttempts(1000),
+				mq.WithRetryBackoff(mq.ConstantBackoff(5*time.Second)))
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("Run = %v, want context.DeadlineExceeded", err)
 			}
-			return nil
-		}), mq.WithOrderingByKey(), mq.WithConcurrency(4), mq.WithMaxAttempts(1000),
-			mq.WithRetryBackoff(mq.ConstantBackoff(5*time.Second)))
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("Run = %v, want context.DeadlineExceeded", err)
-		}
-		if dead := q.server.Bodies(q.dead); len(dead) > most {
-			t.Errorf("%d of the %d messages are in the dead-letter queue, want %d at most", len(dead), messages, most)
-		}
-	})
+			dead[i] = len(q.server.Bodies(q.dead))
+		})
+	}
+	if slices.Sort(dead); dead[1] > most {
+		t.Errorf("%d of the %d messages are in the dead-letter queue after each outage, want %d at most after two of them", dead, messages, most)
+	}
 }
 
 // TestAnOutageDoesNotCostARunThatLostItsPermission: as above, for a consumer that

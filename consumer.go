@@ -17,8 +17,8 @@ import (
 // The prefetch defaults and limits.
 const (
 	// DefaultPrefetch is the portable default. A driver may prefetch
-	// fewer. The SQS driver receives one answer for each of its pollers ahead
-	// of it, and its page says how many messages that is.
+	// fewer. The SQS driver receives messages ahead of it, and its page says
+	// how many.
 	DefaultPrefetch = 128
 	// MaxPrefetch bounds what a caller may ask for. A prefetch is a promise
 	// to hold that many unsettled messages in memory, so it is bounded like

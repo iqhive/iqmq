@@ -196,7 +196,8 @@ type Config struct {
 	// Pollers is how many concurrent ReceiveMessage loops one source runs.
 	// Zero means DefaultPollers. Each one is a long poll, so N pollers is
 	// N concurrent requests, and up to N*MaxMessages messages that the source
-	// holds ahead of the consumer's Prefetch.
+	// holds ahead of the consumer's Prefetch. It holds more for a consumer that
+	// takes several at once (docs/drivers/sqs.md, Consume path).
 	Pollers int
 	// MaxMessages is how many messages one ReceiveMessage asks for. Zero
 	// means MaxBatchEntries, which is the service's maximum. On a FIFO queue a
