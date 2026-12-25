@@ -170,11 +170,10 @@ protocol has, because **it grants no lease of its own**. An unsettled delivery
 is this receiver's for as long as the link lives. RabbitMQ still takes one back
 after its consumer timeout: `consumer_timeout`, 30 minutes by default, or a
 quorum queue's `consumer-timeout` policy or `x-consumer-timeout` argument. On
-4.3 it then sends that consumer nothing more, while `Health` stays Ready (the
-root reviewer's probe, 4.3.5, a 5 s timeout). So the driver reports the timeout
-as each delivery's lease: `DeliveryInfo.LeaseExpires` is the delivery's
-`ReceivedAt` plus `Config.ConsumerTimeout`, 30 minutes when that is zero, and
-no lease when it is negative, for a broker without a timeout. When several
+4.3 it also stops sending to that consumer, as described below. So the driver
+reports the timeout as each delivery's lease: `DeliveryInfo.LeaseExpires` is the
+delivery's `ReceivedAt` plus `Config.ConsumerTimeout`, 30 minutes when that is
+zero, and no lease when it is negative, for a broker without a timeout. When several
 apply, a queue's policy shorter than the global setting for example, use the
 shortest: a value shorter than the broker's only gives a hold back sooner, and
 a longer one lets the broker take the delivery first. RabbitMQ before 4.3
@@ -188,6 +187,15 @@ in the module. `Run` reads it to give back what it holds in time (see the
 delayed `Nack` row below), and `WithLeaseDeadline` ends a handler's context at
 it. Up to v1.1.2 no lease was reported. `Config.Credit` (default 100) caps what
 one source may hold whatever prefetch the core resolved.
+
+**A handler that runs past the consumer timeout stops its whole consumer until it
+returns.** RabbitMQ 4.3 sends that consumer nothing more until every delivery it
+took back is settled, while `Health` stays Ready (measured on 4.3.5). The timeout
+counts from when RabbitMQ sent the message, so give a slow consumer a `Prefetch` it
+can work through in that time. After a late `Ack` RabbitMQ goes on at once. After a
+late `Nack` it waits for new credit as well, which the driver issues with the `Nack`.
+Up to v1.1.6 the driver issued it with its next fetch only, so a handler that failed
+after the timeout could leave a waiting consumer without another message.
 
 **A program that takes a few messages and exits needs a small `Prefetch`, such as
 the number it takes.** For `iqmq sub --max 1` that is `--prefetch 1`. RabbitMQ

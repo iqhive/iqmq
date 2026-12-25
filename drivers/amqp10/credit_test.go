@@ -7,8 +7,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	amqp "github.com/iqhive/go-amqp"
+
 	mq "github.com/iqhive/iqmq"
 	aq "github.com/iqhive/iqmq/drivers/amqp10"
+	"github.com/iqhive/iqmq/drivers/amqp10/internal/client"
 )
 
 // The credit accounting. The invariant is
@@ -235,6 +238,94 @@ func TestCreditWindowResetsOnAReconnection(t *testing.T) {
 	if err := src.Settler().Ack(context.Background(), &fresh); err != nil {
 		t.Fatalf("Ack: %v", err)
 	}
+}
+
+// TestAGiveBackIssuesItsCreditToAWaitingFetch settles a delivery while a fetch
+// waits on the link, which is what a consumer with nothing else to do does.
+//
+// The credit went out with the next fetch only. RabbitMQ 4.3 waits for new credit
+// after a give-back that came later than its consumer timeout, so that fetch waited
+// for good. A consumer that has stopped fetching is to give back what it holds, and
+// must not be sent more for it.
+func TestAGiveBackIssuesItsCreditToAWaitingFetch(t *testing.T) {
+	nack := func(set mq.Settler, d *mq.DriverDelivery) error {
+		return set.Nack(context.Background(), d, mq.NackOptions{})
+	}
+	ack := func(set mq.Settler, d *mq.DriverDelivery) error { return set.Ack(context.Background(), d) }
+	for _, tc := range []struct {
+		name   string
+		lease  time.Duration
+		waits  bool
+		settle func(mq.Settler, *mq.DriverDelivery) error
+		credit uint32
+	}{
+		{"a give-back", time.Minute, true, nack, 2},
+		{"a give-back while no fetch waits", time.Minute, false, nack, 1},
+		{"a give-back to a broker without a lease", 0, true, nack, 1},
+		{"an acknowledgement", time.Minute, true, ack, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p := testProfile()
+				p.DeliveryLease = tc.lease
+				f := open(t, p, aq.Config{})
+				src := f.source(mq.SourceConfig{Prefetch: 2})
+				rcv, d := deliverAndFetch(t, f, src, "tag-0", "x")
+				fetch := func(ctx context.Context) {
+					_, _ = src.Fetch(ctx, make([]mq.DriverDelivery, 1))
+				}
+				waiting, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.waits {
+					go fetch(waiting)
+					synctest.Wait()
+				}
+				if err := tc.settle(src.Settler(), &d); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if got := rcv.Credit(); got != tc.credit {
+					t.Errorf("the peer has %d credit once the delivery is settled, want %d", got, tc.credit)
+				}
+				cancel()
+				synctest.Wait()
+				next, end := context.WithCancel(t.Context())
+				defer end()
+				go fetch(next)
+				synctest.Wait()
+				if got, stats := rcv.Credit(), src.CreditStats(); got != 2 || stats.Issued != 2 || stats.Held != 0 {
+					t.Errorf("the peer has %d credit in the next fetch and the window is %+v, want the prefetch of 2", got, stats)
+				}
+			})
+		})
+	}
+}
+
+// TestAFailedMoveIssuesItsCreditToAWaitingFetch is the same for a delivery that
+// the driver gives back itself, because it could neither be decoded nor be moved to
+// the back of its queue. It may have lain in the prefetch for longer than the
+// broker's timeout.
+func TestAFailedMoveIssuesItsCreditToAWaitingFetch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := testProfile()
+		p.Undecodable, p.DeliveryLease = aq.UndecodableToBack, time.Minute
+		f := open(t, p, aq.Config{})
+		f.peer.PlanSends(client.SendPlan{State: &amqp.StateRejected{}})
+		src := f.source(mq.SourceConfig{Prefetch: 2})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() { _, _ = src.Fetch(ctx, make([]mq.DriverDelivery, 1)) }()
+		synctest.Wait()
+		rcv := f.receiver(budget)
+		rcv.Deliver(movedBefore("tag-0", nil))
+		synctest.Wait()
+		if ds := rcv.Dispositions(); len(ds) != 1 || ds[0].Disposition.Outcome != client.OutcomeModified {
+			t.Fatalf("the source settled %+v, want one delivery given back", ds)
+		}
+		if got := rcv.Credit(); got != 2 {
+			t.Errorf("the peer has %d credit once the delivery has gone back, want the prefetch of 2", got)
+		}
+	})
 }
 
 // unconfirmedAck acknowledges d on a link whose dispositions are held, so the

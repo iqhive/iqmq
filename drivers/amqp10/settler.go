@@ -350,7 +350,12 @@ func (s *settler) finish(ctx context.Context, d *mq.DriverDelivery, h *held, op 
 	if err == nil {
 		_ = s.src.table.Complete(d.Token, nil)
 		s.src.forget(h)
-		s.src.window.freed(h.epoch)
+		switch disp.Outcome {
+		case client.OutcomeReleased, client.OutcomeModified:
+			s.src.gaveBack(h.rcv, h.epoch)
+		default:
+			s.src.window.freed(h.epoch)
+		}
 		return nil
 	}
 	ctxEnded := errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)

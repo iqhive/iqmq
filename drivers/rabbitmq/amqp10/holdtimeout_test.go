@@ -15,6 +15,70 @@ import (
 	"github.com/iqhive/iqmq/dsn"
 )
 
+// TestLateNacksDoNotStopTheConsumerOnABroker gives two messages back after the
+// consumer timeout, while the consumer already waits for the next one.
+//
+// RabbitMQ 4.3 had taken both at the timeout. It then sends a consumer nothing more
+// until both are settled, and after a Nack it waits for new credit as well, which
+// the driver did not issue. The consumer stood still for good, with Health Ready.
+func TestLateNacksDoNotStopTheConsumerOnABroker(t *testing.T) {
+	addr, container := brokerOrSkip(t)
+	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+		t.Skipf("drivers/amqp10 %s issues no credit with a give-back", v)
+	}
+	const timeout = 3 * time.Second
+	prefix := "iqmq-test-late-" + strconv.FormatInt(time.Now().UnixNano(), 36) + "."
+	queue := undecodableQueue(t, container, prefix, "quorum")
+	policy := prefix + "consumer-timeout"
+	docker(t, container, "rabbitmqctl", "set_policy", policy, "^"+queue+"$",
+		`{"consumer-timeout":`+strconv.FormatInt(timeout.Milliseconds(), 10)+`}`, "--apply-to", "queues")
+	t.Cleanup(func() { docker(t, container, "rabbitmqctl", "clear_policy", policy) })
+	cl, err := rmq10.Open(t.Context(), rmq10.Config{
+		Addrs: []string{addr}, Username: "guest", Password: dsn.Secret("guest"),
+		InsecurePlainSASL: true, Prefix: prefix, ConsumerTimeout: timeout,
+	})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = cl.Close() }()
+	cons, err := cl.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders", Subscription: "workers", Prefetch: 3})
+	if err != nil {
+		t.Fatalf("Consumer: %v", err)
+	}
+	late := make([]mq.Delivery, 2)
+	for i := range late {
+		if err := cl.Publish(t.Context(), "orders", &mq.Message{Body: []byte("late")}); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		late[i] = receiveWithin(t, cons)
+	}
+	next := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 4*timeout)
+		defer cancel()
+		var err error
+		for range late {
+			ds := make([]mq.Delivery, 1)
+			if _, err = cons.Receive(ctx, ds); err != nil {
+				break
+			}
+			if err = ds[0].Ack(); err != nil {
+				break
+			}
+		}
+		next <- err
+	}()
+	time.Sleep(timeout * 3 / 2)
+	for i := range late {
+		if err := late[i].Nack(); err != nil {
+			t.Errorf("Nack after the timeout: %v", err)
+		}
+	}
+	if err := <-next; err != nil {
+		t.Errorf("the messages after the late Nacks: %v", err)
+	}
+}
+
 // TestAHoldIsCutInsideTheConsumerTimeoutOnABroker is a delivery Run holds for
 // longer than the broker's consumer timeout, over AMQP 1.0 on RabbitMQ 4.3: a
 // `consumer-timeout` policy of 10 s on a quorum queue, Config.ConsumerTimeout

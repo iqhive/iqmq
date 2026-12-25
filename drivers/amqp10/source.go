@@ -115,6 +115,10 @@ type Source struct {
 	// fetch, and a settlement is what frees the room a parked fetch is
 	// waiting for.
 	fetchMu sync.Mutex
+	// fetching is set while a Fetch runs, for [Source.gaveBack]: before the fetch
+	// tops the window up, so that a give-back which does not see it yet has freed
+	// its slot in time for that top-up.
+	fetching atomic.Bool
 
 	// The per-source diagnostics. Each counts something the portable API
 	// cannot see.
@@ -258,6 +262,8 @@ func (s *Source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 	}
 	s.fetchMu.Lock()
 	defer s.fetchMu.Unlock()
+	s.fetching.Store(true)
+	defer s.fetching.Store(false)
 	for {
 		if err := s.checkFetch(ctx); err != nil {
 			return 0, err
@@ -600,7 +606,7 @@ func (s *Source) giveBackUndecodable(rcv client.Receiver, m *amqp.Message, epoch
 		return
 	}
 	if s.offFetch(func() {
-		defer s.window.freed(epoch)
+		defer s.gaveBack(rcv, epoch)
 		switch rule {
 		case UndecodableToBack:
 			s.toBack(rcv, m)
@@ -619,6 +625,25 @@ func (s *Source) giveBackUndecodable(rcv client.Receiver, m *amqp.Message, epoch
 	}
 	// The source is closing, and its close's detach gives the delivery back.
 	s.window.freed(epoch)
+}
+
+// gaveBack frees the slot of a delivery that has gone back to its queue. When the
+// broker has a lease ([Profile.DeliveryLease]) and a fetch is under way, it issues
+// the credit for the slot at once.
+//
+// RabbitMQ 4.3 takes back what a consumer holds past the consumer timeout, and
+// sends that consumer nothing more until each such delivery is settled. When the
+// last of them is given back rather than accepted or rejected, it waits for new
+// credit as well (measured on 4.3.5), and a fetch that waits on the link issues
+// none. When no fetch is under way the next one does: a consumer that stops would
+// only be sent more to give back, which a quorum queue of RabbitMQ 4.0 to 4.2
+// counts towards its delivery limit.
+func (s *Source) gaveBack(rcv client.Receiver, epoch uint64) {
+	s.window.freed(epoch)
+	if s.b.profile.DeliveryLease > 0 && s.fetching.Load() {
+		// One that fails has lost its link, which the fetch hears of too.
+		_, _ = s.window.topUp(rcv, epoch)
+	}
 }
 
 // moveLater has a delivery that was moved to the back before wait before it is
