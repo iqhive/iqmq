@@ -3,6 +3,7 @@ package amqp10_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -896,6 +897,101 @@ func TestSourceCloseReleasesWhatItHandedOut(t *testing.T) {
 	}
 	if !rcv.Detached() {
 		t.Error("the close did not detach the link, which is what returns anything the release missed to the node")
+	}
+}
+
+// TestSourceCloseTakesItsCreditBackFirst closes a source with a delivery in a
+// caller's hands, in the library's, or none, and with credit left or without.
+//
+// RabbitMQ gave a released delivery straight back to the link that closed, on the
+// credit it had left, and took it back again with the detach. A quorum queue of
+// RabbitMQ 4.0 to 4.2 counted both towards its delivery limit.
+func TestSourceCloseTakesItsCreditBackFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		product      string
+		prefetch     int
+		held, unseen int
+		want         int
+	}{
+		{name: "one in the library's hands", product: "RabbitMQ", prefetch: 4, unseen: 1, want: 1},
+		{name: "one in a caller's", product: "RabbitMQ", prefetch: 4, held: 1, want: 1},
+		{name: "no credit left", product: "RabbitMQ", prefetch: 2, held: 1, unseen: 1},
+		{name: "nothing to give back", product: "RabbitMQ", prefetch: 4},
+		{name: "a broker that does not count", product: "apache-activemq-artemis", prefetch: 4, held: 1, unseen: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := openWith(t, testProfile(), aq.Config{}, newPeerWith(map[string]any{"product": tc.product}))
+			src := f.source(mq.SourceConfig{Prefetch: tc.prefetch})
+			rcv, d := deliverAndFetch(t, f, src, "settled", "x")
+			if err := src.Settler().Ack(context.Background(), &d); err != nil {
+				t.Fatalf("Ack: %v", err)
+			}
+			if tc.held > 0 {
+				rcv.Deliver(message("held", "x"))
+				_ = fetchOne(t, src, budget)
+			}
+			if tc.unseen > 0 {
+				rcv.Deliver(message("unseen", "x"))
+			}
+			if err := src.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got := rcv.Drains(); got != tc.want {
+				t.Errorf("the close asked for its credit %d time(s), want %d: that costs a round trip", got, tc.want)
+			}
+			released := rcv.Dispositions()[1:]
+			if want := tc.held + tc.unseen; len(released) != want {
+				t.Errorf("the close gave back %+v, want %d", released, want)
+			}
+			for _, disp := range released {
+				if disp.Credit > 0 && tc.product == "RabbitMQ" {
+					t.Errorf("%s was released with %d credit left, on which it comes straight back", disp.Tag, disp.Credit)
+				}
+			}
+		})
+	}
+}
+
+// TestSourceCloseReleasesWhatArrivesWhileItWaitsForItsCredit has the peer send one
+// more message before it answers the close, and in the second case not answer.
+func TestSourceCloseReleasesWhatArrivesWhileItWaitsForItsCredit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		answers bool
+	}{{"an answer", true}, {"no answer", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := openWith(t, testProfile(), aq.Config{OperationTimeout: 600 * time.Millisecond},
+				newPeerWith(map[string]any{"product": "RabbitMQ"}))
+			src := f.source(mq.SourceConfig{Prefetch: 4})
+			rcv, _ := deliverAndFetch(t, f, src, "held", "x")
+			answer := rcv.HoldDrains()
+			defer answer()
+			closed := make(chan error, 1)
+			go func() { closed <- src.Close() }()
+			waitFor(t, budget, "the close to ask for its credit", func() bool { return rcv.Drains() == 1 })
+			rcv.Deliver(message("late", "x"))
+			if tc.answers {
+				answer()
+			}
+			select {
+			case err := <-closed:
+				if err != nil {
+					t.Errorf("Close: %v", err)
+				}
+			case <-time.After(budget):
+				t.Fatal("Close did not return")
+			}
+			disps := rcv.Dispositions()
+			got := make([]string, 0, len(disps))
+			for _, disp := range disps {
+				got = append(got, disp.Tag)
+			}
+			slices.Sort(got)
+			if !slices.Equal(got, []string{"held", "late"}) {
+				t.Errorf("the close gave back %q, want what the caller held and what came late", got)
+			}
+		})
 	}
 }
 

@@ -189,6 +189,24 @@ delayed `Nack` row below), and `WithLeaseDeadline` ends a handler's context at
 it. Up to v1.1.2 no lease was reported. `Config.Credit` (default 100) caps what
 one source may hold whatever prefetch the core resolved.
 
+**A program that takes a few messages and exits needs a small `Prefetch`, such as
+the number it takes.** For `iqmq sub --max 1` that is `--prefetch 1`. RabbitMQ
+hands a consumer up to 100 messages ahead of its handler, and a consumer that
+closes gives back those it has not handled. RabbitMQ 4.0 to 4.2 counts that
+towards a quorum queue's delivery limit, 20 by default. A message that more than
+20 such programs have given back is dropped, or dead-lettered, although no
+handler has seen it. On 4.0.9 and 4.2.9, 45 consumers that each took one of 40
+messages received 21 of them, and the queue dropped the other 19. With a
+`Prefetch` of 5 or 1 they received all 40. RabbitMQ 4.3 does not count it.
+What a stopped `Run` had fetched goes back with a `Nack`, which every version
+counts on a quorum queue.
+
+Up to v1.1.6 each such close counted twice, so 11 of the 40 arrived, and on a
+classic queue of 4.3 it added one to the message's `Attempt`. A released message
+came straight back on the credit the link had left, and the detach returned it
+once more. The driver takes that credit back first, which adds a round trip to a
+`Close` that has something to give back.
+
 `DeliveryInfo.Attempt` is the AMQP header's `delivery-count` **plus one** — the
 header counts redeliveries, so Attempt is 1 on a first delivery. That is a
 **protocol field of the header section** rather than RabbitMQ's

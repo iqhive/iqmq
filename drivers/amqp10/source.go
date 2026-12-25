@@ -2,6 +2,7 @@ package amqp10
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -902,7 +903,8 @@ func (s *Source) Settler() mq.Settler { return s.set }
 //     on the LIVE link — this is the specification's "requeues or abandons everything it has
 //     handed out", and it is what turns "when the link goes away" into "now";
 //  3. whatever the library still holds prefetched, released too, because those
-//     are deliveries the peer has spent credit on and nobody has seen;
+//     are deliveries the peer has spent credit on and nobody has seen. On RabbitMQ
+//     the link's credit goes back before both ([Source.releaseAll]);
 //  4. the detach, which wakes the Fetch parked in Receive and, in AMQP 1.0,
 //     returns every remaining unsettled delivery to the node — so the sweep
 //     above is a promptness measure and the detach is the correctness backstop;
@@ -942,14 +944,7 @@ func (s *Source) Close() error {
 	close(s.movesEnded)
 
 	if link != nil {
-		s.releaseOutstanding(ctx, link.rcv)
-		for {
-			m := link.rcv.Prefetched()
-			if m == nil {
-				break
-			}
-			s.release(ctx, link.rcv, m, false)
-		}
+		s.releaseAll(ctx, link.rcv)
 	}
 	err := detachReceiver(ctx, link)
 	if derr := s.dead.close(ctx); derr != nil && err == nil {
@@ -999,6 +994,40 @@ func (s *Source) outstanding() []*held {
 		}
 	}
 	return out
+}
+
+// releaseAll hands back what this source has handed out and nobody settled, and
+// what the library holds and no fetch has taken.
+//
+// RabbitMQ sends a released delivery out again on whatever credit the link has
+// left, and takes it back a second time with the detach. A quorum queue of RabbitMQ
+// 4.0 to 4.2 counted both towards its delivery limit, and a classic queue of 4.3
+// counted the second as a failed attempt. So the credit goes back first. That costs
+// a round trip, and is left out when there is no credit or nothing to give back.
+// Artemis and Classic count neither, and do not answer go-amqp's drain.
+func (s *Source) releaseAll(ctx context.Context, rcv client.Receiver) {
+	unseen := prefetched(nil, rcv)
+	w := s.window.stats()
+	if w.Held+len(unseen) > 0 && w.Issued > len(unseen) && strings.EqualFold(s.b.facts.Product, "RabbitMQ") {
+		// go-amqp sends nothing under a context that has ended, so an answer
+		// that does not come has to leave the releases time.
+		dctx, cancel := context.WithTimeout(ctx, min(time.Second, s.b.cfg.OperationTimeout/2))
+		_ = rcv.DrainCredit(dctx, nil)
+		cancel()
+		unseen = prefetched(unseen, rcv)
+	}
+	s.releaseOutstanding(ctx, rcv)
+	for _, m := range unseen {
+		s.release(ctx, rcv, m, false)
+	}
+}
+
+// prefetched appends the messages the library holds and no fetch has taken.
+func prefetched(to []*amqp.Message, rcv client.Receiver) []*amqp.Message {
+	for m := rcv.Prefetched(); m != nil; m = rcv.Prefetched() {
+		to = append(to, m)
+	}
+	return to
 }
 
 // releaseOutstanding hands back every delivery this source has handed out and

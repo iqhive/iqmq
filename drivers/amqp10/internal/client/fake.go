@@ -871,6 +871,10 @@ type FakeReceiver struct {
 	hold   chan struct{}
 	parked int
 
+	// drainHold parks every DrainCredit while it is non-nil. See
+	// [FakeReceiver.HoldDrains].
+	drainHold chan struct{}
+
 	// wake carries "something changed" to a parked Receive. It is buffered
 	// and written non-blockingly, so a peer that delivers a thousand messages
 	// does not block on a driver that is not fetching.
@@ -883,6 +887,9 @@ type Dispositioned struct {
 	Tag string
 	// Disposition is what the driver asked for.
 	Disposition Disposition
+	// Credit is the link credit the peer held when it came: with any left, a
+	// broker can send what it gets back straight out again on this link.
+	Credit uint32
 }
 
 // Deliver queues messages for the link. They are handed over as credit allows.
@@ -973,16 +980,38 @@ func (r *FakeReceiver) DrainCredit(ctx context.Context, _ *amqp.DrainCreditOptio
 		return err
 	}
 	r.mu.Lock()
+	r.drains++
+	if hold := r.drainHold; hold != nil {
+		r.mu.Unlock()
+		select {
+		case <-hold:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		r.mu.Lock()
+	}
 	if r.err != nil {
 		err := r.err
 		r.mu.Unlock()
 		return err
 	}
 	r.credit = 0
-	r.drains++
 	r.mu.Unlock()
 	r.signal()
 	return nil
+}
+
+// HoldDrains parks every DrainCredit from now until the returned function is
+// called, and returns that function. Calling it twice is harmless.
+//
+// The peer has yet to answer, so the link keeps its credit, and a message that was
+// on its way still arrives.
+func (r *FakeReceiver) HoldDrains() func() {
+	hold := make(chan struct{})
+	r.mu.Lock()
+	r.drainHold = hold
+	r.mu.Unlock()
+	return sync.OnceFunc(func() { close(hold) })
 }
 
 // Credit is the link credit the peer still holds, which is what a credit test
@@ -1040,7 +1069,7 @@ func (r *FakeReceiver) Dispose(ctx context.Context, m *amqp.Message, d Dispositi
 			r.mu.Lock()
 			r.parked--
 			if r.second {
-				r.disposed = append(r.disposed, Dispositioned{Tag: string(m.DeliveryTag), Disposition: d})
+				r.disposed = append(r.disposed, Dispositioned{Tag: string(m.DeliveryTag), Disposition: d, Credit: r.credit})
 			}
 			r.mu.Unlock()
 			return ctx.Err()
@@ -1052,7 +1081,7 @@ func (r *FakeReceiver) Dispose(ctx context.Context, m *amqp.Message, d Dispositi
 	if r.err != nil {
 		return r.err
 	}
-	r.disposed = append(r.disposed, Dispositioned{Tag: string(m.DeliveryTag), Disposition: d})
+	r.disposed = append(r.disposed, Dispositioned{Tag: string(m.DeliveryTag), Disposition: d, Credit: r.credit})
 	return r.refuse
 }
 

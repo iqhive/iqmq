@@ -200,6 +200,11 @@ is the one to watch: it never falls while the link lives, and a source whose
 whole prefetch is unknown has to be reopened. A link that goes takes its unknown
 deliveries back to the node with it, so the window starts again at zero.
 
+A source that closes releases what it holds and has not settled, then detaches.
+RabbitMQ would send a released message straight back on the credit the link has
+left, and count its second return as well, so there the source takes that credit
+back first and waits for the answer: a round trip, for a second at most.
+
 ## Ack / nack / extend mapping
 
 | iqmq | AMQP 1.0 disposition |
