@@ -152,8 +152,9 @@ func (s *sink) PublishAsync(ctx context.Context, m *mq.Message, o *mq.PublishOpt
 		return err
 	}
 	// The client library holds this message until its PubAck, so the payload
-	// cannot stay the caller's.
-	msg.Data = s.copyBody(m.Body)
+	// cannot stay the caller's. It is msg's that is copied and not m's: build
+	// may have put the envelope there.
+	msg.Data = s.copyBody(msg.Data)
 	pub := &asyncPub{sink: s, msg: m, done: done, subject: msg.Subject, schedule: scheduled(o)}
 	s.b.trackAsync(msg, pub)
 	if _, err := s.b.js.PublishMsgAsync(msg); err != nil {
@@ -212,7 +213,7 @@ func (s *sink) PublishBatch(ctx context.Context, ms []*mq.Message, o *mq.Publish
 			errs[i], failed = err, failed+1
 			continue
 		}
-		msg.Data = s.copyBody(m.Body)
+		msg.Data = s.copyBody(msg.Data) // msg's: see PublishAsync
 		fut, err := s.b.js.PublishMsgAsync(msg)
 		if err != nil {
 			errs[i], failed = s.fail(err, false), failed+1

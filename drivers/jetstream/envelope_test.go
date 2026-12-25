@@ -2,6 +2,9 @@ package jetstream_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -173,6 +176,95 @@ func TestAdaptiveNeverGuessesTheEnvelopeFromTheBody(t *testing.T) {
 			t.Fatalf("Ack: %v", err)
 		}
 	})
+}
+
+// TestEveryPublishRouteStoresTheEnvelopeItMarked publishes by each route a
+// publisher has, under the two metadata modes that wrap a message in the
+// portable envelope and under the one that never does.
+//
+// An envelope is the payload and the marker header together. The routes that
+// keep a message past the call copy its payload, and they copied the caller's
+// body over the envelope: the stream then held a bare body marked as an
+// envelope, which no consumer can decode, while the publication was reported
+// as stored.
+func TestEveryPublishRouteStoresTheEnvelopeItMarked(t *testing.T) {
+	each := func(ctx context.Context, p *mq.PublisherHandle, ms []*mq.Message) error {
+		for _, m := range ms {
+			if err := p.Publish(ctx, m); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	batch := func(ctx context.Context, p *mq.PublisherHandle, ms []*mq.Message) error {
+		return p.PublishBatch(ctx, ms)
+	}
+	async := func(ctx context.Context, p *mq.PublisherHandle, ms []*mq.Message) error {
+		done := make(chan error, len(ms))
+		for _, m := range ms {
+			if err := p.PublishAsync(ctx, m, func(r mq.PublishResult) { done <- r.Err }); err != nil {
+				return err
+			}
+		}
+		errs := make([]error, len(ms))
+		for i := range errs {
+			errs[i] = <-done
+		}
+		return errors.Join(errs...)
+	}
+	routes := []struct {
+		name     string
+		batching mq.BatchingConfig
+		publish  func(context.Context, *mq.PublisherHandle, []*mq.Message) error
+	}{
+		{name: "Publish", publish: each},
+		{name: "PublishBatch", publish: batch},
+		{name: "PublishAsync", publish: async},
+		{name: "PublishAsync-with-Batching", batching: mq.BatchingConfig{MaxMessages: 2}, publish: async},
+	}
+	for _, mode := range []mq.MetadataMode{mq.MetadataPortableEnvelope, mq.MetadataAdaptive, mq.MetadataNativeStrict} {
+		// A header value NATS cannot carry as text is what makes an
+		// adaptive publication take the envelope. A strict one refuses it.
+		header := []byte{0x00, 0xff, 0x80}
+		if mode == mq.MetadataNativeStrict {
+			header = []byte("text")
+		}
+		for _, r := range routes {
+			t.Run(mode.String()+"/"+r.name, func(t *testing.T) {
+				c := openClient(t)
+				topic := newTopic("env-routes")
+				cons := consumerWith(t, c, mq.ConsumerConfig{Topic: topic, Subscription: "workers", Prefetch: 16, Metadata: mode})
+				pub, err := c.Publisher(t.Context(), mq.PublisherConfig{Topic: topic, Metadata: mode, Batching: r.batching})
+				if err != nil {
+					t.Fatalf("opening a publisher: %v", err)
+				}
+				defer func() { _ = pub.Close() }()
+
+				ms := make([]*mq.Message, 2)
+				for i := range ms {
+					ms[i] = &mq.Message{Key: fmt.Appendf(nil, "key-%d", i), Body: fmt.Appendf(nil, "body-%d", i), ID: fmt.Sprintf("id-%d", i)}
+					ms[i].Headers.Set("trace-state", header)
+				}
+				if err := r.publish(t.Context(), pub, ms); err != nil {
+					t.Fatalf("publishing: %v", err)
+				}
+				for i, want := range ms {
+					d, ok := tryReceive(t, cons, 4*time.Second)
+					if !ok {
+						h := c.Health()
+						t.Fatalf("message %d was reported stored and never arrived; health %v: %v", i, h.State, h.Err)
+					}
+					got, _ := d.Headers.Get("trace-state")
+					if !bytes.Equal(d.Body, want.Body) || !bytes.Equal(d.Key, want.Key) || d.ID != want.ID || !bytes.Equal(got, header) {
+						t.Errorf("message %d came back with body %q, key %q, id %q and header %q", i, d.Body, d.Key, d.ID, got)
+					}
+					if err := d.Ack(); err != nil {
+						t.Fatalf("Ack: %v", err)
+					}
+				}
+			})
+		}
+	}
 }
 
 func mustLayout(tb testing.TB, k wire.Kind) wire.Layout {

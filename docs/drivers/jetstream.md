@@ -1519,6 +1519,7 @@ See the pinned client version and the module tests when evaluating this driver.
 | `TestPatternReachingTheScheduleTreeIsRefused` | a consumer never receives the driver's own control messages |
 | `TestAsyncCallbackRunsExactlyOnce` | clause by clause, including the goroutine count |
 | `TestAsyncPublicationCopiesTheBody` | on the one path where the library keeps the message |
+| `TestEveryPublishRouteStoresTheEnvelopeItMarked` | under every metadata mode a message published by `PublishBatch`, `PublishAsync` or `Batching` reaches the consumer with the body, key, ID and header it was given, as one from `Publish` does |
 | `TestAsyncPublicationWhosePubAckNeverComesIsAmbiguous` | a PubAck that never comes is ambiguous after `PublishTimeout` and gives its place back, and a callback that publishes again does not deadlock |
 | `TestAsyncPublicationsAReconnectionDroppedAreUnknown` | a publication a disconnection dropped is `CodeSettlementUnknown` at the drop and no longer holds `Flush` |
 | `TestBatchPublicationsAReconnectionDroppedAreUnknown` | the same for a `PublishBatch` waiting on the publications the drop took |
