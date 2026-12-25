@@ -177,11 +177,12 @@ func (b *Backend) OpenSource(ctx context.Context, cfg mq.SourceConfig) (mq.Sourc
 		b.mu.Unlock()
 		return nil, mq.ErrClosed
 	}
-	b.creating.Add(1)
+	what := creation{topic: cfg.Topic, sub: sub}
+	b.creating[what]++
 	b.mu.Unlock()
 	// Subscribe and SeekByTime take no context, so the open waits for them
 	// no longer than ctx ([Backend.create]).
-	err = b.create(ctx, func() error { return s.open(ctx, opts, start) }, func() { s.cons.Close() })
+	err = b.create(ctx, what, func() error { return s.open(ctx, opts, start) }, func() { s.cons.Close() })
 	if err != nil {
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, sub, err)
 	}
@@ -271,6 +272,7 @@ func (b *Backend) consumerOptions(cfg mq.SourceConfig, sub string, start mq.Star
 		AckWithResponse:                b.cfg.AckWithResponse,
 		SubscriptionMode:               pulsar.Durable,
 		AutoDiscoveryPeriod:            b.cfg.AutoDiscoveryPeriod,
+		BackOffPolicyFunc:              b.life.backOff,
 		AckGroupingOptions: &pulsar.AckGroupingOptions{
 			MaxSize: uint32(b.cfg.AckGroupingMaxSize),
 			MaxTime: b.cfg.AckGroupingMaxTime,

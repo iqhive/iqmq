@@ -3,6 +3,7 @@ package pulsar_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,30 +22,35 @@ import (
 // connection and answers nothing. The step stall names (CreateProducer,
 // Subscribe, TopicPartitions, or the consumer's SeekByTime or AckID, none of
 // which takes a context) waits until release is closed and then does what it
-// was asked. It counts the producers and consumers it created and the ones
-// closed since, the seeks its consumers made, and the acknowledgements that
-// returned.
+// was asked. It counts the calls that got there, the producers and consumers it
+// created and the ones closed since, the seeks its consumers made, and the
+// acknowledgements that returned.
 type stalledClient struct {
 	pulsarapi.Client
 	stall   string
 	release chan struct{}
+	stalled atomic.Int32
 	created atomic.Int32
 	closed  atomic.Int32
 	seeks   atomic.Int32
 	acked   atomic.Int32
 }
 
-func (c *stalledClient) TopicPartitions(topic string) ([]string, error) {
-	if c.stall == "TopicPartitions" {
+// at is where step waits for the broker, if it is the one that stalls.
+func (c *stalledClient) at(step string) {
+	if c.stall == step {
+		c.stalled.Add(1)
 		<-c.release
 	}
+}
+
+func (c *stalledClient) TopicPartitions(topic string) ([]string, error) {
+	c.at("TopicPartitions")
 	return c.Client.TopicPartitions(topic)
 }
 
 func (c *stalledClient) CreateProducer(o pulsar.ProducerOptions) (pulsar.Producer, error) {
-	if c.stall == "CreateProducer" {
-		<-c.release
-	}
+	c.at("CreateProducer")
 	p, err := c.Client.CreateProducer(o)
 	if err != nil {
 		return nil, err
@@ -54,9 +60,7 @@ func (c *stalledClient) CreateProducer(o pulsar.ProducerOptions) (pulsar.Produce
 }
 
 func (c *stalledClient) Subscribe(o pulsar.ConsumerOptions) (pulsar.Consumer, error) {
-	if c.stall == "Subscribe" {
-		<-c.release
-	}
+	c.at("Subscribe")
 	cons, err := c.Client.Subscribe(o)
 	if err != nil {
 		return nil, err
@@ -82,16 +86,12 @@ type stalledConsumer struct {
 
 func (s *stalledConsumer) SeekByTime(at time.Time) error {
 	s.c.seeks.Add(1)
-	if s.c.stall == "SeekByTime" {
-		<-s.c.release
-	}
+	s.c.at("SeekByTime")
 	return s.Consumer.SeekByTime(at)
 }
 
 func (s *stalledConsumer) AckID(id pulsar.MessageID) error {
-	if s.c.stall == "AckID" {
-		<-s.c.release
-	}
+	s.c.at("AckID")
 	defer s.c.acked.Add(1)
 	return s.Consumer.AckID(id)
 }
@@ -327,5 +327,89 @@ func TestCloseWaitsForAnAbandonedAckNoLongerThanOperationTimeout(t *testing.T) {
 	}
 	if n := cl.acked.Load(); n != 0 {
 		t.Fatalf("%d acknowledgement(s) returned; the client was to answer none before Close", n)
+	}
+}
+
+// TestCloseLeavesACallThatNeverReturnsBehind: pulsar-client-go v0.21 has a
+// Subscribe that never returns ([TestCloseReturnsWhenASubscribeNeverDoes]), and
+// nothing the driver can do ends a call into the client. The backend's Close
+// waited for it without a bound, and so did an open whose caller set no
+// deadline. Such an open ends with ErrClosed when the backend closes, Close
+// waits OperationTimeout at most, and what the call still makes is closed when
+// it arrives, which matters most on a borrowed client, as here: nothing else
+// would close it. What the call holds on the broker meanwhile stays there until
+// the caller closes that client, so Close says which open it left behind.
+func TestCloseLeavesACallThatNeverReturnsBehind(t *testing.T) {
+	source := func(b *pd.Backend, start mq.StartPosition) error {
+		_, err := b.OpenSource(context.Background(), mq.SourceConfig{
+			Topic: "stalled", Subscription: "workers", Prefetch: 4, Metadata: mq.MetadataNativeStrict, Start: start,
+		})
+		return err
+	}
+	for _, tc := range []struct {
+		name, stall string
+		call        func(*pd.Backend) error
+		// left is how Close names the open, or "" when nothing is left.
+		left string
+	}{
+		{"OpenSink", "CreateProducer", func(b *pd.Backend) error {
+			_, err := b.OpenSink(context.Background(), mq.SinkConfig{Topic: "stalled", Metadata: mq.MetadataNativeStrict})
+			return err
+		}, "topic=stalled:"},
+		{"OpenSource", "Subscribe", func(b *pd.Backend) error { return source(b, mq.StartLatest()) }, "topic=stalled subscription=workers:"},
+		{"OpenSource from a time", "SeekByTime", func(b *pd.Backend) error { return source(b, mq.StartAt(time.Unix(0, 0))) }, "topic=stalled subscription=workers:"},
+		{"Ping", "TopicPartitions", func(b *pd.Backend) error { return b.Ping(context.Background()) }, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := pulsarfake.New()
+			cl := &stalledClient{Client: server.Client(), stall: tc.stall, release: make(chan struct{})}
+			release := sync.OnceFunc(func() { close(cl.release) })
+			defer release()
+			cfg := rigConfig(server)
+			cfg.PingTopic = "stalled"
+			cfg.OperationTimeout = 300 * time.Millisecond
+			defer cl.Close()
+			b, err := pd.BackendWithClient(context.Background(), cl, driverkit.ClientBorrowed, cfg)
+			if err != nil {
+				t.Fatalf("BackendWithClient: %v", err)
+			}
+			called := make(chan error, 1)
+			go func() { called <- tc.call(b) }()
+			waitFor(t, "the call to reach the client", func() bool { return cl.stalled.Load() == 1 })
+
+			began := time.Now()
+			closed := make(chan error, 1)
+			go func() { closed <- b.Close() }()
+			select {
+			case err := <-closed:
+				if took := time.Since(began); took < 250*time.Millisecond {
+					t.Errorf("Close = %v after %v, want it to wait about OperationTimeout (300 ms) for %s", err, took, tc.stall)
+				}
+				switch {
+				case tc.left == "":
+					if err != nil {
+						t.Errorf("Close = %v, want nil: %s leaves nothing on the broker", err, tc.name)
+					}
+				case mq.CodeOf(err) != mq.CodeDeadlineExceeded || !strings.Contains(err.Error(), tc.left) || !strings.Contains(err.Error(), "close it"):
+					t.Errorf("Close = %v (code %v), want a DeadlineExceeded with %q that says to close the client", err, mq.CodeOf(err), tc.left)
+				}
+			case <-time.After(5 * time.Second):
+				t.Errorf("Close is still waiting for a %s that never returns, past OperationTimeout", tc.stall)
+			}
+			select {
+			case err := <-called:
+				if !errors.Is(err, mq.ErrClosed) {
+					t.Errorf("%s without a deadline = %v once the backend had closed, want ErrClosed", tc.name, err)
+				}
+			case <-time.After(time.Second):
+				t.Errorf("%s without a deadline has not returned though the backend has closed", tc.name)
+			}
+
+			release()
+			waitFor(t, "what the call made to be closed", func() bool {
+				made := cl.created.Load()
+				return made == cl.closed.Load() && (made > 0 || tc.name == "Ping")
+			})
+		})
 	}
 }

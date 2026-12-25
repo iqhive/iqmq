@@ -81,8 +81,10 @@ func (s *source) open(ctx context.Context, opts pulsar.ConsumerOptions, start mq
 //
 // The subscription is made at the beginning of the topic and moved from
 // there, so an open that dies in between leaves too much to read rather than
-// too little. No later open would move it, which is why neither the end of ctx
-// nor the backend's close ends the open once the subscription is there.
+// too little. No later open would move it, which is why the end of ctx does not
+// end the open once the subscription is there, and why the backend's close
+// waits for it, though no longer than OperationTimeout
+// ([Backend.awaitCreations]).
 func (s *source) subscribeAt(ctx context.Context, opts pulsar.ConsumerOptions, at time.Time) error {
 	claim, err := s.b.claimNew(ctx, opts)
 	if err != nil {
@@ -271,7 +273,7 @@ func (b *Backend) askTwice(opts pulsar.ConsumerOptions) (found bool, err error) 
 // until it closes, and a durable subscribe under the name is refused
 // meanwhile, which [source.subscribe] waits out.
 func (b *Backend) ask(opts pulsar.ConsumerOptions) (question pulsar.Consumer, found bool, err error) {
-	question, err = b.cl.Subscribe(nonDurable(opts.Topic, opts.SubscriptionName, opts.Type))
+	question, err = b.cl.Subscribe(b.nonDurable(opts.Topic, opts.SubscriptionName, opts.Type))
 	if refusedWith(err, refusedDurable) {
 		return nil, true, nil
 	}
@@ -288,7 +290,7 @@ func (b *Backend) claimStart(ctx context.Context, opts pulsar.ConsumerOptions) (
 	if err != nil {
 		return nil, err
 	}
-	own := nonDurable(partitions[0], opts.SubscriptionName+startClaimSuffix, pulsar.Exclusive)
+	own := b.nonDurable(partitions[0], opts.SubscriptionName+startClaimSuffix, pulsar.Exclusive)
 	err = b.insist(ctx, func() (bool, error) {
 		claim, err = b.cl.Subscribe(own)
 		// The places a full topic has given out can be another open's
@@ -306,10 +308,11 @@ func (b *Backend) claimStart(ctx context.Context, opts pulsar.ConsumerOptions) (
 
 // nonDurable is a subscription the broker keeps only while it has a consumer.
 // It begins at the end of the topic and is held for its name alone.
-func nonDurable(topic, sub string, typ pulsar.SubscriptionType) pulsar.ConsumerOptions {
+func (b *Backend) nonDurable(topic, sub string, typ pulsar.SubscriptionType) pulsar.ConsumerOptions {
 	return pulsar.ConsumerOptions{
 		Topic: topic, SubscriptionName: sub, Type: typ,
 		SubscriptionMode: pulsar.NonDurable, ReceiverQueueSize: 1,
+		BackOffPolicyFunc: b.life.backOff,
 	}
 }
 

@@ -331,8 +331,9 @@ type Config struct {
 	// ConnectionTimeout bounds one connection attempt. Zero means
 	// DefaultConnectionTimeout.
 	ConnectionTimeout time.Duration
-	// OperationTimeout bounds one lookup or one handle creation, and the
-	// flush a Close makes before it closes a producer. Zero means
+	// OperationTimeout bounds one lookup or one handle creation, the flush a
+	// Close makes before it closes a producer, and the time the backend's
+	// Close waits for a creation that has not returned. Zero means
 	// DefaultOperationTimeout.
 	OperationTimeout time.Duration
 	// KeepAliveInterval is how often the client pings a broker. Zero means

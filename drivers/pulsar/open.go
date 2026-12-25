@@ -43,11 +43,13 @@ func OpenBackend(ctx context.Context, cfg Config) (*Backend, error) {
 	if err != nil {
 		return nil, err
 	}
+	life := new(lifetime)
+	opts.Authentication = life.credentials(opts.Authentication)
 	cl, err := pulsar.NewClient(opts)
 	if err != nil {
 		return nil, newErrorMapper().Map(mq.OpOpen, "", "", err)
 	}
-	b, err := newBackend(ctx, resolved, cl, driverkit.ClientOwned, cl)
+	b, err := newBackend(ctx, resolved, cl, driverkit.ClientOwned, cl, life)
 	if err != nil {
 		cl.Close()
 		return nil, err
@@ -83,7 +85,7 @@ func BackendWithClient(ctx context.Context, cl pulsarapi.Client, own driverkit.O
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	return newBackend(ctx, cfg.resolve(), cl, own, cl)
+	return newBackend(ctx, cfg.resolve(), cl, own, cl, new(lifetime))
 }
 
 // clientOptions is the pulsar-client-go client configuration.

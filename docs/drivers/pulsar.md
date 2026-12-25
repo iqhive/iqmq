@@ -237,7 +237,8 @@ loses a message.
 
 - **The process dies between making the subscription and seeking it, or the
   seek fails.** The subscription stays at the beginning of the topic, and the
-  next open reads everything the topic retains.
+  next open reads everything the topic retains. The same can happen when the
+  backend closes meanwhile and the open outlasts the wait of `Close`.
 - **The open fails once some partitions have the subscription**, for example
   because the broker refused another one. The next open finds the subscription
   and reads everything the topic retains.
@@ -306,16 +307,40 @@ the context's error, which is definite: nothing was published or acknowledged.
 The producer or consumer that arrives later is closed, not leaked. A
 subscription the late creation made on the broker stays there, as any
 subscription does when its consumer closes, and one that starts at a time is
-still moved there first, because no later open would do it. Both opens used to
-outlive your deadline by those timeouts.
+still moved there first, because no later open would do it. Only a backend that
+closes meanwhile can prevent that. When the rest of the open outlasts the wait
+described below, the driver closes the client under it, and the subscription can
+stay at the beginning of the topic. The next open then reads everything the
+topic retains, and nothing is lost. Both opens used to outlive your deadline by
+those timeouts.
 
-**`Close` waits for a creation an open gave up on**, because the client must
-not be closed under it and closing the client does not end it: pulsar-client-go
-returns from `CreateProducer` and `Subscribe` on its own schedule even then. On
-a broker that answers nothing that is up to about the client's
-`OperationTimeout` plus 30 s, so a `Close` right after such an open is not
-prompt (measured on Pulsar 4.2.4, paused: 29 s with `OperationTimeout` 5 s).
-A replacement producer under way is waited for the same way.
+**`Close` waits for a creation an open gave up on**, for
+`Config.OperationTimeout` at most. pulsar-client-go returns from
+`CreateProducer` and `Subscribe` on its own schedule, whether or not its client
+has been closed. On a broker that answers nothing that is up to about
+`OperationTimeout` plus 30 s (measured on Pulsar 4.2.4, paused: 29 s with
+`OperationTimeout` 5 s), and v0.21 has a `Subscribe` that never returns (see
+[Known gotchas](#known-gotchas)). `Close` leaves a call that outlasts the wait
+behind, with its goroutines. Whatever the call still creates is closed, and it
+cannot connect to the broker any more. On a client you made yourself
+(`OpenWithClient`), one idle connection can stay open after the driver has
+closed the client. `Close` used to wait without a bound, so after such a
+`Subscribe` it never returned. An open that has no deadline ends with
+`ErrClosed` as soon as the backend closes. A replacement producer under way is
+waited for until it has ended.
+
+**A client the driver only borrowed (`ClientBorrowed`) is yours to close.** The
+consumers of an open that `Close` left behind stay on the broker until you do,
+and can keep the subscription, or the messages of some partitions, from every
+other consumer. `Close` therefore returns an error for each such open, a
+`CodeDeadlineExceeded` that names its topic and subscription and tells you to
+close the client.
+
+`Close` can take longer than that one wait on a broker that answers nothing. It
+asks the broker to close each consumer and then each producer, one partition of
+it after the other, and every request waits for up to `OperationTimeout`. So
+with three consumers open `Close` takes three times that, and an open with
+`StartAt` that is under way can add one more, for the claim it holds.
 
 The client closes a producer for good when the broker refuses its reconnection
 with `TopicNotFound`, `TopicTerminated` or `ProducerFenced`, and every later
@@ -953,7 +978,7 @@ forbids. The lookup takes no context in pulsar-client-go, so it runs on a
 goroutine of the backend's and `Ping` waits for it no longer than its context:
 on a broker that answers nothing it returns `DeadlineExceeded` at its deadline,
 where it used to wait `Config.OperationTimeout`, and the backend's `Close` waits
-for the lookup to end.
+for the lookup to end, for `Config.OperationTimeout` at most.
 
 Since the client offers no reconnection callback, a successful `Ping` is the
 only reconnection the driver can see, and it counts one (`Reconnects`,
@@ -1073,6 +1098,21 @@ never asked for it; a library does not own its host's log stream.
   topic still held. If you want that, leave `EnsureSubscription` out and let the
   first consumer create the subscription with `StartEarliest`, or create it with
   `pulsar-admin topics create-subscription --messageId earliest`.
+* **pulsar-client-go v0.21 has a `Subscribe` that never returns.** It opens the
+  partitions of a topic together. When the broker refuses one of them while
+  another is being unloaded, as it is when it moves to another broker, the call
+  closes the consumers it has made and waits for ever for the one that is moving.
+  Give every open a deadline. The call's consumers on the remaining partitions
+  stay on the broker until the client closes. They keep an Exclusive subscription
+  taken, and on a Failover or Key_Shared one they hold those partitions' messages
+  back from every healthy consumer. An open that was making the subscription for
+  `StartAt` keeps its claim as well, and without `Config.AdminURL` every other
+  `StartAt` open of it fails meanwhile. So when an open of a partitioned topic has
+  run out of time, close the client and open a new one. If you lent the driver
+  your own Pulsar client, close that one too: the backend's `Close` leaves it
+  open, and returns an error that names the open it left behind there. The
+  messages then go to the healthy consumers, on Key_Shared with the next message
+  published to the partition.
 * **pulsar-client-go leaks one goroutine per closed producer for up to one
   `SendTimeout`.** `partitionProducer.failTimeoutMessages` exits only when its
   one-shot timer next fires *and* the producer is closing, and the library

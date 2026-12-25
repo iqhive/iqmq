@@ -1,6 +1,7 @@
 package pulsar_test
 
 import (
+	"os"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -15,7 +16,13 @@ import (
 // forgot to wake its own sweeper, or one that returned before the native
 // callbacks had run, leaves a goroutine holding the caller's message — which
 // goleak sees as a leak and a person sees as a message that never came back.
+//
+// The child process of [TestCloseReturnsWhenASubscribeNeverDoes] is not checked:
+// the goroutines that pulsar-client-go never ends are what it is about.
 func TestMain(m *testing.M) {
+	if os.Getenv(neverReturnsEnv) != "" {
+		os.Exit(m.Run())
+	}
 	goleak.VerifyTestMain(m,
 		// net/http keeps idle connections and their reader goroutines for
 		// the administrative API, and nothing here can close them

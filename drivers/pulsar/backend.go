@@ -13,6 +13,7 @@ import (
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/driverkit"
 	"github.com/iqhive/iqmq/drivers/pulsar/internal/pulsarapi"
+	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/wire"
 )
 
@@ -30,11 +31,14 @@ type Backend struct {
 	*driverkit.BaseBackend
 	cfg    Config
 	cl     pulsarapi.Client
+	life   *lifetime
 	errs   *driverkit.ErrorMapper
 	caps   mq.Capabilities
 	limit  *wire.Limits
 	http   *http.Client
 	health *driverkit.Health
+	// borrowed says that the caller made the client and closes it.
+	borrowed bool
 	// pendings holds the publications' scratch messages; see [pending].
 	pendings sync.Pool
 	counters
@@ -55,8 +59,14 @@ type Backend struct {
 	// creating counts the calls under way that take no context and run on a
 	// goroutine of the backend's ([Backend.create]): the first creations of a
 	// producer or a consumer, and Ping's lookup. One is added under mu while
-	// the backend is open, as renewals are, and teardown waits for them too.
-	creating sync.WaitGroup
+	// the backend is open, as renewals are, and teardown waits for them too,
+	// but not for ever ([Backend.awaitCreations]). created, when it is
+	// waiting, is closed as the last one returns.
+	creating map[creation]int
+	created  chan struct{}
+	// closing is closed as teardown starts, which ends the opens that wait
+	// for one of those calls.
+	closing chan struct{}
 	// retiring is the producers a replacement has taken out of use and is
 	// waiting to close ([liveProducer.retire]), each with the entry it was
 	// taken from, until that close has finished. Teardown closes them with
@@ -76,6 +86,10 @@ type Backend struct {
 	// which is the only place this driver can learn any of it.
 	broker brokerFacts
 }
+
+// creation is what a call counted in [Backend] creating opens. Ping's lookup
+// opens nothing, and its creation is empty.
+type creation struct{ topic, sub string }
 
 // producerEntry is one cached producer and how many sinks are using it.
 //
@@ -497,7 +511,7 @@ func (h *liveProducer) lost(err error) {
 var closedForGood = matchResult(pulsar.ProducerClosed, pulsar.TopicNotFound, pulsar.TopicTerminated, pulsar.ProducerFenced)
 
 // newBackend builds the backend around an already-constructed client.
-func newBackend(ctx context.Context, cfg Config, cl pulsarapi.Client, own driverkit.Ownership, native any) (_ *Backend, err error) {
+func newBackend(ctx context.Context, cfg Config, cl pulsarapi.Client, own driverkit.Ownership, native any, life *lifetime) (_ *Backend, err error) {
 	r := cfg.resolve()
 	b := &Backend{
 		cfg:       r,
@@ -509,6 +523,10 @@ func newBackend(ctx context.Context, cfg Config, cl pulsarapi.Client, own driver
 		sinks:     map[*sink]struct{}{},
 		retiring:  map[*liveProducer]*producerEntry{},
 		releasing: map[*liveProducer]struct{}{},
+		creating:  map[creation]int{},
+		closing:   make(chan struct{}),
+		life:      life,
+		borrowed:  own == driverkit.ClientBorrowed,
 	}
 	// An Open refused below has already asked the broker for its facts, and
 	// the connection that answered is pooled in a transport no caller can
@@ -552,8 +570,12 @@ func newBackend(ctx context.Context, cfg Config, cl pulsarapi.Client, own driver
 		Capabilities: caps,
 		Native:       native,
 		Ownership:    own,
-		CloseNative:  func() error { cl.Close(); return nil },
-		Health:       b.health,
+		CloseNative: func() error {
+			life.end()
+			cl.Close()
+			return nil
+		},
+		Health: b.health,
 	}, b.teardown)
 	if err != nil {
 		return nil, err
@@ -718,9 +740,9 @@ func (b *Backend) probe(ctx context.Context) error {
 		b.mu.Unlock()
 		return mq.ErrClosed
 	}
-	b.creating.Add(1)
+	b.creating[creation{}]++
 	b.mu.Unlock()
-	err := b.create(ctx, func() error {
+	err := b.create(ctx, creation{}, func() error {
 		_, err := b.cl.TopicPartitions(topic)
 		return err
 	}, func() {})
@@ -771,11 +793,12 @@ func (b *Backend) producer(ctx context.Context, topic TopicName) (*producerEntry
 		}
 		return e, nil
 	}
-	b.creating.Add(1)
+	what := creation{topic: topic.Local}
+	b.creating[what]++
 	b.mu.Unlock()
 
 	var prod pulsarapi.Producer
-	err := b.create(ctx, func() (err error) {
+	err := b.create(ctx, what, func() (err error) {
 		prod, err = b.cl.CreateProducer(b.producerOptions(name))
 		return err
 	}, func() { prod.Close() })
@@ -829,15 +852,16 @@ func (b *Backend) producer(ctx context.Context, topic TopicName) (*producerEntry
 //
 // The caller has added one to creating under mu while the backend was open,
 // and the goroutine is the backend's: teardown waits for creating before
-// the client is closed, as it waits for a replacement ([Backend.replace]).
-func (b *Backend) create(ctx context.Context, open func() error, drop func()) error {
+// the client is closed ([Backend.awaitCreations]). A caller still waiting when
+// the backend closes is answered ErrClosed, because ctx may never end.
+func (b *Backend) create(ctx context.Context, what creation, open func() error, drop func()) error {
 	done := make(chan struct{})
 	// claimed is taken by whichever of the caller and the goroutine
 	// finishes first: the caller giving up, or the goroutine handing over.
 	var claimed atomic.Bool
 	var err error
 	go func() {
-		defer b.creating.Done()
+		defer b.creationDone(what)
 		oerr := open()
 		if !claimed.CompareAndSwap(false, true) {
 			if oerr == nil {
@@ -848,16 +872,84 @@ func (b *Backend) create(ctx context.Context, open func() error, drop func()) er
 		err = oerr
 		close(done)
 	}()
+	gaveUp := mq.ErrClosed
 	select {
 	case <-done:
 		return err
 	case <-ctx.Done():
+		gaveUp = ctx.Err()
+	case <-b.closing:
 	}
 	if claimed.CompareAndSwap(false, true) {
-		return ctx.Err()
+		return gaveUp
 	}
 	<-done
 	return err
+}
+
+// creationDone records that a call counted in creating has returned.
+func (b *Backend) creationDone(what creation) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.creating[what]--
+	if b.creating[what] == 0 {
+		delete(b.creating, what)
+	}
+	if len(b.creating) == 0 && b.created != nil {
+		close(b.created)
+		b.created = nil
+	}
+}
+
+// errLeftOpen is an open that [Backend.awaitCreations] left behind on a
+// borrowed client.
+var errLeftOpen = errcode.New(errcode.DeadlineExceeded,
+	"iqmq/pulsar: the Pulsar client has not returned from this open within Config.OperationTimeout, and what the open has made can stay on the broker until the client closes; this backend only borrowed the client, so close it yourself")
+
+// awaitCreations waits for the calls counted in creating, no longer than
+// OperationTimeout, and leaves behind what has not returned by then.
+//
+// pulsar-client-go v0.21 has a Subscribe that never returns. It opens the
+// partitions of a topic together, and when one is refused it closes the
+// consumers of the others, one after another. A consumer whose partition has
+// moved to another broker meanwhile never answers that: it is waiting for its
+// dispatcher, and the dispatchers start once every partition is open. Closing
+// the client does not end the call either. What it still makes is closed as
+// it arrives ([Backend.create]), and it cannot connect to the broker any more
+// ([lifetime]).
+//
+// The backend does not close a borrowed client. What such a call has made there
+// stays on the broker, where its consumers keep others from the subscription,
+// until the caller closes the client. So the error names each open that was
+// left behind.
+func (b *Backend) awaitCreations() error {
+	b.mu.Lock()
+	if len(b.creating) == 0 {
+		b.mu.Unlock()
+		return nil
+	}
+	b.created = make(chan struct{})
+	created := b.created
+	b.mu.Unlock()
+	t := time.NewTimer(b.cfg.OperationTimeout)
+	defer t.Stop()
+	select {
+	case <-created:
+		return nil
+	case <-t.C:
+	}
+	if !b.borrowed {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var left error
+	for what := range b.creating {
+		if what != (creation{}) {
+			left = errors.Join(left, b.errs.Map(mq.OpClose, what.topic, what.sub, errLeftOpen))
+		}
+	}
+	return left
 }
 
 // live is the producer a publication on e sends through, as [Backend.current]
@@ -1221,6 +1313,7 @@ func (b *Backend) forget(src *source, snk *sink) {
 func (b *Backend) teardown() error {
 	b.mu.Lock()
 	b.closed = true
+	close(b.closing)
 	srcs := make([]*source, 0, len(b.srcs))
 	for s := range b.srcs {
 		srcs = append(srcs, s)
@@ -1296,10 +1389,10 @@ func (b *Backend) teardown() error {
 	// it created, because the backend is closed. No new one can start, and
 	// none can retire a producer after the snapshot above: both happen only
 	// under mu while closed is false. A first creation an open gave up on
-	// ([Backend.create]) is inside CreateProducer or Subscribe the same way,
-	// and closes what it created.
+	// ([Backend.create]) closes what it created too, but it is waited for no
+	// longer than OperationTimeout.
 	b.renewals.Wait()
-	b.creating.Wait()
+	first = errors.Join(first, b.awaitCreations())
 	// The administrative transport is this backend's own (newAdminClient),
 	// so the connections it pooled are this backend's to release. A request
 	// still in flight releases its own on the way out (admin.do,
