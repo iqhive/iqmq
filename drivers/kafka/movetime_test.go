@@ -56,11 +56,12 @@ func moveIt(d *mq.Delivery, route moveRoute, retry, dlq string) (string, error) 
 // retry topic or a dead-letter topic stamps the copy with the move's own time,
 // and a creation time the publisher set survives the move.
 //
-// The copy took the original record's timestamp. franz-go counts
-// Config.DeliveryTimeout from a record's timestamp, so the move of a record
-// older than that failed before anything was sent, the failure read as an
-// unknown outcome, and the delivery stayed in flight for good: the move after
-// a long hold that the review found. The helper's DeliveryTimeout is a second.
+// The copy took the original record's timestamp. Before v1.22.5 franz-go
+// counted Config.DeliveryTimeout from a record's timestamp, so the move of a
+// record older than that failed before anything was sent, the failure read as
+// an unknown outcome, and the delivery stayed in flight for good: the move
+// after a long hold that the review found. The helper's DeliveryTimeout is a
+// second.
 func TestAMovedCopyIsStampedWithTheMoveTime(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -290,18 +291,16 @@ func TestCommitFlushesBufferedRecords(t *testing.T) {
 	}
 }
 
-// TestAbortAfterAnUnconfirmedCommit: a commit whose outcome is unknown leaves
-// the transaction open, so the Abort franz-go prescribes for it is accepted
-// rather than refused as a second ending.
-func TestAbortAfterAnUnconfirmedCommit(t *testing.T) {
+// TestAnAbortOfAnUnconfirmedCommitIsRefused: a commit whose outcome is
+// unknown leaves the transaction open, and an abort of it is refused: an abort
+// that succeeded would say that the transaction did not commit, which nobody
+// knows. The commit asked for again sends the same end, and learns it. Here
+// the first end never took effect, and the second commits.
+func TestAnAbortOfAnUnconfirmedCommitIsRefused(t *testing.T) {
 	topic := "tx-unconfirmed"
 	c := cluster(t, topic)
 	producer, _ := open(t, c, topic, "tx-7")
-	c.ControlKey(kmsg.EndTxn.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		resp, _ := req.ResponseKind().(*kmsg.EndTxnResponse)
-		resp.ErrorCode = kerr.UnknownServerError.Code
-		return resp, nil, true
-	})
+	failEndTxn(c, 1, kerr.UnknownServerError)
 	tx, err := kafkatx.New(producer)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -318,11 +317,18 @@ func TestAbortAfterAnUnconfirmedCommit(t *testing.T) {
 	if tx.Ended() {
 		t.Fatal("a commit nobody confirmed marked the transaction ended")
 	}
-	if err := tx.Abort(t.Context()); err != nil {
-		t.Fatalf("Abort after an unconfirmed commit = %v, want nil", err)
+	if err := tx.Abort(t.Context()); mq.CodeOf(err) != mq.CodeConflict || mq.IsRetryable(err) || mq.IsAmbiguous(err) {
+		t.Fatalf("Abort after an unconfirmed commit = %v (code %v, retryable %v, ambiguous %v), want CodeConflict, definite and not retryable",
+			err, mq.CodeOf(err), mq.IsRetryable(err), mq.IsAmbiguous(err))
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatalf("Commit asked for again = %v, want nil", err)
 	}
 	if !tx.Ended() {
-		t.Fatal("the abort did not end the transaction")
+		t.Fatal("the confirmed commit did not end the transaction")
+	}
+	if got := readCommitted(t, c, topic, 15*time.Second); got != "inside" {
+		t.Fatalf("a read-committed consumer saw %q after the confirmed commit, want its record", got)
 	}
 }
 
@@ -793,6 +799,23 @@ func TestTheDriversProducerTracksItsRecords(t *testing.T) {
 // ([predatesLedger]).
 func kafkaDriverPredatesLedger(tb testing.TB) (string, bool) {
 	tb.Helper()
+	v := kafkaDriverVersion(tb)
+	return v, predatesLedger(v)
+}
+
+// kafkaDriverForgetsTx reports the Kafka driver version this test binary was
+// built against, and whether it is at or before v1.1.6, the last release whose
+// ledger has no place for a transaction that Do could not end.
+func kafkaDriverForgetsTx(tb testing.TB) (string, bool) {
+	tb.Helper()
+	v := kafkaDriverVersion(tb)
+	return v, atOrBefore(v, 6)
+}
+
+// kafkaDriverVersion is the Kafka driver version this test binary was built
+// against.
+func kafkaDriverVersion(tb testing.TB) string {
+	tb.Helper()
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		tb.Fatal("the test binary carries no build information, so it cannot tell which Kafka driver it was built against")
@@ -805,10 +828,10 @@ func kafkaDriverPredatesLedger(tb testing.TB) (string, bool) {
 		if m.Replace != nil {
 			m = m.Replace
 		}
-		return m.Version, predatesLedger(m.Version)
+		return m.Version
 	}
 	tb.Fatalf("the build information does not list %s", driver)
-	return "", false
+	return ""
 }
 
 // predatesLedger reports whether v is a Kafka driver version at or before
@@ -817,7 +840,11 @@ func kafkaDriverPredatesLedger(tb testing.TB) (string, bool) {
 // version that is not a release, such as the workspace's "(devel)". The
 // ledger's EndTxn count arrives in the same release as the ledger, so the
 // same version gates its tests.
-func predatesLedger(v string) bool {
+func predatesLedger(v string) bool { return atOrBefore(v, 1) }
+
+// atOrBefore reports whether v is a release at or before v1.1.last, a
+// pre-release of it included. A version that is not a release is not.
+func atOrBefore(v string, last int) bool {
 	var major, minor, patch int
 	if _, err := fmt.Sscanf(v, "v%d.%d.%d", &major, &minor, &patch); err != nil {
 		return false
@@ -828,7 +855,7 @@ func predatesLedger(v string) bool {
 	case minor != 1:
 		return minor < 1
 	}
-	return patch <= 1
+	return patch <= last
 }
 
 // TestOnlyADriverWithoutTheLedgerSkipsTheLedgerTest: the skip in
@@ -1063,20 +1090,18 @@ func TestAnEarlierRecordsFailureDoesNotRefuseTheNextCommit(t *testing.T) {
 	})
 }
 
-// TestACommitRetriedAfterAnUnknownOutcomeStaysUnknown: franz-go refuses to
-// retry a commit whose outcome is unknown, and a retry refused before it was
-// sent (ctx ended, or OPERATION_NOT_ATTEMPTED) read as a definite failure.
-// That told the caller the transaction had certainly not committed, when the
-// first attempt may have.
+// TestACommitRetriedAfterAnUnknownOutcomeStaysUnknown: a commit asked for
+// again after one whose outcome is unknown is a definite failure only once the
+// broker says that neither happened. One that ctx cut short read as a definite
+// failure, which told the caller that the transaction had certainly not
+// committed when the first attempt may have. A record published in between is
+// refused, because the transaction takes no more, and that says nothing of the
+// commit either, so the commit asked for again after it is still sent.
 func TestACommitRetriedAfterAnUnknownOutcomeStaysUnknown(t *testing.T) {
 	topic := "tx-retried"
 	c := cluster(t, topic)
 	producer, _ := open(t, c, topic, "tx-13")
-	c.ControlKey(kmsg.EndTxn.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
-		resp, _ := req.ResponseKind().(*kmsg.EndTxnResponse)
-		resp.ErrorCode = kerr.UnknownServerError.Code
-		return resp, nil, true
-	})
+	failEndTxn(c, 1, kerr.UnknownServerError)
 	tx, err := kafkatx.New(producer)
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -1097,19 +1122,26 @@ func TestACommitRetriedAfterAnUnknownOutcomeStaysUnknown(t *testing.T) {
 			err, mq.IsAmbiguous(err))
 	}
 	if tx.Ended() {
-		t.Fatal("a refused retry marked the transaction ended")
+		t.Fatal("a retry nobody answered marked the transaction ended")
 	}
-	if err := tx.Abort(t.Context()); err != nil {
-		t.Fatalf("Abort after a retried commit = %v, want nil", err)
+	if err := producer.Publish(t.Context(), topic, &mq.Message{Body: []byte("late")}); err == nil {
+		t.Fatal("a record joined a transaction whose commit was sent")
+	}
+	if err := tx.Commit(t.Context()); err != nil {
+		t.Fatalf("a commit retried once the broker answers = %v, want nil", err)
+	}
+	if got := readCommitted(t, c, topic, 15*time.Second); got != "inside" {
+		t.Fatalf("a read-committed consumer saw %q after the confirmed commit, want its record", got)
 	}
 }
 
 // TestASessionCommitFranzGoCouldNotConfirmIsUnknown: an EndTxn commit
-// answered UNKNOWN_SERVER_ERROR may have committed. franz-go's End retries it
-// as an abort and reports committed=false with a nil error, the answer it
-// gives a deliberate abort, and Do passed that on: the caller processed the
-// input again while its output may already have been visible. Tx.Commit
-// reports the same answer as ErrSettlementUnknown.
+// answered UNKNOWN_SERVER_ERROR may have committed. franz-go's End aborted in
+// its place and reported committed=false with a nil error, the answer it gives
+// a deliberate abort, and Do passed that on: the caller processed the input
+// again while its output may already have been visible. Tx.Commit reports the
+// same answer as ErrSettlementUnknown. Nothing can learn the outcome through
+// the session, so the next Do is refused before its function runs.
 func TestASessionCommitFranzGoCouldNotConfirmIsUnknown(t *testing.T) {
 	in, out := "tx-unconfirmed-in", "tx-unconfirmed-out"
 	c := cluster(t, in, out)
@@ -1139,9 +1171,29 @@ func TestASessionCommitFranzGoCouldNotConfirmIsUnknown(t *testing.T) {
 		t.Fatalf("Do = committed %v, %v (ambiguous %v); a commit franz-go could not confirm has an unknown outcome",
 			committed, err, mq.IsAmbiguous(err))
 	}
-	// End's own abort took the producer out of the transaction.
-	if committed, err := s.Do(ctx, func(context.Context) error { return nil }); err != nil || !committed {
-		t.Fatalf("the next Do = committed %v, %v; End's abort left the producer in the transaction", committed, err)
+	refusedSession(t, s)
+}
+
+// overText is what every error of a session that is over tells its caller to do.
+const overText = "close it and build a new one"
+
+// refusedSession checks that s refuses to go on after an end it could not
+// finish, and says what to do instead.
+func refusedSession(tb testing.TB, s *kafkatx.Session) {
+	tb.Helper()
+	ctx, cancel := context.WithTimeout(tb.Context(), 5*time.Second)
+	defer cancel()
+	ran := false
+	committed, err := s.Do(ctx, func(context.Context) error {
+		ran = true
+		return nil
+	})
+	if ran || committed || mq.CodeOf(err) != mq.CodeConflict || mq.IsRetryable(err) || mq.IsAmbiguous(err) {
+		tb.Fatalf("the Do after an end the session could not finish = committed %v, %v (function ran %v, code %v, retryable %v, ambiguous %v), want CodeConflict, definite and not retryable, with nothing run",
+			committed, err, ran, mq.CodeOf(err), mq.IsRetryable(err), mq.IsAmbiguous(err))
+	}
+	if !strings.Contains(err.Error(), overText) {
+		tb.Fatalf("the Do after an end the session could not finish = %q, which does not say %q", err, overText)
 	}
 }
 
@@ -1206,120 +1258,125 @@ func TestASessionThatAbortsInsteadOfCommittingIsADeliberateAbort(t *testing.T) {
 }
 
 // TestAnAbortFranzGoCouldNotConfirmIsRetried: franz-go keeps the producer in
-// the transaction after an abort whose EndTxn failed, so that an abort
-// retried at once can finish it. Nothing retried it, so the producer stayed in
+// the transaction after an abort whose EndTxn failed, so that the same abort
+// asked for again can finish it. Nothing asked again, so the producer stayed in
 // the transaction, and every later Begin on the client was refused, as
 // unavailable and retryable, for the life of the process.
+//
+// franz-go sends an EndTxn again by itself when the connection drops, for a Tx
+// and a session alike. It does not after UNKNOWN_SERVER_ERROR: a Tx asks for
+// the abort once more, and a session, which sends no end twice, is over.
 func TestAnAbortFranzGoCouldNotConfirmIsRetried(t *testing.T) {
 	workFailed := errors.New("work failed")
+	ways := []struct {
+		name   string
+		failed int32
+		answer *kerr.Error // nil drops the connection
+	}{
+		{name: "the connection dropped", failed: 2},
+		{name: "the broker answered UNKNOWN_SERVER_ERROR", failed: 1, answer: kerr.UnknownServerError},
+	}
 
-	t.Run("Tx.Do", func(t *testing.T) {
-		out := "tx-abortretry"
-		c := cluster(t, out)
-		on, refused := failEndTxn(c)
-		cl, err := kgo.NewClient(
-			kgo.SeedBrokers(c.ListenAddrs()...),
-			kgo.TransactionalID("tx-abortretry"),
-			kgo.RetryTimeout(time.Second),
-		)
-		if err != nil {
-			t.Fatalf("kgo.NewClient: %v", err)
-		}
-		defer cl.Close()
-		reader, err := kq.Open(t.Context(), kq.Config{Brokers: c.ListenAddrs(), Linger: -1, ReadCommitted: true})
-		if err != nil {
-			t.Fatalf("opening the reader: %v", err)
-		}
-		defer func() { _ = reader.Close() }()
-		cons, err := reader.Consumer(t.Context(), mq.ConsumerConfig{
-			Topic: out, Subscription: "g-abortretry", Start: mq.StartEarliest(),
-		})
-		if err != nil {
-			t.Fatalf("opening a consumer: %v", err)
-		}
-		defer func() { _ = cons.Close() }()
-
-		tx, err := kafkatx.NewWithClient(cl)
-		if err != nil {
-			t.Fatalf("NewWithClient: %v", err)
-		}
-		on.Store(true)
-		err = tx.Do(t.Context(), func(ctx context.Context) error {
-			if err := cl.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("aborted")}).FirstErr(); err != nil {
-				return err
+	for _, tc := range ways {
+		t.Run("Tx.Do/"+tc.name, func(t *testing.T) {
+			out := "tx-abortretry"
+			c := cluster(t, out)
+			failed := failEndTxn(c, tc.failed, tc.answer)
+			cl, err := kgo.NewClient(
+				kgo.SeedBrokers(c.ListenAddrs()...),
+				kgo.TransactionalID("tx-abortretry"),
+			)
+			if err != nil {
+				t.Fatalf("kgo.NewClient: %v", err)
 			}
-			return workFailed
-		})
-		on.Store(false)
-		if !errors.Is(err, workFailed) {
-			t.Fatalf("Do = %v, want the function's own error", err)
-		}
-		if refused.Load() == 0 {
-			t.Fatal("no EndTxn failed, so the abort had nothing to retry")
-		}
-		if !tx.Ended() {
-			t.Fatal("the retried abort did not end the transaction")
-		}
-		next, err := kafkatx.NewWithClient(cl)
-		if err != nil {
-			t.Fatalf("NewWithClient: %v", err)
-		}
-		if err := next.Do(t.Context(), func(ctx context.Context) error {
-			return cl.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("next")}).FirstErr()
-		}); err != nil {
-			t.Fatalf("the next transaction = %v; the failed abort left the producer in the last one", err)
-		}
-		// The next commit is visible and the aborted record is not, so the
-		// retry ended the transaction on the broker as an abort.
-		if got := receive(t, cons, 15*time.Second); got != "next" {
-			t.Fatalf("after the next commit the consumer saw %q, want only the next transaction's record", got)
-		}
-	})
-
-	t.Run("Session.Do", func(t *testing.T) {
-		in, out := "tx-abortretry-in", "tx-abortretry-out"
-		c := cluster(t, in, out)
-		on, refused := failEndTxn(c)
-		sess := session(t, c, "tx-abortretry-session", "g-abortretry-session", in, kgo.RetryTimeout(time.Second))
-		s, err := kafkatx.WrapSession(sess)
-		if err != nil {
-			t.Fatalf("WrapSession: %v", err)
-		}
-		on.Store(true)
-		committed, err := s.Do(t.Context(), func(ctx context.Context) error {
-			if err := sess.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("aborted")}).FirstErr(); err != nil {
-				return err
+			defer cl.Close()
+			tx, err := kafkatx.NewWithClient(cl)
+			if err != nil {
+				t.Fatalf("NewWithClient: %v", err)
 			}
-			return workFailed
+			err = tx.Do(t.Context(), func(ctx context.Context) error {
+				if err := cl.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("aborted")}).FirstErr(); err != nil {
+					return err
+				}
+				return workFailed
+			})
+			if !errors.Is(err, workFailed) {
+				t.Fatalf("Do = %v, want the function's own error", err)
+			}
+			if failed.Load() != tc.failed {
+				t.Fatalf("%d EndTxn failed, want %d: the abort had nothing to retry", failed.Load(), tc.failed)
+			}
+			if !tx.Ended() {
+				t.Fatal("the retried abort did not end the transaction")
+			}
+			next, err := kafkatx.NewWithClient(cl)
+			if err != nil {
+				t.Fatalf("NewWithClient: %v", err)
+			}
+			if err := next.Do(t.Context(), func(ctx context.Context) error {
+				return cl.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("next")}).FirstErr()
+			}); err != nil {
+				t.Fatalf("the next transaction = %v; the failed abort left the producer in the last one", err)
+			}
+			// The next commit is visible and the aborted record is not, so
+			// the retry ended the transaction on the broker as an abort.
+			if got := readCommitted(t, c, out, 15*time.Second); got != "next" {
+				t.Fatalf("after the next commit the consumer saw %q, want only the next transaction's record", got)
+			}
 		})
-		on.Store(false)
-		if committed || !errors.Is(err, workFailed) {
-			t.Fatalf("Do = committed %v, %v; want the function's own error", committed, err)
-		}
-		if refused.Load() == 0 {
-			t.Fatal("no EndTxn failed, so the abort had nothing to retry")
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-		defer cancel()
-		if committed, err := s.Do(ctx, func(context.Context) error { return nil }); err != nil || !committed {
-			t.Fatalf("the next Do = committed %v, %v; the failed abort left the producer in the last transaction", committed, err)
-		}
-	})
+
+		t.Run("Session.Do/"+tc.name, func(t *testing.T) {
+			in, out := "tx-abortretry-in", "tx-abortretry-out"
+			c := cluster(t, in, out)
+			failed := failEndTxn(c, tc.failed, tc.answer)
+			sess := session(t, c, "tx-abortretry-session", "g-abortretry-session", in)
+			s, err := kafkatx.WrapSession(sess)
+			if err != nil {
+				t.Fatalf("WrapSession: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			committed, err := s.Do(ctx, func(ctx context.Context) error {
+				if err := sess.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("aborted")}).FirstErr(); err != nil {
+					return err
+				}
+				return workFailed
+			})
+			if committed || !errors.Is(err, workFailed) {
+				t.Fatalf("Do = committed %v, %v; want the function's own error", committed, err)
+			}
+			if failed.Load() != tc.failed {
+				t.Fatalf("%d EndTxn failed, want %d: the abort had nothing to retry", failed.Load(), tc.failed)
+			}
+			if tc.answer != nil {
+				refusedSession(t, s)
+				return
+			}
+			if committed, err := s.Do(ctx, func(context.Context) error { return nil }); err != nil || !committed {
+				t.Fatalf("the next Do = committed %v, %v; the failed abort left the producer in the last transaction", committed, err)
+			}
+		})
+	}
 }
 
-// failEndTxn fails every EndTxn the cluster is sent while on is set, at the
-// transport, and counts the ones it failed.
-func failEndTxn(c *kfake.Cluster) (on *atomic.Bool, refused *atomic.Int32) {
-	on, refused = new(atomic.Bool), new(atomic.Int32)
-	c.ControlKey(kmsg.EndTxn.Int16(), func(kmsg.Request) (kmsg.Response, error, bool) {
+// failEndTxn fails the first n EndTxn the cluster is sent, with answer or, when
+// answer is nil, by dropping the connection, and counts the ones it failed.
+// The cluster answers every later one.
+func failEndTxn(c *kfake.Cluster, n int32, answer *kerr.Error) (failed *atomic.Int32) {
+	failed = new(atomic.Int32)
+	c.ControlKey(kmsg.EndTxn.Int16(), func(req kmsg.Request) (kmsg.Response, error, bool) {
 		c.KeepControl()
-		if !on.Load() {
-			return nil, nil, false //nolint:nilnil // kfake's "not handled" is (nil, nil, false), then the cluster answers
+		if failed.Add(1) == n {
+			c.DropControl()
 		}
-		refused.Add(1)
-		return nil, errors.New("the connection dropped"), true
+		if answer == nil {
+			return nil, errors.New("the connection dropped"), true
+		}
+		resp, _ := req.ResponseKind().(*kmsg.EndTxnResponse)
+		resp.ErrorCode = answer.Code
+		return resp, nil, true
 	})
-	return on, refused
+	return failed
 }
 
 // TestABeginOnAProducerInATransactionIsAConflict: a producer has one
@@ -1435,6 +1492,73 @@ func TestABeginOnAFencedProducerIsNotRetryable(t *testing.T) {
 	}
 	if tx.Ended() {
 		t.Fatal("a transaction that never began reports itself ended")
+	}
+}
+
+// TestABeginThatCouldNotLoadTheProducersIDLeavesTheClientWell: a Begin asks for the
+// producer's id when the client has none. When that request fails, franz-go
+// refuses the Begin in the words it has for an id that failed for good, but it
+// keeps nothing of the failure and asks again at the next one. The caller was
+// told not to retry, and to close a client that could commit its next
+// transaction.
+func TestABeginThatCouldNotLoadTheProducersIDLeavesTheClientWell(t *testing.T) {
+	const topic = "tx-not-loaded"
+	begins := map[string]func(tx *kafkatx.Tx, work func(context.Context) error) error{
+		"Do": func(tx *kafkatx.Tx, work func(context.Context) error) error { return tx.Do(t.Context(), work) },
+		"Begin": func(tx *kafkatx.Tx, work func(context.Context) error) error {
+			if err := tx.Begin(); err != nil {
+				return err
+			}
+			if err := work(t.Context()); err != nil {
+				return err
+			}
+			return tx.Commit(t.Context())
+		},
+	}
+	hangUp := func(key kmsg.Key) func(*kfake.Cluster) {
+		return func(c *kfake.Cluster) {
+			c.ControlKey(int16(key), func(kmsg.Request) (kmsg.Response, error, bool) { return nil, errors.New("hung up"), true })
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		// fail has the cluster fail the first request for the id.
+		fail func(c *kfake.Cluster)
+		// A failure the driver has a code for keeps it, as everywhere else.
+		code      mq.ErrorCode
+		retryable bool
+	}{
+		{"the connection ends at the request for the id", hangUp(kmsg.InitProducerID), mq.CodeUnavailable, true},
+		{"the client's first connection ends at once", hangUp(kmsg.ApiVersions), mq.CodeUnavailable, true},
+		{"the client may not look up its coordinator yet", func(c *kfake.Cluster) {
+			c.Fault(kfake.Fault{Keys: []kmsg.Key{kmsg.FindCoordinator}, TxnID: topic, Err: kerr.TransactionalIDAuthorizationFailed})
+		}, mq.CodeForbidden, false},
+	} {
+		for how, transaction := range begins {
+			t.Run(tc.name+", "+how, func(t *testing.T) {
+				c := cluster(t, topic)
+				cl, err := kgo.NewClient(kgo.SeedBrokers(c.ListenAddrs()...), kgo.TransactionalID(topic), kafkatx.TrackRecords())
+				if err != nil {
+					t.Fatalf("kgo.NewClient: %v", err)
+				}
+				t.Cleanup(cl.Close)
+				tc.fail(c)
+				err = transaction(newTx(t, cl), produceOne(cl, topic, "first"))
+				if mq.CodeOf(err) != tc.code || mq.IsRetryable(err) != tc.retryable || mq.IsAmbiguous(err) {
+					t.Errorf("the first transaction = %v (code %v, retryable %v, ambiguous %v), want a definite %v, retryable %v",
+						err, mq.CodeOf(err), mq.IsRetryable(err), mq.IsAmbiguous(err), tc.code, tc.retryable)
+				}
+				if err != nil && strings.Contains(err.Error(), "open a new one") {
+					t.Errorf("the first transaction = %q, which tells the caller to close a client that is well", err)
+				}
+				if err := transaction(newTx(t, cl), produceOne(cl, topic, "second")); err != nil {
+					t.Fatalf("the second transaction on the same client: %v", err)
+				}
+				if got, want := committedUntil(t, c, topic, "second"), []string{"second"}; !slices.Equal(got, want) {
+					t.Errorf("a read-committed reader sees %q, want %q", got, want)
+				}
+			})
+		}
 	}
 }
 
@@ -1609,8 +1733,8 @@ func TestACommitCutOffByTheClientClosingIsUnknown(t *testing.T) {
 				t.Fatalf("a commit whose end was at the broker when the client closed = %v (code %v, ambiguous %v), want ErrSettlementUnknown wrapping kgo.ErrClientClosed: the broker committed it",
 					cerr, mq.CodeOf(cerr), mq.IsAmbiguous(cerr))
 			}
-			if err := tx.Commit(t.Context()); mq.CodeOf(err) != mq.CodeSettlementUnknown {
-				t.Fatalf("a second Commit after an unknown outcome = %v, want CodeSettlementUnknown without trying", err)
+			if err := tx.Commit(t.Context()); !mq.IsAmbiguous(err) || mq.CodeOf(err) != mq.CodeSettlementUnknown {
+				t.Fatalf("a second Commit on the closed client = %v, want CodeSettlementUnknown: a closed client cannot learn the first one's outcome", err)
 			}
 		})
 	}
@@ -1658,50 +1782,45 @@ func TestACommitOnAClosedClientIsDefinite(t *testing.T) {
 	}
 }
 
-// TestACommitRetriedAfterAFailedEndIsRefused: a commit whose EndTxn franz-go
-// never wrote is a definite failure, but franz-go holds the end unconfirmed
-// all the same. A second Commit on the handle reloaded the producer id, which
-// aborts the transaction at the broker, and franz-go refused it as a retryable
-// CodeUnavailable; a third found no transaction and returned nil, with
-// nothing committed. Once a commit has failed after franz-go attempted its
-// end, the handle refuses every later Commit with a definite CodeConflict,
-// and Abort is the way out.
-//
-// A commit whose ctx ended during the coordinator's dial is unknown instead,
-// because franz-go fails an EndTxn it is writing at its ctx's end too, and
-// nothing tells the two apart. Every later Commit on the handle then reports
-// ErrSettlementUnknown again without trying, and never nil.
-func TestACommitRetriedAfterAFailedEndIsRefused(t *testing.T) {
+// TestACommitThatNeverReachedTheCoordinatorIsSentByCommittingAgain: the
+// coordinator cannot be dialled until the commit's ctx ends, as while its
+// broker restarts. franz-go fails an EndTxn it is writing at its ctx's end with
+// the same error, and nothing tells the two apart, so the outcome is unknown.
+// The commit asked for again sends the end. It reported ErrSettlementUnknown
+// again without trying, and the abort in its place discarded the batch.
+func TestACommitThatNeverReachedTheCoordinatorIsSentByCommittingAgain(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// cut is whether the coordinator's dial is cut short by the
-		// commit's ctx; otherwise it is refused, as a broker restart
-		// refuses it.
+		// cut is whether the dial hangs until the commit's ctx ends;
+		// otherwise it is refused each time franz-go tries it.
 		cut bool
 	}{
 		{name: "the coordinator's dial refused"},
 		{name: "the coordinator's dial cut short by ctx", cut: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out := "tx-spent"
+			out := "tx-undialled"
 			c := cluster(t, out)
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 			defer cancel()
 			var block atomic.Bool
+			var dials atomic.Int32
 			d := &net.Dialer{}
 			cl, err := kgo.NewClient(
 				kgo.SeedBrokers(c.ListenAddrs()...),
-				kgo.TransactionalID("tx-spent"),
+				kgo.TransactionalID("tx-undialled"),
 				kafkatx.TrackRecords(),
 				kgo.ConnIdleTimeout(200*time.Millisecond),
-				kgo.RequestRetries(2),
-				kgo.RetryTimeout(2*time.Second),
 				kgo.Dialer(func(dctx context.Context, network, host string) (net.Conn, error) {
-					switch {
-					case !block.Load():
+					if !block.Load() {
 						return d.DialContext(dctx, network, host)
-					case tc.cut:
+					}
+					// The commit's ctx ends at the first dial that hangs, and at
+					// the third that is refused.
+					if n := dials.Add(1); tc.cut || n == 3 {
 						cancel()
+					}
+					if tc.cut {
 						<-dctx.Done()
 						return nil, dctx.Err()
 					}
@@ -1719,7 +1838,7 @@ func TestACommitRetriedAfterAFailedEndIsRefused(t *testing.T) {
 			if err := tx.Begin(); err != nil {
 				t.Fatalf("Begin: %v", err)
 			}
-			if err := cl.ProduceSync(t.Context(), &kgo.Record{Topic: out, Value: []byte("aborted")}).FirstErr(); err != nil {
+			if err := cl.ProduceSync(t.Context(), &kgo.Record{Topic: out, Value: []byte("batch")}).FirstErr(); err != nil {
 				t.Fatalf("producing inside the transaction: %v", err)
 			}
 			// franz-go reaps the idle connections, so the end has to dial.
@@ -1727,29 +1846,86 @@ func TestACommitRetriedAfterAFailedEndIsRefused(t *testing.T) {
 			block.Store(true)
 			first := tx.Commit(ctx)
 			block.Store(false)
-			if first == nil || mq.IsAmbiguous(first) != tc.cut {
-				t.Fatalf("a commit whose EndTxn was never written, its ctx ended %v, = %v (ambiguous %v), want ambiguous %v", tc.cut, first, mq.IsAmbiguous(first), tc.cut)
+			if ctx.Err() == nil || !mq.IsAmbiguous(first) || !errors.Is(first, mq.ErrSettlementUnknown) {
+				t.Fatalf("a commit whose ctx ended (%v) before the coordinator was dialled = %v (ambiguous %v), want ErrSettlementUnknown",
+					ctx.Err(), first, mq.IsAmbiguous(first))
 			}
-			want := mq.CodeConflict
-			if tc.cut {
-				want = mq.CodeSettlementUnknown
+			if tx.Ended() {
+				t.Fatal("a commit that was never sent marked the transaction ended")
+			}
+			if err := tx.Commit(t.Context()); err != nil {
+				t.Fatalf("Commit once the coordinator can be dialled = %v, want nil", err)
+			}
+			if got := readCommitted(t, c, out, 15*time.Second); got != "batch" {
+				t.Fatalf("a read-committed consumer saw %q, want the committed record", got)
+			}
+		})
+	}
+}
+
+// TestACommitRetriedAfterAFailedEndIsRefused: a broker's answer that settles
+// the end makes franz-go drop the transaction, and franz-go returns nil for
+// the end of a transaction it does not hold. So a second Commit on the handle
+// reported success with nothing committed. Once an end has failed for certain,
+// the handle refuses every later Commit with a definite CodeConflict.
+func TestACommitRetriedAfterAFailedEndIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		answer    *kerr.Error
+		code      mq.ErrorCode
+		retryable bool
+		// open is whether the answer leaves the transaction open for an
+		// abort, after which the client can go on. After the others the
+		// producer's id has failed for good.
+		open bool
+	}{
+		{answer: kerr.ProducerFenced, code: mq.CodeConflict},
+		{answer: kerr.TransactionalIDAuthorizationFailed, code: mq.CodeForbidden},
+		{answer: kerr.InvalidTxnState, code: mq.CodeConflict},
+		{answer: kerr.TransactionAbortable, code: mq.CodeUnavailable, retryable: true, open: true},
+	} {
+		t.Run(tc.answer.Message, func(t *testing.T) {
+			out := "tx-spent"
+			c := cluster(t, out)
+			failEndTxn(c, 1, tc.answer)
+			cl := trackedClient(t, c, "tx-spent")
+			tx, err := kafkatx.NewWithClient(cl)
+			if err != nil {
+				t.Fatalf("NewWithClient: %v", err)
+			}
+			if err := tx.Begin(); err != nil {
+				t.Fatalf("Begin: %v", err)
+			}
+			if err := cl.ProduceSync(t.Context(), &kgo.Record{Topic: out, Value: []byte("aborted")}).FirstErr(); err != nil {
+				t.Fatalf("producing inside the transaction: %v", err)
+			}
+			first := tx.Commit(t.Context())
+			if !errors.Is(first, tc.answer) || mq.IsAmbiguous(first) || mq.CodeOf(first) != tc.code || mq.IsRetryable(first) != tc.retryable {
+				t.Fatalf("a commit the broker answered %v = %v (code %v, retryable %v, ambiguous %v), want a definite %v, retryable %v",
+					tc.answer.Message, first, mq.CodeOf(first), mq.IsRetryable(first), mq.IsAmbiguous(first), tc.code, tc.retryable)
 			}
 			for i := range 2 {
 				err := tx.Commit(t.Context())
-				if mq.CodeOf(err) != want || mq.IsRetryable(err) || mq.IsAmbiguous(err) != tc.cut {
-					t.Fatalf("Commit %d after a commit that failed with %v = %v (code %v, retryable %v, ambiguous %v), want %v, not retryable: franz-go would abort the transaction in its place",
-						i+2, first, err, mq.CodeOf(err), mq.IsRetryable(err), mq.IsAmbiguous(err), want)
+				if mq.CodeOf(err) != mq.CodeConflict || mq.IsRetryable(err) || mq.IsAmbiguous(err) {
+					t.Fatalf("Commit %d after a commit that failed with %v = %v (code %v, retryable %v, ambiguous %v), want CodeConflict, definite and not retryable: franz-go would report a transaction it no longer holds as committed",
+						i+2, first, err, mq.CodeOf(err), mq.IsRetryable(err), mq.IsAmbiguous(err))
 				}
 			}
 			if tx.Ended() {
 				t.Fatal("a refused Commit marked the transaction ended")
 			}
-			if err := tx.Abort(t.Context()); err != nil {
-				t.Fatalf("Abort after the failed commit = %v, want nil", err)
-			}
 			next, err := kafkatx.NewWithClient(cl)
 			if err != nil {
 				t.Fatalf("NewWithClient: %v", err)
+			}
+			if !tc.open {
+				if err := next.Begin(); err == nil || mq.CodeOf(err) != tc.code || mq.IsRetryable(err) {
+					t.Fatalf("Begin after %v = %v (code %v, retryable %v), want %v, not retryable: the producer's id has failed for good",
+						tc.answer.Message, err, mq.CodeOf(err), mq.IsRetryable(err), tc.code)
+				}
+				return
+			}
+			if err := tx.Abort(t.Context()); err != nil {
+				t.Fatalf("Abort after %v = %v, want nil", tc.answer.Message, err)
 			}
 			if err := next.Do(t.Context(), func(ctx context.Context) error {
 				return cl.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("next")}).FirstErr()
@@ -1770,8 +1946,8 @@ func TestACommitRetriedAfterAFailedEndIsRefused(t *testing.T) {
 // franz-go fails an EndTxn it is writing at its ctx's end the same way,
 // before the write hook counts it, so Do cannot tell this end from one that
 // reached the broker, with or without TrackRecords, and reports
-// ErrSettlementUnknown. Do's abort runs on a ctx of its own, so the next Do
-// begins and commits.
+// ErrSettlementUnknown. franz-go sends no end of a session twice, so the
+// session is over and the next Do is refused.
 func TestASessionWhoseContextEndsInsideEndIsUnknown(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1841,11 +2017,7 @@ func TestASessionWhoseContextEndsInsideEndIsUnknown(t *testing.T) {
 				t.Fatalf("Do whose End failed at its ctx's end = %v (code %v, ambiguous %v), want ErrSettlementUnknown wrapping the ctx's error",
 					err, mq.CodeOf(err), mq.IsAmbiguous(err))
 			}
-			next, cancelNext := context.WithTimeout(t.Context(), 20*time.Second)
-			defer cancelNext()
-			if committed, err := s.Do(next, func(context.Context) error { return nil }); err != nil || !committed {
-				t.Fatalf("the next Do = committed %v, %v; the abort left the producer in the transaction", committed, err)
-			}
+			refusedSession(t, s)
 		})
 	}
 }
@@ -1859,16 +2031,19 @@ func TestASessionWhoseContextEndsInsideEndIsUnknown(t *testing.T) {
 // reported ErrSettlementUnknown where Begin reports CodeConflict or
 // CodeForbidden. An answer to an EndTxn that franz-go sent again, after a
 // write whose answer it never read, may follow a first attempt that
-// committed, and stays unknown. TrackRecords on the client is what counts
-// the EndTxn writes.
+// committed, and stays unknown, for a later Commit too: franz-go drops the
+// transaction at that answer, and returns nil for the end of a transaction it
+// does not hold. TrackRecords on the client is what counts the EndTxn writes.
+//
+// franz-go reports both answers for a fence as PRODUCER_FENCED.
 func TestAnEndTheBrokerRefusedIsDefinite(t *testing.T) {
 	for _, tc := range []struct {
-		answer *kerr.Error
-		code   mq.ErrorCode
+		answer, reported *kerr.Error
+		code             mq.ErrorCode
 	}{
-		{kerr.ProducerFenced, mq.CodeConflict},
-		{kerr.InvalidProducerEpoch, mq.CodeConflict},
-		{kerr.TransactionalIDAuthorizationFailed, mq.CodeForbidden},
+		{kerr.ProducerFenced, kerr.ProducerFenced, mq.CodeConflict},
+		{kerr.InvalidProducerEpoch, kerr.ProducerFenced, mq.CodeConflict},
+		{kerr.TransactionalIDAuthorizationFailed, kerr.TransactionalIDAuthorizationFailed, mq.CodeForbidden},
 	} {
 		t.Run(tc.answer.Message, func(t *testing.T) {
 			out := "tx-endrefused"
@@ -1882,8 +2057,8 @@ func TestAnEndTheBrokerRefusedIsDefinite(t *testing.T) {
 			err = tx.Do(t.Context(), func(ctx context.Context) error {
 				return cl.ProduceSync(ctx, &kgo.Record{Topic: out, Value: []byte("x")}).FirstErr()
 			})
-			if !errors.Is(err, tc.answer) {
-				t.Fatalf("Do = %v, want the broker's %v", err, tc.answer)
+			if !errors.Is(err, tc.reported) {
+				t.Fatalf("Do = %v, want the broker's %v", err, tc.reported)
 			}
 			if mq.IsAmbiguous(err) || mq.CodeOf(err) != tc.code || mq.IsRetryable(err) {
 				t.Fatalf("a commit whose only end the broker answered %v = %v (code %v, ambiguous %v, retryable %v), want a definite %v, not retryable, as Begin gives it",
@@ -1939,10 +2114,28 @@ func TestAnEndTheBrokerRefusedIsDefinite(t *testing.T) {
 			t.Fatalf("a fenced answer to an end sent again = %v (code %v, ambiguous %v), want ErrSettlementUnknown: the first attempt may have committed",
 				err, mq.CodeOf(err), mq.IsAmbiguous(err))
 		}
-		if err := tx.Abort(t.Context()); err != nil {
-			t.Logf("Abort after the fenced commit: %v", err)
-		}
+		unknownForGood(t, tx)
 	})
+}
+
+// unknownForGood checks a transaction whose commit's outcome is unknown and
+// which franz-go no longer holds: no later Commit reports anything else, and an
+// abort is refused.
+func unknownForGood(tb testing.TB, tx *kafkatx.Tx) {
+	tb.Helper()
+	for i := range 2 {
+		if err := tx.Commit(tb.Context()); !mq.IsAmbiguous(err) || mq.CodeOf(err) != mq.CodeSettlementUnknown {
+			tb.Fatalf("Commit %d after a commit whose outcome is unknown = %v (code %v, ambiguous %v), want ErrSettlementUnknown: nothing can learn it any more",
+				i+2, err, mq.CodeOf(err), mq.IsAmbiguous(err))
+		}
+	}
+	if err := tx.Abort(tb.Context()); mq.CodeOf(err) != mq.CodeConflict || mq.IsRetryable(err) || mq.IsAmbiguous(err) {
+		tb.Fatalf("Abort after a commit whose outcome is unknown = %v (code %v, retryable %v, ambiguous %v), want CodeConflict, definite and not retryable",
+			err, mq.CodeOf(err), mq.IsRetryable(err), mq.IsAmbiguous(err))
+	}
+	if tx.Ended() {
+		tb.Fatal("a transaction whose commit's outcome is unknown reports itself ended")
+	}
 }
 
 // TestAnEndTheBrokerRefusedOnTheDriversProducerIsDefinite is
@@ -1961,12 +2154,12 @@ func TestAnEndTheBrokerRefusedOnTheDriversProducerIsDefinite(t *testing.T) {
 		t.Skipf("built against Kafka driver %s, which predates the record ledger and its EndTxn count; the version bump of the next release runs this test", v)
 	}
 	for _, tc := range []struct {
-		answer *kerr.Error
-		code   mq.ErrorCode
+		answer, reported *kerr.Error
+		code             mq.ErrorCode
 	}{
-		{kerr.ProducerFenced, mq.CodeConflict},
-		{kerr.InvalidProducerEpoch, mq.CodeConflict},
-		{kerr.TransactionalIDAuthorizationFailed, mq.CodeForbidden},
+		{kerr.ProducerFenced, kerr.ProducerFenced, mq.CodeConflict},
+		{kerr.InvalidProducerEpoch, kerr.ProducerFenced, mq.CodeConflict},
+		{kerr.TransactionalIDAuthorizationFailed, kerr.TransactionalIDAuthorizationFailed, mq.CodeForbidden},
 	} {
 		t.Run(tc.answer.Message, func(t *testing.T) {
 			out := "tx-driver-endrefused"
@@ -1983,8 +2176,8 @@ func TestAnEndTheBrokerRefusedOnTheDriversProducerIsDefinite(t *testing.T) {
 			err = tx.Do(t.Context(), func(ctx context.Context) error {
 				return producer.Publish(ctx, out, &mq.Message{Body: []byte("x")})
 			})
-			if !errors.Is(err, tc.answer) {
-				t.Fatalf("Do = %v, want the broker's %v", err, tc.answer)
+			if !errors.Is(err, tc.reported) {
+				t.Fatalf("Do = %v, want the broker's %v", err, tc.reported)
 			}
 			if mq.IsAmbiguous(err) || mq.CodeOf(err) != tc.code || mq.IsRetryable(err) {
 				t.Fatalf("a commit on the driver's producer whose only end the broker answered %v = %v (code %v, ambiguous %v, retryable %v), want a definite %v, not retryable, as Begin gives it",
@@ -2017,9 +2210,7 @@ func TestAnEndTheBrokerRefusedOnTheDriversProducerIsDefinite(t *testing.T) {
 			t.Fatalf("a fenced answer to an end sent again on the driver's producer = %v (code %v, ambiguous %v), want ErrSettlementUnknown: the first attempt may have committed",
 				err, mq.CodeOf(err), mq.IsAmbiguous(err))
 		}
-		if err := tx.Abort(t.Context()); err != nil {
-			t.Logf("Abort after the fenced commit: %v", err)
-		}
+		unknownForGood(t, tx)
 	})
 }
 

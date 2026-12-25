@@ -73,10 +73,10 @@ func checkStamped(t *testing.T, what string, rec *kgo.Record, created, start tim
 	}
 }
 
-// TestAMessageOlderThanTheDeliveryTimeoutIsPublished: franz-go counts
-// Config.DeliveryTimeout from a record's timestamp, which is the message's
-// CreatedAt, so a message created longer ago than that was failed before it
-// was sent: as an unknown outcome on e323771, and refused by the driver in
+// TestAMessageOlderThanTheDeliveryTimeoutIsPublished: franz-go counted
+// Config.DeliveryTimeout from a record's timestamp before v1.22.5, and that is
+// the message's CreatedAt, so a message created longer ago was failed before
+// it was sent: as an unknown outcome on e323771, and refused by the driver in
 // round 5. The record now takes the produce time as its timestamp, the
 // creation time travels in the iqmq-created marker's value, and the message
 // is published on every path a publication takes. The helper's

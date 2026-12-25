@@ -183,7 +183,12 @@ func TestARecordPublishedAfterTheOpenArrivesWhileTheCoordinatorLoads(t *testing.
 // kafka-go splits an offset listing into a request per partition leader and
 // reports one it lost while the others got through as UNKNOWN (-1) for that
 // leader's partitions, which the driver did not ask again.
+//
+// franz-go asks a leader again itself, a quarter of a second after the first
+// drop and about twice as long after each later one. Four drops take it some
+// four seconds, so the open here has longer than the tests' usual three.
 func TestARecordPublishedAfterTheOpenArrivesWhenARequestToOneLeaderWasLost(t *testing.T) {
+	t.Parallel()
 	topic := newTopic("start-lost")
 	cl := cluster(t, 2, []string{topic}, kfake.NumBrokers(2))
 	lost := cl.LeaderFor(topic, 1)
@@ -193,7 +198,7 @@ func TestARecordPublishedAfterTheOpenArrivesWhenARequestToOneLeaderWasLost(t *te
 		}
 		lost = cl.LeaderFor(topic, 1)
 	}
-	c := openOn(t, cl)
+	c := openOn(t, cl, func(cfg *kq.Config) { cfg.RequestTimeout = 15 * time.Second })
 	publishTo(t, c, topic, 1, "before")
 	var armed atomic.Bool
 	var dropped atomic.Int32

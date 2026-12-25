@@ -114,6 +114,13 @@ type source struct {
 	// ([source.absorb]).
 	quiet     time.Duration
 	quietFrom uint64
+	// unfetched are the partitions whose fetches fail, as far as the polls
+	// have shown, under mu ([fetchFailure]). While there is one, the fetch
+	// path stays failing.
+	unfetched map[tp]*fetchFailure
+	// backoff is franz-go's wait before it tries again after so many failures
+	// in a row. It is read once the group client exists.
+	backoff func(failures int) time.Duration
 
 	// ctx is cancelled by Close, which is how the specification's "Close unblocks
 	// blocked operations" reaches a parked poll.
@@ -226,6 +233,7 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, topic stri
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
 	s.cl = cl
+	s.backoff, _ = cl.OptValue(kgo.RetryBackoffFn).(func(int) time.Duration)
 	if b.cfg.CommitInterval > 0 {
 		s.wg.Add(1)
 		// The loop's context is the SOURCE's, not the caller's: it
@@ -556,11 +564,81 @@ func (s *source) endPoll(p *poll, dst []mq.DriverDelivery) (int, error) {
 // looks to the application like its consumer stopped for no reason.
 func (s *source) absorbPoll(p *poll, dst []mq.DriverDelivery) (int, error) {
 	defer s.cl.AllowRebalance()
+	s.fetched(p.fetches, p.waited)
 	failed, err := s.fetchErr(p.fetches)
 	if err != nil {
 		return 0, err
 	}
 	return s.absorb(p.fetches, dst, failed, p.waited)
+}
+
+// fetchFailure is a partition whose fetches fail, as far as the polls have
+// shown: they have brought its failure, and nothing since that says it was
+// fetched. A failure that franz-go puts on no partition, such as a group the
+// consumer may not join, is kept under the topic and the number it comes with.
+//
+// franz-go does not tell a poll about a fetch that brought nothing, so an idle
+// partition is only seen to work again by its failure not coming back. And
+// franz-go waits before it fetches a partition that failed again, longer after
+// each failure in a row and up to five seconds, while it goes on fetching the
+// others. Until that fetch can have been answered, a poll without the failure
+// says nothing about the partition, whatever records it brings. Reading it as
+// a recovery left the health Ready for most of the time that a partition could
+// not be read.
+type fetchFailure struct {
+	// failures is how many polls in a row have brought the failure.
+	failures int
+	// until is when a poll without the failure first says something.
+	until time.Time
+	// drained is set once a poll has ended after until. franz-go holds a
+	// broker's next fetch back until a poll has taken the last one, so that
+	// poll may only have let the partition's fetch go out.
+	drained bool
+}
+
+// fetched drops from unfetched the partitions a poll shows to work: one it
+// brought records of, and one whose failure would have come back by now.
+func (s *source) fetched(fetches kgo.Fetches, waited time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.unfetched) == 0 {
+		return
+	}
+	fetches.EachPartition(func(p kgo.FetchTopicPartition) {
+		if len(p.Records) > 0 {
+			delete(s.unfetched, tp{p.Topic, p.Partition})
+		}
+	})
+	now := time.Now()
+	for key, f := range s.unfetched {
+		switch {
+		case now.Before(f.until):
+		case f.drained || waited >= s.b.cfg.FetchMaxWait:
+			delete(s.unfetched, key)
+		default:
+			f.drained, f.until = true, now.Add(s.b.cfg.FetchMaxWait)
+		}
+	}
+}
+
+// fetchFailed records a failure a poll brought for key. The partition's next
+// fetch goes out after franz-go's backoff for this many failures, which is
+// jittered, so the wait allowed for is the one after another failure. The
+// fetch before it, of the broker's other partitions, may take a whole
+// Config.FetchMaxWait to end first.
+func (s *source) fetchFailed(key tp) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f := s.unfetched[key]
+	if f == nil {
+		if s.unfetched == nil {
+			s.unfetched = map[tp]*fetchFailure{}
+		}
+		f = &fetchFailure{}
+		s.unfetched[key] = f
+	}
+	f.failures++
+	f.drained, f.until = false, time.Now().Add(s.backoff(f.failures+1)+s.b.cfg.FetchMaxWait)
 }
 
 // poll asks the broker once and absorbs what it returns, or returns nothing
@@ -673,6 +751,7 @@ func (s *source) fetchErr(fetches kgo.Fetches) (failed bool, err error) {
 		if errors.As(fe.Err, &lost) && lost.ResetTo < lost.ConsumedTo {
 			s.rewind(tp{fe.Topic, fe.Partition}, lost.ResetTo, lost.ResetToEpoch)
 		}
+		s.fetchFailed(tp{fe.Topic, fe.Partition})
 		s.b.failed(&s.fetchPath, s.b.errs.Map(mq.OpFetch, TopicOf(s.prefix, fe.Topic), s.group, fe.Err))
 		failed = true
 	}
@@ -724,17 +803,17 @@ func (s *source) rewind(key tp, off int64, epoch int32) {
 // It is also where the fetch path is found working again ([paths]): failed
 // says the poll brought a fetch failure ([source.fetchErr]), and waited is
 // how long it waited. An error-free fetch round clears the path once its
-// records are delivered, if no record has failed since the path's latest
-// failure and none fetched before is still waiting to be delivered: clearing
-// it before, as fetchErr did, read Ready for a moment between the round and
-// the delivery of a record that failed again. A round is a poll that brought
-// records, or polls that brought nothing and together have waited a whole
-// Config.FetchMaxWait, the broker's own wait for an empty fetch, with no
-// failure in between. franz-go reports a failing fetch on its next round, so
-// one short poll that saw nothing says little. Counted alone, though, a poll
-// had to wait FetchMaxWait by itself, and one under a caller's Receive
-// deadline shorter than that never did, so a quiet topic never cleared a
-// fetch failure for an application that polls with a short timeout.
+// records are delivered, if no partition's fetches are still failing
+// ([fetchFailure]), no record has failed since the path's latest failure and
+// none fetched before is still waiting to be delivered: clearing it before, as
+// fetchErr did, read Ready for a moment between the round and the delivery of
+// a record that failed again. A round is a poll that brought records, or polls
+// that brought nothing and together have waited a whole Config.FetchMaxWait,
+// the broker's own wait for an empty fetch, with no failure in between: one
+// short poll that saw nothing says little. Counted alone, though, a poll had
+// to wait FetchMaxWait by itself, and one under a caller's Receive deadline
+// shorter than that never did, so a quiet topic never cleared a fetch failure
+// for an application that polls with a short timeout.
 func (s *source) absorb(fetches kgo.Fetches, dst []mq.DriverDelivery, failed bool, waited time.Duration) (int, error) {
 	n := 0
 	var err error
@@ -752,7 +831,7 @@ func (s *source) absorb(fetches kgo.Fetches, dst []mq.DriverDelivery, failed boo
 			return
 		}
 		s.quiet += waited
-		if (fetches.NumRecords() > 0 || s.quiet >= s.b.cfg.FetchMaxWait) && !s.undeliveredLocked() {
+		if (fetches.NumRecords() > 0 || s.quiet >= s.b.cfg.FetchMaxWait) && len(s.unfetched) == 0 && !s.undeliveredLocked() {
 			s.b.recovered(&s.fetchPath)
 		}
 	}()

@@ -45,9 +45,9 @@ const (
 	// unset. Its value is empty on most records. It is the creation time,
 	// RFC 3339 with nanoseconds, on a record whose own timestamp is the
 	// produce time instead: a copy this driver moved to a retry topic or a
-	// dead-letter topic, and a publication whose CreatedAt was too old for
-	// the producer's delivery timeout ([Backend.restamp]). A value that does
-	// not parse is ignored.
+	// dead-letter topic, and a publication whose CreatedAt was older than
+	// the producer's delivery timeout, or nearly ([Backend.restamp]). A
+	// value that does not parse is ignored.
 	HeaderCreated = mq.ReservedHeaderPrefix + "created"
 	// HeaderAttempts carries the delivery attempt a retried record has had,
 	// which is what makes an attempt count survive a republication to a

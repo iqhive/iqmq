@@ -58,10 +58,9 @@ type Backend struct {
 	// Produce waits for room ([sink.admitForRoom]). bufBytes is zero when
 	// the buffer has no byte bound.
 	bufRecords, bufBytes int64
-	// recordTimeout is cl's record delivery timeout, which franz-go counts
-	// from a record's timestamp, or zero when it has none. A publication
-	// whose CreatedAt is too old for it takes the produce time
-	// ([Backend.restamp]).
+	// recordTimeout is cl's record delivery timeout, or zero when it has
+	// none. A publication whose CreatedAt is older than that, or nearly,
+	// takes the produce time ([Backend.restamp]).
 	recordTimeout time.Duration
 	counters
 	// recbufs holds the record buffers. The specification's ownership rules
@@ -205,7 +204,7 @@ func (b *Backend) info() mq.DriverInfo {
 
 // clientVersion is the client library's version, held here so that the
 // capability table does not import the client for one constant.
-const clientVersion = "v1.22.3"
+const clientVersion = "v1.22.5"
 
 // clientModule is that library's module path. It is held beside the version
 // so the pair has ONE source in this package: it used to be a literal in both
@@ -507,15 +506,17 @@ const minDeliveryTime = time.Second
 // time instead, and moves the creation time into its [HeaderCreated] marker
 // ([keepCreated]), where Decode reads it back.
 //
-// franz-go counts the record timeout from a record's timestamp, truncated to
-// the millisecond as Produce truncates it, on the wall clock, and fails a batch
-// whose first record is past it before the batch is written
-// (recBatch.isTimedOut), with every record buffered behind it on the
-// partition. It reports the same kgo.ErrRecordTimeout for a batch it wrote and
-// heard nothing back for, so that failure read as an unknown outcome. A record
-// left a moment of the timeout is failed the same way if it waits that moment
-// for its first request, which is why the floor is not zero. A zero timestamp
-// is franz-go's to stamp, and a producer with no record timeout keeps every
+// A topic does things with a record's timestamp that a creation time long past
+// is wrong for. Its time-based retention counts from it, so a message created
+// longer ago than the retention would be deleted soon after it was published,
+// and a topic with message.timestamp.before.max.ms would refuse the record.
+//
+// The rule's bound is the delivery timeout because franz-go counted that from
+// a record's timestamp before v1.22.5, and failed an older record, with every
+// record buffered behind it on the partition, before it was sent. It counts
+// from when the record was buffered now. The bound stays where it was, so that
+// a message keeps the timestamp it has always had. A zero timestamp is
+// franz-go's to stamp, and a producer with no record timeout keeps every
 // CreatedAt.
 func (b *Backend) restamp(rec *kgo.Record) {
 	if b.recordTimeout <= 0 || rec.Timestamp.IsZero() {

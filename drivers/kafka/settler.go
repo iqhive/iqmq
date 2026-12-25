@@ -333,11 +333,12 @@ func (s *source) republish(ctx context.Context, p *partState, d *mq.DriverDelive
 	buf.rec.Value = rec.Value
 	buf.rec.Headers = append(buf.rec.Headers[:0], rec.Headers...)
 	// The copy's timestamp is left for franz-go, which stamps the produce
-	// time: the move's own. It took the original's, and franz-go counts
-	// the delivery timeout from a record's timestamp, so the move of a
-	// record older than that failed before anything was sent, as an
-	// unknown outcome. A creation time the original's timestamp carried is
-	// kept in the marker ([keepCreated]).
+	// time: the move's own. It took the original's, from which the
+	// destination's time-based retention counts, and from which franz-go
+	// counted the delivery timeout before v1.22.5: the move of a record
+	// older than that failed before anything was sent, as an unknown
+	// outcome. A creation time the original's timestamp carried is kept in
+	// the marker ([keepCreated]).
 	keepCreated(&buf.rec, rec.Timestamp)
 	s.mu.Lock()
 	firstAt := p.firstAt[d.Info.Offset]

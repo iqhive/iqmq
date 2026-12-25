@@ -10,7 +10,7 @@ The native baselines for this driver live in `benchmarks/native-baselines/` and 
 
 | Baseline | Client | Pinned version | Confirmation boundary |
 |---|---|---|---|
-| `franzgo` | github.com/twmb/franz-go | `github.com/twmb/franz-go@v1.22.3` | acks=all on an idempotent producer (client default), ProduceSync |
+| `franzgo` | github.com/twmb/franz-go | `github.com/twmb/franz-go@v1.22.5` | acks=all on an idempotent producer (client default), ProduceSync |
 | `kafkago` | github.com/segmentio/kafka-go | `github.com/segmentio/kafka-go@v0.4.51` | RequiredAcks=RequireAll set explicitly, synchronous WriteMessages |
 | `sarama` | github.com/IBM/sarama | `github.com/IBM/sarama@v1.61.1` | Producer.RequiredAcks=WaitForAll with Idempotent=true, SyncProducer |
 
@@ -19,7 +19,7 @@ The native baselines for this driver live in `benchmarks/native-baselines/` and 
 Checked while building the native baselines; re-verify when a pin moves.
 
 - **franz-go defaults.** franz-go produces with acks=all and an idempotent producer by default; idempotency is only turned off by DisableIdempotentWrite, and its default partitioner (UniformBytesPartitioner) hashes keys with murmur2, so partition assignment matches the Java client.
-  _Verified against: franz-go v1.22.3 pkg/kgo/config.go:683,692 and pkg/kgo/partitioner.go:254,278._
+  _Verified against: franz-go v1.22.5 pkg/kgo/config.go:694,703 and pkg/kgo/partitioner.go:254,278._
 - **Sarama defaults.** Sarama's NewConfig defaults are weaker than franz-go's: Producer.RequiredAcks is WaitForLocal (acks=1) and Producer.MaxMessageBytes is 1 MiB; an idempotent producer additionally requires RequiredAcks=WaitForAll, Net.MaxOpenRequests=1 and Retry.Max>=1.
   _Verified against: Sarama v1.60.2 config.go:569-570,811-824._
 - **Sarama partitioner compatibility.** Sarama's default hash partitioner uses FNV-1a, not Kafka's murmur2, and NewReferenceHashPartitioner only fixes the sign handling; matching the Java client exactly needs NewCustomPartitioner with a murmur2 hash function.
@@ -159,9 +159,10 @@ kafka-go driver read back as `Properties.CreatedAt`:
 - a publication whose `CreatedAt` leaves it **less than one second** of the
   producer's delivery timeout when it is published: one created more than
   `Config.DeliveryTimeout` minus one second ago, 1 min 59 s at the default
-  of 2 minutes. franz-go counts that timeout from a record's timestamp and would
-  fail such a record before sending it (the ambiguity section below). One second
-  is the shortest delivery timeout franz-go accepts. On a client passed to
+  of 2 minutes. A topic's time-based retention counts from record timestamps, so
+  a message created longer ago than the retention would otherwise be deleted
+  soon after it was published. One second is the shortest delivery timeout
+  franz-go accepts. On a client passed to
   `OpenWithClient` the timeout is that client's `kgo.RecordDeliveryTimeout`. A
   producer with none (`DeliveryTimeout` negative) keeps every `CreatedAt`, and a
   `CreatedAt` in the future is always kept.
@@ -324,23 +325,18 @@ any client: franz-go's `kgo.ErrRecordTimeout` with `UNKNOWN_TOPIC_OR_PARTITION`
 as its last error, which it returns only for a record still waiting for its
 topic's partitions, is `CodeNotFound`.
 
-franz-go counts `Config.DeliveryTimeout` from a record's **timestamp**, which
-is the message's `CreatedAt` when the publisher set one, and fails a batch whose
-first record is past it before writing the batch, with the same
-`kgo.ErrRecordTimeout` it gives a batch it wrote and heard nothing back for, and
-with it every record buffered behind it on the partition. A message created
-longer ago than that used to fail that way, as an unknown outcome, although
-nothing had been sent. So a publication whose `CreatedAt` leaves it less than a
-second of the delivery timeout takes the produce time as its timestamp and
-carries the creation time in its `iqmq-created` marker (the mapping above), and
-is published like any other. A message created less than that ago keeps its
-`CreatedAt` as the timestamp and has the rest of the delivery timeout, at least
-a second. The floor narrows franz-go's buffer timeout and does not remove it: a
-record that kept its `CreatedAt` with just over a second left can still run out
-of the timeout in franz-go's buffer, and fail the records behind it on its
-partition with it. A record that runs out of its delivery timeout in franz-go's
-buffer is reported as unknown, with those behind it: franz-go's error does not
-say whether it wrote the record, and no franz-go hook marks a batch as written.
+franz-go counts `Config.DeliveryTimeout` from when it buffered a batch's first
+record. A record that runs out of it in franz-go's buffer is reported as
+unknown, with every record buffered behind it on the partition: franz-go fails a
+batch it never wrote with the same `kgo.ErrRecordTimeout` it gives a batch it
+wrote and heard nothing back for, and no franz-go hook marks a batch as written.
+
+Before v1.22.5 franz-go counted the timeout from the record's **timestamp**, the
+message's `CreatedAt` when the publisher set one. A message created longer ago
+than the timeout failed that way before anything was sent, which is why the
+driver gives such a message the produce time as its timestamp (the mapping
+above). A message created more recently keeps its `CreatedAt` as the timestamp
+and has the whole of the timeout too.
 
 `NOT_ENOUGH_REPLICAS` is a definite refusal *as an error* and reaches a caller
 as an ambiguous one *as an outcome*, because franz-go retries it: by the time
@@ -654,7 +650,7 @@ carries, and a delivery that is a later attempt, such as a retry topic's,
 adds none of its own.
 
 A moved copy is stamped with the **time of the move**, not the original's
-timestamp. It used to take the original's, and franz-go counts
+timestamp. It used to take the original's, and before v1.22.5 franz-go counted
 `Config.DeliveryTimeout` from a record's timestamp, so the move of a record
 older than that failed before anything was sent, as an unknown outcome that
 left the delivery in flight for good. A destination with
@@ -782,7 +778,12 @@ open client could not be cut short that way and waited up to
       none left waiting: a poll that brings records, or polls that bring
       nothing and between them wait a whole `Config.FetchMaxWait` with no
       failure, so a quiet topic clears it within about that much receiving,
-      however short the deadlines the application receives under;
+      however short the deadlines the application receives under. A partition
+      whose fetch failed counts as failing, whatever the others deliver,
+      until it brings records, or until franz-go has had time to fetch it
+      again and the failure has not come back. franz-go waits longer after
+      each failure in a row, so an idle partition clears it one to two
+      seconds after a single failure and about six after a row of them;
     - a failed commit, a revoke that ran out of `RevokeWait`, or a start
       position the consumer could not read, or whose commit the group
       refused, when it opened, its topic not reported by the broker among
@@ -977,6 +978,48 @@ So a context that ends during the coordinator lookup, the connection's set-up
 or a `GroupTransactSession`'s offset commit reads as unknown too, although no
 EndTxn was written. A context that has already ended when the records are
 flushed is still a definite failure, because the commit then sends nothing.
+
+A commit that no broker has answered is not an aborted one. The broker may have
+committed the transaction, so `x/kafkatx` does not abort it, and running the work
+again could write the batch twice. franz-go holds such a commit, whether or not it
+was sent, and takes nothing else for the transaction until a broker answers. What
+to do depends on what you hold:
+
+- **`Tx.Do`: give it a context with a deadline.** `Do` asks for the commit again
+  until a broker answers or the context ends. If the context ends first, `Do`
+  reports `ErrSettlementUnknown`, even when the commit was never sent, and the next
+  `Begin` or `Do` on the client asks for that commit once more before it starts.
+  While no broker answers, that `Begin` is refused with `CodeUnavailable`, which is
+  retryable. An abort that got no answer is finished in the same way. A client you
+  built yourself needs `kafkatx.TrackRecords()` for this.
+- **A `Tx` that you commit yourself: call `Commit` again**, with a context that has
+  not ended. It asks for the same commit again, and nil means that the transaction
+  committed. `CodeUnavailable` means that the commit has not been sent. Any other
+  failure without an answer leaves the outcome unknown. Until a broker answers,
+  `Abort` and every `Begin` on the client are refused with `CodeConflict`.
+- **A `Session`: close it and build a new one**, with the same group and
+  transactional id. The new session starts at the offsets the broker holds for the
+  group, so it reads the input again only if the transaction did not commit. The
+  old session is over: every later `Do` is refused with `CodeConflict` before your
+  function runs, because it would hand out the same input again. Poll the new
+  session inside its first `Do`. A session that polls before that can wait for the
+  broker to time out the transaction the old one left open, which takes
+  `kgo.TransactionTimeout`, 40 seconds by default.
+
+`CodeConflict` wrapping `INVALID_TXN_STATE` means that the transaction did not
+commit. The broker timed it out before the commit arrived, for one. The producer's
+id has then failed for good, and every `Begin` on the client is refused: close the
+client and open a new one. A fence and an authorisation refusal need a new client
+too. A `Begin` that could not ask for the id, because the connection ended, is
+`CodeUnavailable` and retryable: the next one on the client asks again.
+
+franz-go sends an end again after most failures until the coordinator answers it,
+so `Commit` and `Abort` on a context with no deadline wait for as long as the
+coordinator is away. It gives up at once on a broker certificate that does not
+verify, on a proxy that refuses the connection, on a coordinator lookup answered
+`UNKNOWN_SERVER_ERROR`, and on a server that has hung up on every new connection
+for a minute. A `Session` is over once a context ends inside its end, so use its
+context to shut it down and not to bound one transaction.
 
 A transactional producer refuses to open a publisher with
 `PublisherConfig.Batching`, with `CodeInvalidConfig`, whether the driver opened

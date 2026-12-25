@@ -102,6 +102,8 @@ func (s *source) handleRevocation(ctx context.Context, set map[string][]int32, m
 	s.mu.Lock()
 	held := 0
 	for key := range only {
+		// Whether it can be fetched is its next owner's to report.
+		delete(s.unfetched, key)
 		p := s.parts[key]
 		if p == nil {
 			continue

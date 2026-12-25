@@ -1078,8 +1078,8 @@ func (s *sink) build(ctx context.Context, buf *recbuf, m *mq.Message, o *mq.Publ
 		}
 	}
 	buf.sbuf = Encode(&buf.rec, wrapped, s.name, buf.sbuf)
-	// The timestamp is the message's CreatedAt, from which franz-go counts the
-	// delivery timeout. One too old for it is replaced by the produce time.
+	// The timestamp is the message's CreatedAt. The produce time replaces one
+	// as old as the delivery timeout, or nearly.
 	s.b.restamp(&buf.rec)
 	if wrapped != m {
 		// The record's value is the envelope, and the marker is where that

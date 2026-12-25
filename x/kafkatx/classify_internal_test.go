@@ -51,7 +51,8 @@ func TestAnEndFranzGoNeverSentIsDefinite(t *testing.T) {
 // did not refuse itself stays unknown, unless the client was closed before
 // the end began. A failure that is the end's own ctx ending is unknown on any
 // ledger: franz-go fails a request at its ctx's end while it writes it,
-// before the write is counted.
+// before the write is counted. INVALID_TXN_STATE and TRANSACTION_ABORTABLE say
+// that no end took effect, so they are definite on any count.
 func TestAFailedEndIsUnknownOnlyWhenItMayHaveReachedTheBroker(t *testing.T) {
 	open, err := kgo.NewClient()
 	if err != nil {
@@ -126,6 +127,10 @@ func TestAFailedEndIsUnknownOnlyWhenItMayHaveReachedTheBroker(t *testing.T) {
 		{name: "a fence answered to the second of two EndTxn, both answered", cl: open, records: counted(2, 2), err: kerr.ProducerFenced, ambiguous: true, code: mq.CodeSettlementUnknown},
 		{name: "a fence, uncounted", cl: open, err: kerr.ProducerFenced, ambiguous: true, code: mq.CodeSettlementUnknown},
 		{name: "an end nobody confirmed", cl: open, records: counted(1, 1), err: kerr.UnknownServerError, ambiguous: true, code: mq.CodeSettlementUnknown},
+		{name: "no transaction to end, answered to the only EndTxn", cl: open, records: counted(1, 1), err: kerr.InvalidTxnState, code: mq.CodeConflict},
+		{name: "no transaction to end, answered to an EndTxn written again", cl: open, records: counted(2, 1), err: kerr.InvalidTxnState, code: mq.CodeConflict},
+		{name: "no transaction to end, uncounted", cl: open, err: kerr.InvalidTxnState, code: mq.CodeConflict},
+		{name: "a transaction the broker says must abort", cl: open, records: counted(2, 1), err: kerr.TransactionAbortable, code: mq.CodeUnavailable},
 		{name: "a fence answered to the only EndTxn, on the driver's ledger", cl: open, records: driver(1, 1), err: kerr.ProducerFenced, code: mq.CodeConflict},
 		{name: "an authorisation failure answered to the only EndTxn, on the driver's ledger", cl: open, records: driver(1, 1), err: kerr.TransactionalIDAuthorizationFailed, code: mq.CodeForbidden},
 		{name: "a cancel of another ctx before any EndTxn was written, on the driver's ledger", cl: open, records: driver(0, 0), err: context.Canceled, code: mq.CodeCanceled},
@@ -209,6 +214,38 @@ func TestARecordFailureTheDriverCannotNameIsRetryable(t *testing.T) {
 			}
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("refused(%v) = %v, which does not wrap the record's failure", tc.err, err)
+			}
+		})
+	}
+}
+
+// TestOnlyAnEndFranzGoStillHoldsCanBeAskedForAgain: franz-go sends the same
+// end again only when no broker's answer has settled it, and returns nil for
+// the end of a transaction it has dropped. The handle has no way to ask which
+// it is, so it repeats franz-go's own test, on the errors franz-go returns.
+func TestOnlyAnEndFranzGoStillHoldsCanBeAskedForAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		err   error
+		holds bool
+	}{
+		{name: "ctx ended", err: context.Canceled, holds: true},
+		{
+			// franz-go's own wording for a ctx that ended between two tries.
+			name: "ctx ended after an answer franz-go retries",
+			err:  fmt.Errorf("%w, last err: %w", context.DeadlineExceeded, kerr.CoordinatorNotAvailable), holds: true,
+		},
+		{name: "the client closed", err: kgo.ErrClientClosed, holds: true},
+		{name: "an answer that says nothing", err: kerr.UnknownServerError, holds: true},
+		{name: "a coordinator still busy with the transaction", err: kerr.ConcurrentTransactions, holds: true},
+		{name: "a fence", err: kerr.ProducerFenced},
+		{name: "an authorisation failure", err: kerr.TransactionalIDAuthorizationFailed},
+		{name: "no transaction to end", err: fmt.Errorf("the resent commit did not happen: %w", kerr.InvalidTxnState)},
+		{name: "a commit franz-go did not attempt", err: kerr.OperationNotAttempted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resendable(wrap(tc.err, true)); got != tc.holds {
+				t.Fatalf("resendable(%v) = %v, want %v", tc.err, got, tc.holds)
 			}
 		})
 	}

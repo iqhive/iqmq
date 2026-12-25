@@ -47,12 +47,19 @@
 //   - an END whose outcome is unknown reports ErrSettlementUnknown
 //     rather than a failure, because a commit whose reply was lost may have
 //     committed. That is the same rule the driver applies to a publication and
-//     it matters more here: retrying an unknown commit is how a
-//     read-process-write pipeline duplicates a whole batch. A commit that was
-//     never sent is a definite failure and leaves the transaction open for
-//     the abort, and a commit on a client that was already closed is a
-//     definite CodeClosed. One that the client closing cut off may have
-//     committed, so it is unknown;
+//     it matters more here: doing the work again after an unknown commit is
+//     how a read-process-write pipeline duplicates a whole batch;
+//   - a commit that no broker has answered is never aborted. An abort's success
+//     would say that it did not commit, and franz-go takes nothing but the same
+//     commit until a broker answers it. A [Tx] learns the answer from
+//     [Tx.Commit] called again. [Tx.Do] calls it again by itself, and the next
+//     [Tx.Begin] on the client does for a Do that ran out of time. A [Session]
+//     is over: close it and build a new one, which starts at the offsets the
+//     broker holds for the group;
+//   - a commit that was refused before franz-go was asked for it is a definite
+//     failure and leaves the transaction open for the abort, and a commit on a
+//     client that was already closed is a definite CodeClosed. One that the
+//     client closing cut off may have committed, so it is unknown;
 //   - an end the broker refused outright, as fenced by another producer with
 //     the same transactional id or as unauthorised, did not commit, and
 //     reports the CodeConflict or CodeForbidden that [Tx.Begin] gives the
@@ -83,8 +90,9 @@
 // needs a [TrackRecords] of its own among its options, whether it reaches
 // this package through [NewWithClient], through the driver's OpenWithClient,
 // or as a [kgo.GroupTransactSession]. Without it a commit cannot see a record
-// of its transaction fail, and an end the broker refused, or one cut short
-// before it was written, reports ErrSettlementUnknown.
+// of its transaction fail, an end the broker refused, or one cut short
+// before it was written, reports ErrSettlementUnknown, and a transaction that a
+// Do could not end refuses every later Begin on the client.
 //
 // The driver refuses to open a publisher with PublisherConfig.Batching on a
 // transactional producer, with CodeInvalidConfig. Such a publisher holds an
@@ -128,26 +136,50 @@ type Tx struct {
 	// records is the client's record ledger, nil when it carries none.
 	records ledger
 
-	mu     sync.Mutex
-	begun  bool
+	mu    sync.Mutex
+	state txState
+	// ending is set while a call ends the transaction.
 	ending bool
-	ended  bool
-	// unconfirmed is set once a commit's outcome is unknown. franz-go
-	// refuses to retry that commit, and some of its refusals, such as
-	// OPERATION_NOT_ATTEMPTED, would read as definite although the first
-	// attempt may have committed.
-	unconfirmed bool
-	// spent is set once a commit's end failed in franz-go, definite or
-	// not. franz-go's recovery for every such failure is the abort, and a
-	// commit asked for instead can report success with nothing committed:
-	// after an end it attempted, franz-go reloads the producer id, which
-	// aborts the transaction at the broker, refuses that commit, and finds
-	// no transaction to end at the next one, which returns nil.
-	spent bool
+	// unknown is set while a commit of the transaction may have reached a
+	// broker and no answer has said what came of it.
+	unknown bool
+	// learnt is set once a later Begin on the client has got the answer to a
+	// commit that [Tx.Do] did not ([Tx.endAgain]).
+	learnt bool
+	// outcome is what a later end of the transaction returns when franz-go
+	// cannot be asked any more: the refusal that made franz-go drop it, or what
+	// came of a learnt commit, which is nil once it committed.
+	outcome error
 	// mark is the ledger's failure count when the transaction began, so a
 	// failure counted after it is one of the transaction's records.
 	mark uint64
 }
+
+// txState is what can still be done with a transaction. franz-go decides it, and
+// has no exported way to ask, so it is read from the errors franz-go returns
+// ([afterCommit]).
+type txState uint8
+
+const (
+	// txNew has not begun.
+	txNew txState = iota
+	// txOpen can commit or abort.
+	txOpen
+	// txHeld has a commit that no broker has answered, whether or not its
+	// EndTxn was sent. franz-go holds that commit and takes nothing but the
+	// same one until a broker answers it.
+	txHeld
+	// txAbortOnly can only abort: the broker or franz-go refused its commit and
+	// left it open, or an abort of it failed.
+	txAbortOnly
+	// txLost can neither commit nor abort on this client: the broker's answer to
+	// its commit made franz-go drop it. franz-go returns nil for the commit of
+	// a transaction it does not hold, so a commit asked for now would report
+	// success with nothing committed.
+	txLost
+	// txEnded has committed or aborted.
+	txEnded
+)
 
 // New returns a transaction handle for a client the Kafka driver opened.
 //
@@ -205,66 +237,100 @@ func transactional(cl *kgo.Client) bool {
 // conditions and a caller retrying on the second would wait for a transaction
 // that finished.
 //
-// Begin first waits, for at most 5 seconds, for the records the client took
-// before it to finish, so that a commit is refused only for a record of its
-// own transaction.
+// Begin first ends a transaction that an earlier [Tx.Do] on the client could
+// not: it asks once more for the commit, or the abort, that no broker has
+// answered. While none does, Begin is refused with CodeUnavailable, which is
+// retryable. It then waits for the records the client took before it to finish,
+// so that a commit is refused only for a record of its own transaction. Both
+// together take at most 5 seconds.
 //
-// A producer still in another transaction, begun by another handle or left
-// open by an abort that failed, refuses Begin with CodeConflict, which is not
-// retryable: only ending that transaction lets a new one begin. A producer
-// that another one with the same transactional id has fenced refuses it with
-// CodeConflict too, and only a new client can begin. A client whose
-// [TrackRecords] option is on another open client too refuses it with
+// A producer still in a transaction of another handle's refuses Begin with
+// CodeConflict, which is not retryable: only that handle, or closing the client,
+// ends it. A producer whose id has failed for good, because another one with the
+// same transactional id fenced it or the broker timed its transaction out,
+// refuses it with CodeConflict too: close the client and open a new one. An id
+// that could not be asked for, because the connection failed, refuses it with
+// CodeUnavailable, which is retryable: the next Begin asks for it. A client
+// whose [TrackRecords] option is on another open client too refuses it with
 // CodeInvalidConfig.
 func (t *Tx) Begin() error { return t.begin(context.Background()) }
 
-// begin is [Tx.Begin], with ctx ending its wait for the earlier records.
+// begin is [Tx.Begin], with ctx ending its waits.
 func (t *Tx) begin(ctx context.Context) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	switch {
-	case t.ended:
+	case t.state == txEnded:
 		return ErrAlreadyEnded
-	case t.begun:
+	case t.state != txNew:
 		return ErrAlreadyBegun
 	case shared(t.records, t.cl):
 		return errSharedLedger
 	}
-	mark := markBefore(ctx, t.cl, t.records)
+	wctx, cancel := context.WithTimeout(ctx, beginWait)
+	defer cancel()
+	if err := endLeft(wctx, t.cl, t.records); err != nil {
+		if cerr := ctx.Err(); cerr != nil && mq.IsRetryable(err) {
+			return wrap(cerr, false)
+		}
+		return err
+	}
+	mark := markBefore(wctx, t.cl, t.records)
 	if err := t.cl.BeginTransaction(); err != nil {
 		return beginRefused(err)
 	}
-	t.begun = true
-	t.mark = mark
+	t.state, t.mark = txOpen, mark
 	return nil
 }
 
 // Commit ends the transaction and makes its records and offsets visible
 // together.
 //
+// franz-go sends the end again after most failures until the transaction's
+// coordinator answers it, ctx ends or the client closes, so give Commit a ctx
+// with a deadline. It gives up at once on a few: a broker certificate that does
+// not verify, a proxy that refuses the connection, a coordinator lookup answered
+// UNKNOWN_SERVER_ERROR, and a server that has hung up on every new connection
+// for a minute.
+//
 // An outcome nobody knows is reported as ErrSettlementUnknown with
 // Ambiguous set, not as a failure. A commit whose reply was lost may have
-// committed, and a caller that retried it would replay the whole
-// read-process-write batch — which is the duplicate the transaction existed to
-// prevent.
+// committed, and a caller that did the work again would duplicate the whole
+// read-process-write batch, which is what the transaction existed to prevent.
 //
-// A commit that is refused before it is sent is a definite failure and leaves
-// the transaction open, so [Tx.Ended] reports false and the caller aborts it,
-// which [Tx.Do] does. Commit refuses when a record of the transaction failed,
-// when ctx has ended by the time the records are flushed, and when franz-go
-// itself declines to attempt it. A commit on a client that is already closed is a definite
-// CodeClosed. One whose end was out when the client closed may still commit
-// at the broker, so it reports ErrSettlementUnknown, wrapping
-// kgo.ErrClientClosed.
+// franz-go holds a commit that no broker has answered, whether it was sent or
+// not, and takes nothing else for the transaction. Ended reports false,
+// [Tx.Abort] and every Begin on the client are refused with CodeConflict, and a
+// record published now fails. There are two ways on:
+//
+//   - call Commit again, with a ctx that has not ended. It asks for the same end
+//     again, and returns nil if the transaction committed, whether this end
+//     or an earlier one did it. INVALID_TXN_STATE says that no end did, because
+//     the broker timed the transaction out, for one. It is a definite
+//     CodeConflict, and only a new client can begin another transaction. After
+//     a commit that was sent, any other failure leaves the outcome unknown;
+//   - close the client. A new one with the same transactional id waits for
+//     the transaction to finish, or aborts it, and cannot tell you which.
+//
+// A commit that was not sent is a definite failure. Which call comes next
+// depends on how far it got. Commit refuses before it asks franz-go for the end
+// when a record of the transaction failed, or when ctx has ended by the time the
+// records are flushed, and franz-go declines one whose producer id has failed.
+// The transaction is then open for [Tx.Abort], which [Tx.Do] calls. A commit
+// that franz-go gave up before it wrote the EndTxn is CodeUnavailable, and
+// retryable, and franz-go holds it: call Commit again. A commit on a client that
+// is already closed is a definite CodeClosed. One whose end was out when the
+// client closed may still commit at the broker, so it reports
+// ErrSettlementUnknown, wrapping kgo.ErrClientClosed.
 //
 // A transactional producer the Kafka driver opens counts the EndTxn requests
 // it writes, and so does a client with [TrackRecords]. The count makes two
 // more failures definite: a commit cut short before its EndTxn was written,
 // and one whose only EndTxn the broker answered as fenced (PRODUCER_FENCED,
-// INVALID_PRODUCER_EPOCH) or as unauthorised
-// (TRANSACTIONAL_ID_AUTHORIZATION_FAILED). Those take the CodeConflict or
-// CodeForbidden that [Tx.Begin] gives the same answer, and are not retryable.
-// On a client without the count both stay unknown.
+// or INVALID_PRODUCER_EPOCH, which franz-go reports as PRODUCER_FENCED) or as
+// unauthorised (TRANSACTIONAL_ID_AUTHORIZATION_FAILED). Those take the
+// CodeConflict or CodeForbidden that [Tx.Begin] gives the same answer, and
+// are not retryable. On a client without the count both stay unknown.
 //
 // A commit whose ctx ends during its end is unknown on any client, with the
 // ctx's error wrapped. franz-go fails the end at once, and an EndTxn it is
@@ -282,16 +348,22 @@ func (t *Tx) begin(ctx context.Context) error {
 // coordinator lookup franz-go makes before it writes the end again after a
 // COORDINATOR_NOT_AVAILABLE answer, which can follow a first end that still
 // commits: the count records the lookup, and the refusal is the lookup's, not
-// the end's.
+// the end's. franz-go drops a transaction whose end was refused, so a Commit
+// called again after such an answer reports ErrSettlementUnknown again without
+// trying.
 //
-// A commit retried after one whose outcome was unknown reports
-// ErrSettlementUnknown again without trying. franz-go refuses that retry,
-// because nothing it can do learns the first attempt's outcome; the recovery
-// is the abort. A commit retried after any other failure of franz-go's end is
-// refused with CodeConflict, not retryable: franz-go's recovery for it is the
-// abort, and a commit in its place could report success with nothing
-// committed. Abort is the way out.
-func (t *Tx) Commit(ctx context.Context) error { return t.end(ctx, kgo.TryCommit) }
+// Commit after an end that failed for certain is refused with CodeConflict, not
+// retryable, because franz-go would report success with nothing committed. Abort
+// is the way out when that end was an abort that got no answer, or was answered
+// TRANSACTION_ABORTABLE. After any other refusal nothing was committed and only a
+// new client can go on, which the error says.
+func (t *Tx) Commit(ctx context.Context) error {
+	err := t.end(ctx, kgo.TryCommit)
+	if err == nil || mq.IsAmbiguous(err) || t.cl.Context().Err() != nil || !t.in(txHeld) {
+		return err
+	}
+	return heldUnsent(err)
+}
 
 // Abort ends the transaction and discards its records.
 //
@@ -299,98 +371,232 @@ func (t *Tx) Commit(ctx context.Context) error { return t.end(ctx, kgo.TryCommit
 // the transaction are never visible to a read-committed consumer, and the
 // offsets are not committed, so the input is consumed again.
 //
-// An abort whose end franz-go could not confirm is retried at once, which is
-// franz-go's recovery for it. An abort that still fails leaves the
-// transaction open: Ended reports false, every Begin on the client is
-// refused, and Abort on this handle is the way out.
+// franz-go sends the abort again as it does a commit, and an abort that still
+// got no answer is asked for once more at once. One that fails then leaves the
+// transaction open: Ended reports false, every Begin on the client is refused,
+// and Abort on this handle is the way out. When the broker refused the abort
+// itself, the producer's id has failed for good, and a new client is.
+//
+// Abort is refused with CodeConflict, not retryable, while no broker has
+// answered a commit of the transaction. The broker may have committed it, and an
+// abort that succeeded would say that it had not. A commit that was never sent
+// is no different: franz-go holds it and takes nothing else. [Tx.Commit] called
+// again is how to learn what happened, or to make it happen.
 func (t *Tx) Abort(ctx context.Context) error { return t.end(ctx, kgo.TryAbort) }
 
 // end performs the one ending this transaction gets.
 //
-// The transaction is only marked ended once franz-go has confirmed it. A
-// commit whose outcome is unconfirmed is to be retried with Abort, which is
-// franz-go's documented recovery, so that Abort must not be refused.
-func (t *Tx) end(ctx context.Context, commit kgo.TransactionEndTry) error {
+// The transaction is only marked ended once franz-go has confirmed it. One
+// that is not stays open to the call franz-go still takes for it, which its
+// state names.
+func (t *Tx) end(ctx context.Context, how kgo.TransactionEndTry) error {
 	t.mu.Lock()
-	switch {
-	case !t.begun:
+	if done, err := t.answer(how); done {
 		t.mu.Unlock()
-		return ErrNotBegun
-	case t.ended, t.ending:
-		t.mu.Unlock()
-		return ErrAlreadyEnded
-	case commit == kgo.TryCommit && t.unconfirmed:
-		t.mu.Unlock()
-		return wrap(errCommitUnconfirmed, true)
-	case commit == kgo.TryCommit && t.spent:
-		t.mu.Unlock()
-		return &mq.OpError{Driver: "kafka", Operation: mq.OpPublish, Code: mq.CodeConflict, Err: errCommitSpent}
+		return err
 	}
 	t.ending = true
+	held, unknown := t.state == txHeld, t.unknown
 	t.mu.Unlock()
-	spent, err := t.finish(ctx, commit)
+	var next txState
+	var err error
+	if how == kgo.TryCommit {
+		next, err = t.commit(ctx, held, unknown)
+	} else {
+		next, err = t.abort(ctx)
+	}
 	t.mu.Lock()
-	t.ending = false
-	t.ended = err == nil
-	if commit == kgo.TryCommit && mq.IsAmbiguous(err) {
-		t.unconfirmed = true
+	defer t.mu.Unlock()
+	t.ending, t.state = false, next
+	t.unknown = how == kgo.TryCommit && mq.IsAmbiguous(err)
+	if next == txLost {
+		t.outcome = err
 	}
-	if spent {
-		t.spent = true
-	}
-	t.mu.Unlock()
 	return err
 }
 
-// errCommitUnconfirmed is a commit retried after one whose outcome is unknown.
-var errCommitUnconfirmed = errors.New("iqmq/kafkatx: an earlier commit of this transaction has an unknown outcome, which a retried commit cannot learn; abort the transaction")
-
-// errCommitSpent is a commit retried after one whose end failed in franz-go.
-var errCommitSpent = errors.New("iqmq/kafkatx: an earlier commit of this transaction failed in franz-go's end, which franz-go recovers from only by aborting; abort the transaction")
-
-// finish settles the buffered records and ends the transaction. spent
-// reports a commit whose end failed in franz-go ([Tx.spent]).
-//
-// EndTransaction does neither of the first two itself: an unflushed record
-// is missing from the commit, and an unaborted one joins the NEXT
-// transaction.
-func (t *Tx) finish(ctx context.Context, commit kgo.TransactionEndTry) (spent bool, err error) {
-	switch commit {
-	case kgo.TryCommit:
-		if err := settle(ctx, t.cl, t.records, t.mark); err != nil {
-			return false, err
-		}
-	case kgo.TryAbort:
-		if err := t.cl.AbortBufferedRecords(ctx); err != nil {
-			// Nothing has been sent to end the transaction, so it is
-			// still open and not ambiguous.
-			return false, wrap(err, false)
-		}
-	}
-	mark := markEnd(t.cl, t.records)
-	if err := t.cl.EndTransaction(ctx, commit); err != nil {
-		// Read before the abort's retry, which writes ends of its own.
-		failure := failedEnd(ctx, t.cl, t.records, mark, err)
-		if commit == kgo.TryAbort && abortRetried(ctx, t.cl) {
-			return false, nil
-		}
-		// franz-go's EndTransaction says to retry every failed commit as
-		// an abort, and never as a commit.
-		return commit == kgo.TryCommit, failure
+// answer is what an end asked for as how gets without asking franz-go. done is
+// false when franz-go has to be asked. t.mu is held.
+func (t *Tx) answer(how kgo.TransactionEndTry) (done bool, err error) {
+	commit := how == kgo.TryCommit
+	switch {
+	case t.state == txNew:
+		return true, ErrNotBegun
+	case commit && t.learnt:
+		return true, t.outcome
+	case !commit && t.state == txHeld && t.unknown:
+		return true, conflict(errAbortUnknown)
+	case !commit && t.state == txHeld:
+		return true, conflict(errAbortHeld)
+	case t.state == txHeld && t.ending:
+		return true, wrap(errCommitAsked, true)
+	case t.state == txEnded, t.ending:
+		return true, ErrAlreadyEnded
+	case commit && t.state == txAbortOnly:
+		return true, conflict(errOnlyAbort)
+	case commit && t.state == txLost && t.unknown:
+		return true, wrap(errNotLearnt, true)
+	case t.state == txLost && t.unknown:
+		return true, conflict(errAbortNotLearnt)
+	case commit && t.state == txLost:
+		return true, conflict(causeOf(t.outcome))
+	case t.state == txLost:
+		return true, t.outcome
 	}
 	return false, nil
 }
 
-// abortRetried retries an abort whose EndTransaction failed, and reports
-// whether the retry ended the transaction.
+// errAbortUnknown is an abort asked for while a commit that may have reached a
+// broker has no answer.
+var errAbortUnknown = errors.New("iqmq/kafkatx: the commit of this transaction has an unknown outcome, so an abort cannot tell whether it happened; call Commit again to learn it, or close the client")
+
+// errAbortHeld is an abort asked for while franz-go holds a commit it has not
+// sent.
+var errAbortHeld = errors.New("iqmq/kafkatx: the commit of this transaction was not sent, and franz-go takes nothing but the same commit until a broker has answered it; call Commit again, or close the client")
+
+// errCommitAsked is a commit asked for while another call is asking for it
+// again.
+var errCommitAsked = errors.New("iqmq/kafkatx: another call is asking for the commit of this transaction again, so its outcome is not known yet; call Commit again to learn it")
+
+// errOnlyAbort is a commit asked for after an end that left the transaction
+// open for an abort alone.
+var errOnlyAbort = errors.New("iqmq/kafkatx: an earlier end of this transaction failed, and franz-go can only abort it now; abort the transaction")
+
+// errNotLearnt is a commit asked for again when its outcome is unknown and
+// franz-go no longer holds the transaction, and errAbortNotLearnt an abort.
+var (
+	errNotLearnt      = errors.New("iqmq/kafkatx: an earlier commit of this transaction has an unknown outcome, and franz-go no longer holds the transaction, so nothing on this client can learn it")
+	errAbortNotLearnt = errors.New("iqmq/kafkatx: the commit of this transaction has an unknown outcome, so an abort cannot tell whether it happened, and franz-go no longer holds the transaction, so nothing on this client can learn it")
+)
+
+// heldUnsent is a commit franz-go gave up before it wrote the EndTxn, for the
+// caller of [Tx.Commit]. Its code says that a retry can work, and the retry that
+// can is of this call: every Begin is refused until it does.
+func heldUnsent(err error) error {
+	return &mq.OpError{
+		Driver:    "kafka",
+		Operation: mq.OpPublish,
+		Code:      mq.CodeOf(err),
+		Retryable: mq.IsRetryable(err),
+		Err:       fmt.Errorf("iqmq/kafkatx: the commit was not sent, and nothing else can end the transaction; call Commit again, or close the client: %w", causeOf(err)),
+	}
+}
+
+// causeOf is the failure inside one this package has mapped, for an error that
+// gives it another code.
+func causeOf(err error) error {
+	if oe, ok := errors.AsType[*mq.OpError](err); ok && oe.Err != nil {
+		return oe.Err
+	}
+	return err
+}
+
+// in reports whether the transaction is in one of states.
+func (t *Tx) in(states ...txState) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Contains(states, t.state)
+}
+
+// commit settles the buffered records and asks franz-go for the commit. It
+// returns the state that leaves the transaction in. held and unknown are the
+// transaction's own.
 //
-// franz-go keeps the producer in the transaction after an end it could not
-// confirm, so that a TryAbort retried at once finishes it: the retry reloads
-// the producer id, and the epoch bump fences the transaction on the broker,
-// with no second EndTxn to fail. Without the retry the producer stayed in the
+// EndTransaction does not flush, so an unflushed record is missing from the
+// commit. A commit franz-go holds settles nothing: the records were flushed
+// before it was first asked for, and one published since failed outside the
+// transaction, so refusing the commit for it would make an outcome that is
+// unknown look definite.
+func (t *Tx) commit(ctx context.Context, held, unknown bool) (txState, error) {
+	if !held {
+		if err := settle(ctx, t.cl, t.records, t.mark); err != nil {
+			return txOpen, err
+		}
+	}
+	mark := markEnd(t.cl, t.records)
+	err := t.cl.EndTransaction(ctx, kgo.TryCommit)
+	switch {
+	case err == nil:
+		return txEnded, nil
+	case unknown:
+		return afterCommit(err), resentEnd(err)
+	}
+	return afterCommit(err), failedEnd(ctx, t.cl, t.records, mark, err)
+}
+
+// abort discards the buffered records, one of which would join the next
+// transaction, and asks franz-go for the abort. It returns the state that leaves
+// the transaction in.
+//
+// An abort that failed is asked for once more. franz-go sends an end again by
+// itself after most failures, so what is left is one it gives up on, such as an
+// UNKNOWN_SERVER_ERROR answer. It holds that abort, and asking for it again
+// sends the same EndTxn. Without the retry the producer stayed in the
 // transaction, and every later Begin on the client was refused.
-func abortRetried(ctx context.Context, cl *kgo.Client) bool {
-	return cl.EndTransaction(ctx, kgo.TryAbort) == nil
+func (t *Tx) abort(ctx context.Context) (txState, error) {
+	if err := t.cl.AbortBufferedRecords(ctx); err != nil {
+		// Nothing has been sent to end the transaction, so it is still open
+		// and not ambiguous. Some of its records may have been failed, so only
+		// an abort can end it now.
+		return txAbortOnly, wrap(err, false)
+	}
+	mark := markEnd(t.cl, t.records)
+	err := t.cl.EndTransaction(ctx, kgo.TryAbort)
+	if err == nil {
+		return txEnded, nil
+	}
+	// Read before the retry, which writes ends of its own.
+	failure := failedEnd(ctx, t.cl, t.records, mark, err)
+	err = t.cl.EndTransaction(ctx, kgo.TryAbort)
+	switch {
+	case err == nil:
+		return txEnded, nil
+	case resendable(err), errors.Is(err, kerr.TransactionAbortable):
+		return txAbortOnly, failure
+	}
+	return txLost, failure
+}
+
+// afterCommit is the state of a transaction whose commit failed with err, which
+// is franz-go's own.
+//
+// franz-go leaves the transaction open for the abort when it declined the commit
+// before sending it, and after a TRANSACTION_ABORTABLE answer. It holds a commit
+// that no answer settled ([resendable]), and drops the transaction on any other
+// answer.
+func afterCommit(err error) txState {
+	switch {
+	case errors.Is(err, kerr.OperationNotAttempted), errors.Is(err, kerr.TransactionAbortable):
+		return txAbortOnly
+	case resendable(err):
+		return txHeld
+	}
+	return txLost
+}
+
+// resendable reports a failed end that franz-go still holds, so that asking
+// for the same end again sends it again.
+//
+// franz-go holds an end until a broker's answer settles it, and drops the
+// transaction on any other answer. It has no exported way to ask, so this is
+// its own test of an answer that settles nothing: no broker answer at all, a
+// retriable one, UNKNOWN_SERVER_ERROR, and CONCURRENT_TRANSACTIONS. It holds one
+// commit that it will not send again either ([deadEnd]).
+func resendable(err error) bool {
+	if deadEnd(err) {
+		return false
+	}
+	ke, ok := errors.AsType[*kerr.Error](err)
+	return !ok || ke.Retriable || errors.Is(ke, kerr.UnknownServerError) || errors.Is(ke, kerr.ConcurrentTransactions)
+}
+
+// deadEnd reports franz-go's refusal of a commit it holds and will not send
+// again, because a topic of the transaction was deleted and made again since.
+// franz-go has no sentinel for it, so it is matched by its wording; a wording
+// franz-go changes reads as a commit that can be asked for again, which gets the
+// same refusal.
+func deadEnd(err error) bool {
+	return strings.Contains(err.Error(), "neither TryCommit nor TryAbort is safe")
 }
 
 // settle readies a transaction for its commit: it flushes the records and
@@ -414,13 +620,10 @@ func settle(ctx context.Context, cl *kgo.Client, records ledger, mark uint64) er
 }
 
 // Ended reports whether this transaction has been committed or aborted.
-func (t *Tx) Ended() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.ended
-}
+func (t *Tx) Ended() bool { return t.in(txEnded) }
 
-// Do runs fn inside a transaction and ends it exactly once.
+// Do runs fn inside a transaction and ends it exactly once, unless the
+// outcome of its commit is unknown.
 //
 // It is the form a caller should reach for, and the reason is the path nobody
 // tests: fn returning early, fn panicking, ctx being cancelled midway. Each of
@@ -432,27 +635,41 @@ func (t *Tx) Ended() bool {
 // A panic is re-raised after the abort, so it reaches the caller's own
 // recovery rather than being turned into an error.
 //
-// A commit that fails is aborted too, which is franz-go's recovery for every
-// failed commit: one that never sent the end (its flush ran out of ctx, or a
-// record of the transaction failed) left the transaction open, and one whose
-// end went unconfirmed is fenced by the abort. The commit's own error is the
-// one returned.
+// A commit that was refused before franz-go was asked for it is aborted too: its
+// flush ran out of ctx, or a record of the transaction failed. The commit's own
+// error is the one returned.
+//
+// A commit that no broker has answered is not aborted, because franz-go takes
+// nothing else for the transaction and the broker may have committed it. Do asks
+// for it again until a broker answers or ctx ends, so give ctx a deadline. When
+// ctx ends first Do returns ErrSettlementUnknown, even if the commit was never
+// sent: the next Begin or Do on the client asks for it once more before it
+// starts, and may still commit it. Ended reports false until then. Do not run fn
+// again for the same input meanwhile, because that would duplicate a batch that
+// committed. [Tx.Commit] on this handle asks for the commit too, and once a
+// later Begin has the answer it returns that: nil when the transaction
+// committed.
+//
+// A CodeConflict that says to close the client is definite. Nothing was
+// committed, and no transaction can begin on this client again. A broker that
+// timed the transaction out answers a late commit so.
 //
 // An abort that fails even after [Tx.Abort]'s retry leaves the producer in
 // the transaction. Do still returns the reason for the abort, Ended reports
-// false, and Abort on this handle is the way out.
+// false, and the next Begin or Do on the client asks for the abort again, as
+// Abort on this handle does.
+//
+// A client the caller built needs [TrackRecords] for a later Begin to know of
+// the transaction. Without it, Commit or Abort on this handle, or closing the
+// client, is the only way on.
 func (t *Tx) Do(ctx context.Context, fn func(context.Context) error) (err error) {
 	if err := t.begin(ctx); err != nil {
 		return err
 	}
-	committed := false
 	defer func() {
-		if committed {
-			return
-		}
 		// An abort failure must not hide the reason for the abort, so it
 		// is only reported when there is nothing else to report.
-		if aerr := t.abortDetached(ctx); aerr != nil && err == nil {
+		if aerr := t.abortOnTheWayOut(ctx); aerr != nil && err == nil {
 			err = aerr
 		}
 	}()
@@ -463,9 +680,156 @@ func (t *Tx) Do(ctx context.Context, fn func(context.Context) error) (err error)
 	if err != nil {
 		return err
 	}
-	err = t.Commit(ctx)
-	committed = err == nil
+	err = t.commitUntilAnswered(ctx)
 	return err
+}
+
+// commitUntilAnswered commits the transaction for [Tx.Do], whose caller may have
+// no handle to ask again on. It asks for a commit franz-go holds again, after
+// the client's own back-off, until a broker answers it. A commit ctx ended
+// before that is left to the client's next Begin.
+func (t *Tx) commitUntilAnswered(ctx context.Context) error {
+	for tries := 1; ; tries++ {
+		err := t.end(ctx, kgo.TryCommit)
+		if err == nil || !t.in(txHeld) || t.cl.Context().Err() != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return t.unanswered(ctx, err)
+		case <-t.cl.Context().Done():
+		case <-time.After(retryAfter(t.cl, tries)):
+		}
+	}
+}
+
+// retryAfter is how long the client waits before it tries something for the
+// tries-th time again.
+func retryAfter(cl *kgo.Client, tries int) time.Duration {
+	if backoff, ok := cl.OptValue(kgo.RetryBackoffFn).(func(int) time.Duration); ok {
+		return backoff(tries)
+	}
+	return time.Second
+}
+
+// unanswered leaves a commit that ctx ended before a broker answered to the
+// client's next Begin, and reports its outcome as unknown.
+//
+// It is unknown even when no EndTxn was written, because that Begin, or Commit
+// on this handle, may still commit the transaction.
+func (t *Tx) unanswered(ctx context.Context, err error) error {
+	next := "the next Begin on this client asks for it again"
+	if !t.leave() {
+		next = "only Commit on this handle, or closing the client, ends the transaction"
+	}
+	cause := causeOf(err)
+	if cerr := ctx.Err(); !errors.Is(cause, cerr) {
+		cause = fmt.Errorf("%w: %w", cerr, cause)
+	}
+	return wrap(fmt.Errorf("iqmq/kafkatx: no broker answered the commit in time, and %s: %w", next, cause), true)
+}
+
+// abortOnTheWayOut aborts a transaction that franz-go can still abort as [Tx.Do]
+// returns, and leaves one whose abort failed to the client's next Begin.
+func (t *Tx) abortOnTheWayOut(ctx context.Context) error {
+	if !t.in(txOpen, txAbortOnly) {
+		return nil
+	}
+	err := t.abortDetached(ctx)
+	if t.in(txAbortOnly) {
+		t.leave()
+	}
+	return err
+}
+
+// unendedLedger is a [ledger] with a place for a transaction that [Tx.Do] could
+// not end. The producer is refused every Begin until that transaction has ended,
+// and Do's caller may have no handle to end it on, so the next [Tx.Begin] on the
+// client looks here first.
+//
+// [TrackRecords]' ledger has one, and so does the Kafka driver's. It is matched
+// by this method, as [ledger] is by its own: on a client without one, only the
+// handle Do ran on can end the transaction.
+type unendedLedger interface {
+	// UnendedTx is that place. It holds a *Tx, or nothing.
+	UnendedTx() *atomic.Value
+}
+
+// leave keeps the transaction for the client's next Begin to end, and reports
+// whether the client has a place for it.
+func (t *Tx) leave() bool {
+	l, ok := t.records.(unendedLedger)
+	if ok {
+		l.UnendedTx().Store(t)
+	}
+	return ok
+}
+
+// endLeft ends the transaction an earlier [Tx.Do] on cl could not, by asking
+// once more for the end that no broker has answered. It returns why no
+// transaction can begin on cl, or nil when there is none in the way that it
+// knows of.
+func endLeft(ctx context.Context, cl *kgo.Client, records ledger) error {
+	l, ok := records.(unendedLedger)
+	if !ok {
+		return nil
+	}
+	left, _ := l.UnendedTx().Load().(*Tx)
+	if left == nil {
+		return nil
+	}
+	var err error
+	// A ledger outlives its client when another one is built from the same
+	// options, and so can a transaction of the first.
+	if left.cl == cl {
+		err = left.endAgain(ctx)
+	}
+	if err != nil && left.in(txHeld, txAbortOnly) {
+		return stillLeft(cl, err)
+	}
+	l.UnendedTx().CompareAndSwap(left, (*Tx)(nil))
+	return err
+}
+
+// endAgain ends a transaction [Tx.Do] left, by asking for the end no broker has
+// answered. A commit the broker refused with the transaction left open is
+// aborted. What came of a commit is kept for the handle, whose owner is another
+// caller.
+//
+// It returns nil when the transaction is out of the way, and when it is not known
+// to be in it: franz-go says why no other can begin if one still cannot.
+func (t *Tx) endAgain(ctx context.Context) error {
+	if t.in(txHeld) {
+		err := t.end(ctx, kgo.TryCommit)
+		if t.in(txHeld) {
+			return err
+		}
+		if !mq.IsAmbiguous(err) {
+			t.mu.Lock()
+			t.learnt, t.outcome = true, err
+			t.mu.Unlock()
+		}
+		if err != nil && t.in(txLost) && !mq.IsAmbiguous(err) {
+			return conflict(fmt.Errorf("iqmq/kafkatx: the commit of this client's earlier transaction did not happen, and no other can begin on the client; close it and open a new one: %w", causeOf(err)))
+		}
+	}
+	if !t.in(txAbortOnly) {
+		return nil
+	}
+	if err := t.end(ctx, kgo.TryAbort); t.in(txAbortOnly) {
+		return err
+	}
+	return nil
+}
+
+// stillLeft refuses a transaction on cl while an earlier one of the client's has
+// an end that no broker has answered. It names that failure in its text and does
+// not wrap it, because this refusal is a definite one: nothing began.
+func stillLeft(cl *kgo.Client, cause error) error {
+	if cl.Context().Err() != nil {
+		return wrap(kgo.ErrClientClosed, false)
+	}
+	return wrap(errors.New("iqmq/kafkatx: no broker has answered the end of this client's earlier transaction, which has to end before another begins: "+causeOf(cause).Error()), false)
 }
 
 // abortTimeout bounds the abort [Tx.Do] runs on its way out.
@@ -508,6 +872,13 @@ type Session struct {
 
 	mu    sync.Mutex
 	begun bool
+	// over is the failure of an end that no later transaction of the session
+	// may follow. franz-go still holds that end and does not send a session's
+	// end again, so no other transaction can begin, or its outcome is unknown.
+	// franz-go's session has gone back to the offsets it knew of, so the next
+	// transaction would be handed the same input, and the broker may have
+	// committed its output already.
+	over error
 }
 
 // WrapSession returns the helper for a session the caller built with
@@ -538,49 +909,57 @@ func (s *Session) Client() *kgo.Client { return s.s.Client() }
 //
 // fn returning an error aborts. A panic aborts and is re-raised.
 //
-// Every abort runs on a context the caller's cancellation does not reach, as
-// [Tx.Do]'s does. franz-go's End returns a done ctx before it sends anything,
-// so an abort on the ctx that ended left the transaction open, and every
-// later Do failed at Begin for the life of the process.
+// An abort for a function that failed, a panic or a refused commit runs on a
+// context the caller's cancellation does not reach, as [Tx.Do]'s does.
+// franz-go's End returns a done ctx before it sends anything, so an abort on
+// the ctx that ended left the transaction open, and every later Do failed at
+// Begin for the life of the process.
 //
-// A commit that fails is aborted too, which is franz-go's recovery for a
-// failed End. One refused before it was sent (ctx ended during the flush, or
-// a record of the transaction failed) is a definite failure; one whose end
-// may have reached the broker reports ErrSettlementUnknown. End itself aborts
-// when it cannot commit the transaction's offsets, and once that abort has
-// succeeded the failure is definite too, with the code the driver gives the
-// offsets' own failure (CodeForbidden for GROUP_AUTHORIZATION_FAILED). As
-// [Tx.Begin] does, Do first waits up to 5 seconds for the records the client
-// took before the transaction to finish, so only a record of its own refuses
-// its commit, and Do refuses to begin with CodeConflict or CodeInvalidConfig
-// where Begin does.
+// A session is over once no broker has answered one of its ends, because
+// franz-go does not send a session's end again. Do reports
+// ErrSettlementUnknown for a commit that may have reached the broker. One that
+// certainly was not sent is a definite failure, and is not retryable, because
+// this session cannot send it. Every later Do is refused with CodeConflict, not
+// retryable, before fn runs. franz-go goes back to the offsets its client knows
+// of after such an end, so going on would hand the same input out again and
+// duplicate what the broker may have committed. Do not poll the session either:
+// close it and build a new one, which starts at the offsets the broker holds for
+// the group. An abort that got no answer ends the session too.
+//
+// Poll the new session inside its first Do. That Do makes the broker end the
+// transaction the old session left open. A session that polls before its first
+// Do can wait for the broker to time that transaction out, which takes
+// kgo.TransactionTimeout, 40 seconds by default.
+//
+// A ctx that ends inside End is one of those cases, so end ctx to shut the
+// session down and not to bound one transaction. It includes a ctx that ends
+// while End commits the offsets or waits for its heartbeat, which makes End
+// give up the commit and abort with that ctx, writing no commit EndTxn
+// (franz-go may still write the abort's): franz-go fails an EndTxn it is
+// writing at its ctx's end with the same error, before the hook counts it.
+//
+// A commit refused before it was sent (ctx ended during the flush, or a record
+// of the transaction failed) is a definite failure, is aborted, and leaves the
+// session usable. So does an End that could not commit the transaction's
+// offsets, or that found a topic it produced to deleted and recreated: End
+// aborts then, and the failure takes the code the driver gives it
+// (CodeForbidden for GROUP_AUTHORIZATION_FAILED). As [Tx.Begin] does, Do first
+// waits up to 5 seconds for the records the client took before the transaction
+// to finish, so only a record of its own refuses its commit, and Do refuses to
+// begin with CodeConflict or CodeInvalidConfig where Begin does.
 //
 // With [TrackRecords] on the session's client, Do sees which EndTxn requests
 // End wrote, so an EndTxn the broker answers as fenced or as unauthorised is
 // definite, as [Tx.Commit] reports it. Without the hook it reads as unknown.
-// A ctx that ends inside End is unknown either way, as it is for
-// [Tx.Commit]. That includes a ctx that ends while End commits the offsets or
-// waits for its heartbeat, which makes End give up the commit and abort with
-// that ctx, writing no commit EndTxn (franz-go may still write the abort's):
-// franz-go fails an EndTxn it is writing at its ctx's end with the same error,
-// before the hook counts it.
-//
-// A commit whose end franz-go could not confirm (the broker answered the
-// EndTxn UNKNOWN_SERVER_ERROR) may have committed, and End aborts in its place
-// and reports committed=false with a nil error, as it does a deliberate
-// abort. Do reports ErrSettlementUnknown for it instead, as [Tx.Commit] does,
-// which needs [TrackRecords] on the session's client: the hook is how Do sees
-// that End healed an end. The producer is out of the transaction either way,
-// so the next Do can begin.
-//
-// An abort whose end franz-go could not confirm is retried at once, as
-// [Tx.Abort] does. Without the retry the producer stayed in the transaction,
-// and every later Do failed at Begin.
 func (s *Session) Do(ctx context.Context, fn func(context.Context) error) (committed bool, err error) {
 	s.mu.Lock()
-	if s.begun {
+	switch {
+	case s.begun:
 		s.mu.Unlock()
 		return false, ErrAlreadyBegun
+	case s.over != nil:
+		defer s.mu.Unlock()
+		return false, sessionOver(s.over)
 	}
 	s.begun = true
 	s.mu.Unlock()
@@ -596,15 +975,17 @@ func (s *Session) Do(ctx context.Context, fn func(context.Context) error) (commi
 	if berr := s.s.Begin(); berr != nil {
 		return false, beginRefused(berr)
 	}
-	ended := false
+	ending := false
 	defer func() {
-		if ended {
+		if ending {
 			return
 		}
-		// A panic, an early return or a failed commit: abort, and let
+		// A panic, an early return or a refused commit: abort, and let
 		// the panic through. An abort failure must not hide the reason
 		// for the abort.
-		if aerr := s.abortDetached(ctx); aerr != nil && err == nil {
+		actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+		defer cancel()
+		if _, aerr := s.end(actx, kgo.TryAbort); aerr != nil && err == nil {
 			err = aerr
 		}
 	}()
@@ -618,60 +999,54 @@ func (s *Session) Do(ctx context.Context, fn func(context.Context) error) (commi
 	if serr := settle(ctx, s.s.Client(), s.records, mark); serr != nil {
 		return false, serr
 	}
+	// Whatever this End returns, no abort follows it: it has ended the
+	// transaction, or lost it, or cannot tell whether it committed.
+	ending = true
+	return s.end(ctx, kgo.TryCommit)
+}
+
+// end ends the session's transaction, and the session with it when franz-go
+// still holds that end or its outcome is unknown.
+func (s *Session) end(ctx context.Context, how kgo.TransactionEndTry) (committed bool, err error) {
 	since := markEnd(s.s.Client(), s.records)
-	ok, eerr := s.s.End(ctx, kgo.TryCommit)
-	if eerr != nil {
-		if offsetsNotCommitted(eerr) {
-			return false, abortedByEnd(eerr)
-		}
-		return false, failedEnd(ctx, s.s.Client(), s.records, since, eerr)
+	committed, err = s.s.End(ctx, how)
+	if err == nil {
+		return committed, nil
 	}
-	ended = true
-	if !ok && s.endReloaded(since) {
-		return false, wrap(errEndUnconfirmed, true)
+	if offsetsNotCommitted(err) {
+		return false, abortedByEnd(err)
 	}
-	return ok, nil
+	failure := failedEnd(ctx, s.s.Client(), s.records, since, err)
+	if !mq.IsAmbiguous(failure) && !resendable(err) {
+		return false, failure
+	}
+	s.mu.Lock()
+	s.over = failure
+	s.mu.Unlock()
+	return false, lastEnd(failure)
 }
 
-// errEndUnconfirmed is a session commit franz-go's End could not confirm and
-// aborted in its place.
-var errEndUnconfirmed = errors.New("iqmq/kafkatx: franz-go could not confirm the session's commit and aborted in its place, so the transaction may have committed")
-
-// endReloaded reports whether, since mark, the session client wrote an EndTxn
-// and then reloaded its producer id.
-//
-// That is how franz-go's End heals an end it could not confirm: an EndTxn
-// commit answered UNKNOWN_SERVER_ERROR may have committed, and End retries it
-// as an abort, which reloads the producer id to fence whatever the broker
-// still has open. End then reports committed=false with a nil error, the
-// answer it gives a deliberate abort, and only the order of the requests tells
-// the two apart: the answer to an EndTxn is not visible to a hook. A
-// TRANSACTION_ABORTABLE answer, or an abort answered UNKNOWN_SERVER_ERROR, is
-// healed the same way and reads as unknown too, which is the safe side. A
-// session client without the hook cannot tell.
-func (s *Session) endReloaded(mark endMark) bool {
-	l, ok := s.records.(*recordLedger)
-	if !ok {
-		return false
+// lastEnd is the failure of the end that finished a session, for the caller of
+// the Do it ended. It keeps its code and says what to do next. It is not
+// retryable, because nothing more can be done on this session.
+func lastEnd(failure error) error {
+	return &mq.OpError{
+		Driver:    "kafka",
+		Operation: mq.OpPublish,
+		Code:      mq.CodeOf(failure),
+		Ambiguous: mq.IsAmbiguous(failure),
+		Err:       fmt.Errorf("iqmq/kafkatx: the session could not finish its transaction's end, and franz-go does not send a session's end again; %s: %w", newSession, causeOf(failure)),
 	}
-	return l.ends.Load() > mark.ends && l.initAt.Load() > l.endAt.Load()
 }
 
-// abortDetached is [Tx.abortDetached] for the session, with the retry
-// [abortRetried] gives the abort of a [Tx].
-func (s *Session) abortDetached(ctx context.Context) error {
-	actx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
-	defer cancel()
-	mark := markEnd(s.s.Client(), s.records)
-	if _, err := s.s.End(actx, kgo.TryAbort); err != nil {
-		// Read before the retry, which writes ends of its own.
-		failure := failedEnd(actx, s.s.Client(), s.records, mark, err)
-		if _, rerr := s.s.End(actx, kgo.TryAbort); rerr == nil {
-			return nil
-		}
-		return failure
-	}
-	return nil
+// newSession is what the caller of a [Session] that is over does next.
+const newSession = "close it and build a new one, which starts at the offsets the broker holds for the group"
+
+// sessionOver refuses a transaction on a session an earlier end finished. It
+// names that end in its text and does not wrap it, because this refusal is a
+// definite one: nothing ran.
+func sessionOver(cause error) error {
+	return conflict(errors.New("iqmq/kafkatx: this session could not finish the end of an earlier transaction, so no other can follow it; " + newSession + ": " + causeOf(cause).Error()))
 }
 
 // offsetsNotCommitted reports the failure franz-go's End returns when it
@@ -748,11 +1123,11 @@ func OffsetsOf(ds ...mq.DeliveryInfo) map[string]map[int32]int64 {
 // transaction fail. It puts a hook on the client that counts the records the
 // client produces and the ones that failed, and [Tx.Commit] and [Session.Do]
 // refuse the commit when one of the transaction's records failed. The same
-// hook notes the client's EndTxn and InitProducerID requests. Their order is
-// how [Session.Do] sees a commit franz-go could not confirm, and the count of
-// EndTxn requests and of the answers read to them is how a commit tells an
-// end that was never written, or one the broker refused, from one whose
-// outcome is unknown.
+// hook counts the client's EndTxn requests and the answers read to them, which
+// is how a commit tells an end that was never written, or one the broker
+// refused, from one whose outcome is unknown. It also remembers a transaction
+// that [Tx.Do] could not end, which the next [Tx.Begin] on the client ends
+// first.
 //
 // The Kafka driver puts a hook of its own on a transactional producer it
 // opens, which counts the records and the EndTxn requests as this one does,
@@ -940,13 +1315,14 @@ func refused(cause error) error {
 // conflict, and not a retryable one, as [beginRefused] makes it: the driver
 // gives the fence an unknown outcome as a publication's answer, and a
 // retryable CodeUnavailable sent the caller round a transaction that only a
-// new client can complete, to have Begin refuse it.
+// new client can complete, to have Begin refuse it. INVALID_TXN_STATE fails
+// the producer's id for good as well.
 func definiteCode(err error) (mq.ErrorCode, bool) {
 	var oe *mq.OpError
 	if errors.As(kq.BatchOutcome([]error{err})[0], &oe) && !unmapped(oe.Code) {
 		return oe.Code, oe.Retryable
 	}
-	if fenced(err) {
+	if fenced(err) || errors.Is(err, kerr.InvalidTxnState) {
 		return mq.CodeConflict, false
 	}
 	return mq.CodeUnavailable, true
@@ -968,8 +1344,7 @@ func unmapped(code mq.ErrorCode) bool {
 }
 
 // recordLedger is the hook [TrackRecords] installs. The Kafka driver's own
-// answers RecordLedger and EndTxnLedger alike; only this one orders the
-// EndTxn and InitProducerID requests, for [Session.endReloaded], and knows
+// answers RecordLedger, EndTxnLedger and UnendedTx alike; only this one knows
 // the clients it is on.
 type recordLedger struct {
 	taken    atomic.Uint64
@@ -982,13 +1357,11 @@ type recordLedger struct {
 	// when one TrackRecords option went to several clients.
 	clients []*kgo.Client
 
-	// writes counts the EndTxn, InitProducerID and FindCoordinator
-	// requests the client wrote, and endAt, initAt and lookupAt are the
-	// count at the latest of each: the order [Session.endReloaded] and
-	// [failedEnd] read.
+	// writes counts the EndTxn and FindCoordinator requests the client
+	// wrote, and endAt and lookupAt are the count at the latest of each: the
+	// order [failedEnd] reads.
 	writes   atomic.Uint64
 	endAt    atomic.Uint64
-	initAt   atomic.Uint64
 	lookupAt atomic.Uint64
 	// ends counts the EndTxn requests alone, and answers the EndTxn
 	// answers read in full: how [failedEnd] tells an end that never
@@ -996,6 +1369,9 @@ type recordLedger struct {
 	// from the rest.
 	ends    atomic.Uint64
 	answers atomic.Uint64
+
+	// unended is [unendedLedger]'s place.
+	unended atomic.Value
 }
 
 // compile-time proof of which of franz-go's hooks the ledger takes.
@@ -1008,10 +1384,11 @@ var (
 	_ kgo.HookBrokerRead              = (*recordLedger)(nil)
 	_ ledger                          = (*recordLedger)(nil)
 	_ endLedger                       = (*recordLedger)(nil)
+	_ unendedLedger                   = (*recordLedger)(nil)
 )
 
-// OnBrokerWrite numbers the EndTxn, InitProducerID and FindCoordinator
-// requests the client writes, and counts the EndTxn ones. franz-go calls it
+// OnBrokerWrite numbers the EndTxn and FindCoordinator requests the client
+// writes, and counts the EndTxn ones. franz-go calls it
 // once a request is written, before it reads the answer, so a request written
 // for an End whose ctx did not end is numbered before End returns. It calls it
 // for a write that failed too, and never for a request it gave up before
@@ -1025,8 +1402,6 @@ func (l *recordLedger) OnBrokerWrite(_ kgo.BrokerMetadata, key int16, _ int, _, 
 	case kmsg.EndTxn.Int16():
 		l.ends.Add(1)
 		l.endAt.Store(l.writes.Add(1))
-	case kmsg.InitProducerID.Int16():
-		l.initAt.Store(l.writes.Add(1))
 	case kmsg.FindCoordinator.Int16():
 		l.lookupAt.Store(l.writes.Add(1))
 	}
@@ -1096,6 +1471,9 @@ func (l *recordLedger) RecordLedger() (taken, finished, failed uint64, last erro
 func (l *recordLedger) EndTxnLedger() (written, answered uint64, lookedUp bool) {
 	return l.ends.Load(), l.answers.Load(), l.lookupAt.Load() > l.endAt.Load()
 }
+
+// UnendedTx implements [unendedLedger].
+func (l *recordLedger) UnendedTx() *atomic.Value { return &l.unended }
 
 // endSent reports whether a failed EndTransaction may have reached the
 // broker, which is what makes its outcome unknown.
@@ -1167,10 +1545,13 @@ func endsSince(records ledger, mark endMark) (written, answered uint64, lookedUp
 // retriable answer this package cannot see: CONCURRENT_TRANSACTIONS left
 // nothing behind, but COORDINATOR_NOT_AVAILABLE can follow a log append that
 // timed out and still completes. Only one EndTxn written and answered is
-// definite.
+// definite. Two answers are definite however many were written ([notEnded]).
 //
 // A failure that is the end's own ctx ending is unknown whatever the count
 // ([cutByCtx]); ctx is the one the end ran under.
+//
+// A commit that was never written and that franz-go will not write any more
+// ([deadEnd]) is a conflict that only a new client gets past.
 //
 // Every other failure may follow an end that reached the broker, so its
 // outcome is unknown. A client without an endLedger cannot count its EndTxn
@@ -1184,11 +1565,36 @@ func failedEnd(ctx context.Context, cl *kgo.Client, records ledger, mark endMark
 		if cl.Context().Err() != nil {
 			return closedEnd(err)
 		}
+		if deadEnd(err) {
+			return conflict(fmt.Errorf("iqmq/kafkatx: the commit was not sent, so nothing was committed, and no transaction can begin on this client again; close it and open a new one: %w", err))
+		}
 		return unsentEnd(err)
-	case counted && written == 1 && answered == 1 && !lookedUp && endRefusedByBroker(err):
+	case notEnded(err), counted && written == 1 && answered == 1 && !lookedUp && endRefusedByBroker(err):
 		return endRefused(err)
 	}
 	return wrap(err, true)
+}
+
+// resentEnd maps the failure of a commit asked for again after one whose
+// outcome was unknown. The end sent before may have committed, so a refusal is
+// definite only when it says that no end did ([notEnded]).
+func resentEnd(err error) error {
+	if notEnded(err) {
+		return endRefused(err)
+	}
+	return wrap(err, true)
+}
+
+// notEnded reports a broker's answer to an EndTxn that says the end did not
+// happen, whether franz-go wrote it once or again.
+//
+// The coordinator answers an EndTxn it has already carried out with success,
+// so INVALID_TXN_STATE is its answer when there is no open transaction to end
+// and it did not end one this way: the transaction timed out, for one.
+// TRANSACTION_ABORTABLE says that the transaction is still open and that only
+// an abort can end it.
+func notEnded(err error) bool {
+	return errors.Is(err, kerr.InvalidTxnState) || errors.Is(err, kerr.TransactionAbortable)
 }
 
 // cutByCtx reports an end that failed because its own ctx ended, which may
@@ -1249,14 +1655,22 @@ func endRefusedByBroker(err error) bool {
 // endRefused is an end the broker refused. It is definite, and its code and
 // retryability are the ones the driver gives the answer, as [refused] makes
 // them for a record's failure.
+//
+// TRANSACTION_ABORTABLE leaves the transaction open for the abort. Every other
+// refusal fails the producer's id for good, and franz-go then refuses every
+// later transaction on the client.
 func endRefused(cause error) error {
 	code, retryable := definiteCode(cause)
+	next := "nothing was committed, and no transaction can begin on this client again; close it and open a new one"
+	if errors.Is(cause, kerr.TransactionAbortable) {
+		next = "only an abort can end it"
+	}
 	return &mq.OpError{
 		Driver:    "kafka",
 		Operation: mq.OpPublish,
 		Code:      code,
 		Retryable: retryable,
-		Err:       fmt.Errorf("iqmq/kafkatx: the broker refused the transaction's end: %w", cause),
+		Err:       fmt.Errorf("iqmq/kafkatx: the broker refused the transaction's end, so %s: %w", next, cause),
 	}
 }
 
@@ -1299,12 +1713,18 @@ func wrap(err error, sentAlready bool) error {
 	}
 }
 
+// conflict is a definite refusal that no retry gets past: something else has
+// to happen first, which err names.
+func conflict(err error) error {
+	return &mq.OpError{Driver: "kafka", Operation: mq.OpPublish, Code: mq.CodeConflict, Err: err}
+}
+
 // beginRefused maps a refused BeginTransaction onto the model.
 //
 // A producer still in another transaction is a conflict, and not a retryable
-// one: retrying Begin does not end that transaction, only an abort does. One
-// left open by an abort that failed was reported as unavailable and
-// retryable, so a caller retried the Begin for ever.
+// one: retrying Begin does not end that transaction. One left open by an abort
+// that failed was reported as unavailable and retryable, so a caller retried
+// the Begin for ever.
 //
 // A producer whose id failed for good is not retryable either, and it was
 // reported as unavailable and retryable too. franz-go refuses every Begin on
@@ -1312,14 +1732,22 @@ func wrap(err error, sentAlready bool) error {
 // one with the same transactional id fenced is a conflict with that producer;
 // a failure the driver has a definite code for, such as an authorization
 // failure, keeps that code.
+//
+// An id that could not be loaded says nothing against the client. franz-go
+// refuses that Begin in the same words, keeps none of the failure and asks for
+// an id again at the next one.
 func beginRefused(err error) error {
 	switch {
 	case inTransaction(err):
+		return conflict(fmt.Errorf("iqmq/kafkatx: the producer is still in another transaction, which has to end before this one begins; end it on the handle that began it, or close the client and open a new one: %w", err))
+	case producerIDNotLoaded(err):
+		code, retryable := definiteCode(err)
 		return &mq.OpError{
 			Driver:    "kafka",
 			Operation: mq.OpPublish,
-			Code:      mq.CodeConflict,
-			Err:       fmt.Errorf("iqmq/kafkatx: the producer is still in another transaction, which has to end before this one begins: %w", err),
+			Code:      code,
+			Retryable: retryable,
+			Err:       fmt.Errorf("iqmq/kafkatx: no transaction could begin, because the producer's id could not be loaded; the next Begin on this client asks for it again: %w", err),
 		}
 	case producerIDFailed(err):
 		code := mq.CodeConflict
@@ -1331,7 +1759,7 @@ func beginRefused(err error) error {
 			Driver:    "kafka",
 			Operation: mq.OpPublish,
 			Code:      code,
-			Err:       fmt.Errorf("iqmq/kafkatx: the producer's id failed for good, as it does once another producer with the same transactional id fences it, so no transaction can begin on this client: %w", err),
+			Err:       fmt.Errorf("iqmq/kafkatx: the producer's id failed for good, as it does once another producer with the same transactional id fences it or the broker times its transaction out, so no transaction can begin on this client; close it and open a new one: %w", err),
 		}
 	}
 	return wrap(err, false)
@@ -1349,7 +1777,14 @@ func inTransaction(err error) bool {
 // id has a fatal error it cannot recover from. It is matched by its wording,
 // as [inTransaction] is.
 func producerIDFailed(err error) bool {
-	return strings.Contains(err.Error(), "producer ID has a fatal, unrecoverable error")
+	return strings.Contains(err.Error(), "producer ID has a fatal, unrecoverable error") && !producerIDNotLoaded(err)
+}
+
+// producerIDNotLoaded reports franz-go's refusal of a Begin that could not load
+// the producer's id, because the request for one failed. It is matched by its
+// wording too; a wording franz-go changes reads as an id that failed for good.
+func producerIDNotLoaded(err error) bool {
+	return strings.Contains(err.Error(), "unable to initialize a producer ID due to request failures")
 }
 
 // The helper's own refusals. The specification names no sentinel for them and errors.Is

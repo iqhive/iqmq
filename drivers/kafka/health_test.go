@@ -617,43 +617,133 @@ func TestHealthStaysDegradedWhileEveryRecordIsUndecodable(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}()
-	var samples, ready atomic.Int64
-	stop, sampled := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(sampled)
-		for b.Health().State != mq.HealthDegraded {
-			select {
-			case <-stop:
-				return
-			case <-time.After(2 * time.Millisecond):
-			}
+	sampled := sampleOnceDegraded(b)
+	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+		if d, err := tryReceiveOne(t, cons, 100*time.Millisecond); err == nil && d != nil {
+			_ = d.Ack()
 		}
+	}
+	ready, samples := sampled()
+	cancel()
+	<-prodDone
+	if samples == 0 {
+		t.Fatal("the undecodable records never reached the health, so the test proves nothing")
+	}
+	if ready > 0 {
+		t.Errorf("Health read Ready in %d of %d samples while every record the consumer received was undecodable", ready, samples)
+	}
+}
+
+// sampleOnceDegraded reads b's health every two milliseconds from the first
+// time it is Degraded. The function it returns ends that, and says how many
+// samples there were and how many of them read Ready.
+func sampleOnceDegraded(b *kq.Backend) (end func() (ready, samples int)) {
+	stop, done := make(chan struct{}), make(chan struct{})
+	var ready, samples int
+	go func() {
+		defer close(done)
+		degraded := false
 		for {
 			select {
 			case <-stop:
 				return
 			case <-time.After(2 * time.Millisecond):
 			}
-			samples.Add(1)
-			if b.Health().State == mq.HealthReady {
-				ready.Add(1)
+			state := b.Health().State
+			if degraded = degraded || state == mq.HealthDegraded; !degraded {
+				continue
+			}
+			samples++
+			if state == mq.HealthReady {
+				ready++
 			}
 		}
 	}()
-	for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
-		if d, err := tryReceiveOne(t, cons, 100*time.Millisecond); err == nil && d != nil {
-			_ = d.Ack()
-		}
+	return func() (int, int) {
+		close(stop)
+		<-done
+		return ready, samples
 	}
-	close(stop)
-	<-sampled
-	cancel()
-	<-prodDone
-	if samples.Load() == 0 {
-		t.Fatal("the undecodable records never reached the health, so the test proves nothing")
-	}
-	if n := ready.Load(); n > 0 {
-		t.Errorf("Health read Ready in %d of %d samples while every record the consumer received was undecodable", n, samples.Load())
+}
+
+// TestHealthStaysDegradedWhileAFetchKeepsFailing: a partition the broker
+// refuses to serve, or a group the consumer may not join, keeps the health
+// Degraded for as long as it lasts. franz-go waits before it tries again, up
+// to five seconds after a row of failures, and says nothing meanwhile. That
+// quiet, and the records of the topic's other partition, were read as the
+// fetches working again, so the health was Ready for most of the time that the
+// consumer could not read its partition.
+//
+// Four seconds take in franz-go's first four waits, of about a quarter, a half,
+// one and two seconds.
+func TestHealthStaysDegradedWhileAFetchKeepsFailing(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// fault is what keeps failing, and busy is whether the topic's
+		// second partition goes on delivering.
+		fault kfake.Fault
+		busy  bool
+	}{
+		{name: "the topic's only partition", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Err: kerr.TopicAuthorizationFailed}},
+		{name: "one partition while another delivers", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.Fetch}, Partitions: []int32{0}, Err: kerr.TopicAuthorizationFailed}, busy: true},
+		{name: "a group the consumer may not join", fault: kfake.Fault{Keys: []kmsg.Key{kmsg.JoinGroup}, Err: kerr.GroupAuthorizationFailed}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const sub = "g-health-failing"
+			topic := newTopic("health-failing")
+			partitions := int32(1)
+			if tc.busy {
+				partitions = 2
+			}
+			cl := cluster(t, partitions, []string{topic})
+			c, b := openPair(t, cl)
+			f := tc.fault
+			f.Count = -1
+			if f.Keys[0] == kmsg.JoinGroup {
+				f.Group = sub
+			} else {
+				f.Topic = topic
+			}
+			fault := cl.Fault(f)
+			cons := consumerFrom(t, c, topic, sub, mq.StartEarliest())
+
+			sampled := sampleOnceDegraded(b)
+			received := 0
+			for deadline := time.Now().Add(4 * time.Second); time.Now().Before(deadline); {
+				if tc.busy {
+					publishTo(t, c, topic, 1, "busy")
+				}
+				if d, err := tryReceiveOne(t, cons, 50*time.Millisecond); err == nil {
+					received++
+					_ = d.Ack()
+				}
+			}
+			ready, samples := sampled()
+			if samples == 0 {
+				t.Fatalf("the failure never reached the health (injected %d times), so the test proves nothing", fault.Hits())
+			}
+			if tc.busy && received == 0 {
+				t.Fatal("the other partition delivered nothing, so the test proves nothing")
+			}
+			if ready > 0 {
+				t.Errorf("Health read Ready in %d of %d samples while the failure lasted (injected %d times)", ready, samples, fault.Hits())
+			}
+
+			// Once it is over, the partition's next record clears it.
+			fault.Remove()
+			publishTo(t, c, topic, 0, "after")
+			for body := ""; body != "after"; {
+				d := receiveOne(t, cons, 15*time.Second)
+				body = string(d.Body)
+				_ = d.Ack()
+			}
+			waitFor(t, 15*time.Second, "Ready once the partition delivers", func() bool {
+				_, _ = tryReceiveOne(t, cons, 50*time.Millisecond)
+				return b.Health().State == mq.HealthReady
+			})
+		})
 	}
 }
 

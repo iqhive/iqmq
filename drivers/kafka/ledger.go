@@ -31,11 +31,17 @@ import (
 // that lookup, the refusal comes back as the end's with one EndTxn written
 // and one answer read.
 //
+// The ledger also has the place where kafkatx keeps a transaction it could not
+// end. franz-go refuses the producer every other transaction until that one has
+// ended, and the caller that ran it may be gone, so the next one to begin a
+// transaction on the client has to find it.
+//
 // kafkatx finds this hook among the client's hooks by its RecordLedger
-// method, and the EndTxn count by its EndTxnLedger method, not by its type:
-// kafkatx is built against published releases of this module, and one older
-// than the ledger, or than the count, has no type or method to name. Its own
-// TrackRecords hook, for a client a caller built, answers the same methods.
+// method, the EndTxn count by its EndTxnLedger method, and that place by its
+// UnendedTx method, not by its type: kafkatx is built against published releases
+// of this module, and one older than any of the three has no type or method to
+// name. Its own TrackRecords hook, for a client a caller built, answers the same
+// methods.
 type recordLedger struct {
 	taken    atomic.Uint64
 	finished atomic.Uint64
@@ -53,6 +59,9 @@ type recordLedger struct {
 
 	mu   sync.Mutex
 	last error
+
+	// unended holds kafkatx's transaction. This module never reads it.
+	unended atomic.Value
 }
 
 // compile-time proof of which of franz-go's hooks the ledger takes.
@@ -131,3 +140,7 @@ func (l *recordLedger) OnBrokerRead(_ kgo.BrokerMetadata, key int16, _ int, _, _
 func (l *recordLedger) EndTxnLedger() (written, answered uint64, lookedUp bool) {
 	return l.ends.Load(), l.answers.Load(), l.lookupAt.Load() > l.endAt.Load()
 }
+
+// UnendedTx is where kafkatx keeps a transaction of the producer's that it could
+// not end, for the next one to begin a transaction on the client.
+func (l *recordLedger) UnendedTx() *atomic.Value { return &l.unended }
