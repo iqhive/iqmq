@@ -942,6 +942,7 @@ const artemisJMSAnnotations = "x-opt-jms-"
 // up to v1.1.6 every publication in flight on it failed as well, with another
 // caller's header value in its error. Measured on Classic 6.2.0: `TEXT` and
 // `Bytes` were read, and an empty value, ` text`, `map` and `object` were not.
+// `text` on a body that is not valid UTF-8 is the STOMP driver's to refuse.
 //
 // The grammar is narrower than Java's where that is simpler (no non-ASCII
 // digits, no destination options), which costs a refusal and never a
@@ -1066,7 +1067,9 @@ func ReservedProperty(key string) bool {
 // shares, the properties only this arm reserves ([stompProperties] and
 // Artemis's `_AMQ_` prefix), and STOMP's own frame headers. A header whose value
 // Classic parses and cannot read is refused on publication as well, by value
-// ([classicJMSValue]); it is not on this list, so a delivery's is handed back.
+// ([classicJMSValue]); it is not on this list, so a delivery's is handed back,
+// except an `amq-msg-type` that the STOMP driver leaves out because it would
+// refuse to publish it again.
 func ReservedFrameHeader(key string) bool {
 	if ReservedProperty(key) || hasPrefix(key, artemisPrefix) {
 		return true

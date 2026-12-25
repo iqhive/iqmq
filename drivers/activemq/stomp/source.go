@@ -1561,6 +1561,11 @@ func (s *Source) deliveryFor(ctx context.Context, conn *gostomp.Conn, m *gostomp
 		}
 		raw.Body = body
 	}
+	if s.b.cfg.Broker == activemq.Classic {
+		// Before the unwrap, because a header that comes out of an envelope
+		// goes back into one when the message is published again.
+		dropMessageType(&raw)
+	}
 	// The two arguments are deliberately DIFFERENT messages: the specification recorded
 	// that `Envelope.Unwrap` must not be given the same pointer twice, and
 	// the shape of the defect is that the decode reads the body it is

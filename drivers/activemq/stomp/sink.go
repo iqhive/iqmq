@@ -622,7 +622,7 @@ func (s *Sink) connectionLost() {}
 //
 // It returns the message the frame carries: wire, or under MetadataAdaptive
 // the envelope of a message whose frame would have more header names than the
-// broker reads, or a header the shared mapping refuses as the broker's.
+// broker reads, or a header refused because the broker would act on it.
 //
 // It runs under the sink's lock and reuses the sink's own buffers, so a
 // publication costs no allocation for the mapping itself. The caller must hold
@@ -668,15 +668,15 @@ func (s *Sink) frameFor(m, wire *mq.Message, o *mq.PublishOptions) (*mq.Message,
 		po.Receipt = s.receiptID()
 	}
 	if err := s.build(m, wire, po); err != nil {
-		//nolint:errorlint // identity: the mapping returns the sentinel itself, and errors.Is matches any InvalidArgument
-		if err != protocol.ErrProtocolHeader || s.forced == nil || wire != m {
+		//nolint:errorlint // identity: each is returned as itself, and errors.Is matches any InvalidArgument
+		if err != protocol.ErrProtocolHeader && err != errTextBody || s.forced == nil || wire != m {
 			return nil, nil, err
 		}
 		// MetadataAdaptive envelopes a header the frame cannot carry
 		// because a broker would act on it: a frame header, a name the
-		// broker reads, or one whose value ActiveMQ Classic cannot read. In
-		// the envelope it is part of the body, which no broker reads, and it
-		// comes back as it went out.
+		// broker reads, or one whose value ActiveMQ Classic cannot read, or
+		// cannot read with this body. In the envelope it is part of the
+		// body, which no broker reads, and it comes back as it went out.
 		w, werr := s.forced.Wrap(m)
 		if werr != nil {
 			return nil, nil, werr
@@ -753,7 +753,11 @@ func (s *Sink) build(m, wire *mq.Message, po protocol.Options) error {
 	if err := s.proto.Carry(&s.fields, wire, po); err != nil {
 		return err
 	}
-	if err := s.durableMode(&s.fields, po.Metadata == mq.MetadataLenientDrop); err != nil {
+	lenient := po.Metadata == mq.MetadataLenientDrop
+	if err := s.durableMode(&s.fields, lenient); err != nil {
+		return err
+	}
+	if err := s.textBody(&s.fields, wire.Body, lenient); err != nil {
 		return err
 	}
 	if s.b.cfg.Broker == activemq.Classic && !classicReplyTo(s.fields.ReplyTo) {

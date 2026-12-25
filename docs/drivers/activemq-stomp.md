@@ -720,8 +720,9 @@ STOMP subscriber the whole encoded message as the frame's body, marked
 `JMS_AMQP_NATIVE: true`; it copies the application properties into frame
 headers. The driver reads the body out of the data sections, or an amqp-value
 that holds a binary, a string or a null, as the AMQP 1.0 driver would, and keeps
-the headers. A marked body it cannot carry, an amqp-sequence or an amqp-value of
-another type, is one of the
+the headers, except an [`amq-msg-type` it would refuse](#reserved-names). A
+marked body it cannot carry, an amqp-sequence or an amqp-value of another type,
+is one of the
 [messages the consumer cannot decode](#messages-the-consumer-cannot-decode). Up
 to v1.1.4 the encoded message was the body,
 measured on 6.2.0 as 33 bytes for a publication of the 9 bytes `from-amqp`, and
@@ -1147,13 +1148,19 @@ JMS message Classic makes of the frame. Classic answers any other value with an
 the connection on one. Measured, an empty value, ` text`, `object` and `stream`
 were refused too.
 
-Set `text` only on a body that is valid UTF-8; the driver does not check it.
-Classic replaces each part of a body it cannot decode with U+FFFD, three bytes,
-and sends the result with the publication's `content-length`. Where the length
-has changed, go-stomp cannot read the frame and ends the connection. Measured on
-Classic 6.2.0 with the body `a\xffz`, a consumer received what was ahead of that
-message and nothing behind it, because every new connection ended there too. An
-AMQP 1.0 consumer of the queue took it out.
+On Classic, `text` goes out only with a body that is valid UTF-8, because
+Classic changes any other. It replaces each part it cannot decode with U+FFFD,
+three bytes, and sends the result with the publication's `content-length`. Where
+the length has changed, go-stomp cannot read the frame and ends the connection,
+and so does every connection that is given the message after it. Measured on
+Classic 6.2.0 with the body `a\xffz`, what was behind it came late or not at
+all: in 8 seconds one consumer received 176 of 200 messages at the default
+`Prefetch`, and none at a `Prefetch` of 1,000. So by default the driver refuses
+such a message. Leave the header out, or set it to `bytes`, and the body arrives
+as you published it. The check
+is on the body the driver sends, so text that middleware has compressed or
+encrypted is not text any more. Up to v1.1.6 the message went out. If a queue
+already holds one, an AMQP 1.0 consumer can take it out.
 
 `JMSReplyTo` carries a destination Classic can read. Classic strips a
 `queue://`, `topic://`, `temp-queue://` or `temp-topic://` prefix and fails on
@@ -1195,14 +1202,20 @@ as ordinary properties and kept the `JMSDeliveryMode: 1` message across a
 restart, every value does. For the priority the portable control is
 `PublishOptions.Priority`.
 
-A header under a reserved name, with a value Classic cannot read, or a
-non-persistent `JMSDeliveryMode` on a durable sink, is
-refused **before any I/O** with `InvalidArgument` under
-`MetadataNativeStrict`. `MetadataPortableEnvelope` and `MetadataAdaptive` carry
-it in the envelope, in the body, where no broker reads it, and it comes back as
-it went out; `MetadataLenientDrop` drops it and counts it. A delivery's own
-header under a reserved name is left out of the message, in every mode, so a
-forwarder, or the runner's dead-letter copy, does not publish it again.
+These headers are refused **before any I/O** with `InvalidArgument` under
+`MetadataNativeStrict`, the default: one under a reserved name, one with a value
+Classic cannot read, `amq-msg-type: text` on a body that is not UTF-8, and a
+non-persistent `JMSDeliveryMode` on a durable sink. `MetadataPortableEnvelope`
+and `MetadataAdaptive` carry them in the envelope, in the body, where no broker
+reads them, and they come back as they went out; `MetadataLenientDrop` drops
+them and counts them.
+
+A delivery's own header under a reserved name is left out of the message, in
+every mode, so a forwarder, or the runner's dead-letter copy, does not publish
+it again. On Classic the same goes for an `amq-msg-type` that the driver would
+refuse to publish with the delivery's body. An AMQP 1.0 producer can send one,
+as an application property of that name. The message reaches you, and its
+dead-letter topic, without the header and with the body as it was published.
 
 Every other JMS name is carried as it was before, both ways. `JMSType`,
 `JMSCorrelationID` and `JMSReplyTo` set the JMS type, correlation ID and

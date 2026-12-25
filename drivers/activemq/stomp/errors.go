@@ -557,6 +557,12 @@ var (
 	// envelope and no `reply-to` header goes out, so nothing is refused.
 	errReplyTo = errcode.New(errcode.InvalidArgument,
 		"iqmq/activemq/stomp: Properties.ReplyTo is a STOMP destination ActiveMQ Classic cannot build, such as /queue/ with no name after it; Classic closes the connection on one, so it was not sent")
+	// errTextBody is `amq-msg-type: text` on a body that is not valid UTF-8
+	// ([Sink.textBody]), refused before any I/O because ActiveMQ Classic changes
+	// such a body and every STOMP connection that is given it ends. It is
+	// InvalidArgument and not retryable: the same message fails the same way.
+	errTextBody = errcode.New(errcode.InvalidArgument,
+		"iqmq/activemq/stomp: the amq-msg-type header is text and the body is not valid UTF-8; ActiveMQ Classic changes such a body, and every STOMP connection that is given it ends, so it was not sent; leave the header out, or set it to bytes")
 	// errTooManyHeaderNames is a SEND frame with more header names than
 	// [classicMaxHeaderNames], refused before any I/O for the same reason. It
 	// is MessageTooLarge and not retryable.

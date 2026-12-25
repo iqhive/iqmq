@@ -582,9 +582,14 @@ func amqpMessage(id, text string, decodable bool) string {
 	properties := amqpDescribed(0x73, amqpList(amqpString(id), amqpNull, amqpNull, amqpNull, amqpNull, amqpNull, amqpNull,
 		amqpNull, amqpNull, created))
 	if decodable {
-		return properties + amqpDescribed(0x75, "\xa0"+string([]byte{byte(len(text))})+text)
+		return properties + amqpData(text)
 	}
 	return properties + amqpDescribed(0x77, amqpList(amqpString(text)))
+}
+
+// amqpData is body, up to 255 octets of it, as an AMQP 1.0 data section.
+func amqpData(body string) string {
+	return amqpDescribed(0x75, "\xa0"+string([]byte{byte(len(body))})+body)
 }
 
 // amqpDescribed is value as an AMQP 1.0 described type.
