@@ -40,7 +40,7 @@ func newRunFree(n int) *runFree {
 func (f *runFree) put(it *runItem) bool {
 	f.mu.Lock()
 	if it.watch.h != nil {
-		if it.watch.taken.Load() {
+		if it.watch.turn.Load() == turnTaken {
 			f.mu.Unlock()
 			return false
 		}

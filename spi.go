@@ -449,7 +449,9 @@ type DeliveryInfo struct {
 	// ReceivedAt is when the driver received the message.
 	ReceivedAt time.Time
 	// LeaseExpires is when the delivery's lease runs out. It is the zero time
-	// when the broker grants no lease.
+	// when the broker grants no lease. A run that extended the lease while the
+	// delivery waited for its handler moves it, so it can lie further from
+	// ReceivedAt than one lease (WithLeaseExtension).
 	LeaseExpires time.Time
 	// Attempt is the delivery attempt, 1 on the first delivery. Zero means
 	// the broker does not count attempts.

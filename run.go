@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/iqhive/iqmq/internal/clock"
+	"github.com/iqhive/iqmq/internal/dispatch"
 	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/internal/leasectx"
 	"github.com/iqhive/iqmq/internal/lifecycle"
@@ -372,23 +373,32 @@ func WithHandlerTimeout(d time.Duration) RunOption {
 // runner under WithLeaseExtension ignores it: there is nothing to be cancelled
 // at a deadline the scheduler has just moved.
 //
-// Run under OrderingStrict or OrderingStopOnFailure extends its leases without
-// that option, and still honours this one: each handler call ends with the lease
-// as it stands when the call begins, normally at least a quarter of its length
-// away.
+// A run that extends leases without that option still honours this one: each
+// handler call ends with the lease as it stands when the call begins, normally
+// at least a quarter of its length away. A batch ends with the first of its
+// leases to run out.
 func WithLeaseDeadline() RunOption {
 	return RunOption{field: runFieldLeaseDeadline, num: 1}
 }
 
-// WithLeaseExtension turns on the shared lease-extension scheduler: while
-// a handler holds a delivery, the runner extends its lease lead before it
-// would expire.
+// WithLeaseExtension has the runner keep the lease of every delivery it holds
+// until it is done with it: while the delivery waits for a worker, and for as
+// long as its handler takes. It extends each lead before it would expire. A
+// handler that may need longer than a lease needs this option.
 //
-// Run under OrderingStrict or OrderingStopOnFailure does so without being
-// asked, on a driver that can extend a lease, and for every delivery it has
-// fetched and not only the ones its handlers hold (OrderingStrict). Its lead is
-// a quarter of the lease, and this option sets another. RunBatch extends leases
-// only with this option, whatever its ordering.
+// Without it, on a driver that can extend a lease, a run still keeps the leases
+// of the deliveries that wait for a worker, because each waits for the handlers
+// of the ones ahead of it. It leaves a lease alone from the start of the handler,
+// which has what is left of it: normally at least a quarter, and as much as the
+// handlers before it took. So a delivery whose handler hangs goes to another
+// consumer after one lease, and so do the ones stuck behind it, once they have
+// waited for a lease longer than any other had to lately. With this option the
+// runner keeps all of them until the handler returns, or until the run has been
+// stopped and its drain timeout has passed.
+//
+// Run under OrderingStrict or OrderingStopOnFailure keeps every lease as this
+// option does (OrderingStrict), with a lead of a quarter of the lease, and this
+// option sets another.
 //
 // There is ONE scheduler and ONE timer for the whole runner, never a timer
 // per delivery (rule 3). A delivery whose driver reports no lease
@@ -436,8 +446,9 @@ func WithLeaseExtension(lead time.Duration) RunOption {
 // caller was told nothing about. A handler that ignores its context therefore
 // still delays Run's return; one that reads it stops. From then on the runner
 // extends no lease, so a message whose handler does not return goes to another
-// consumer. A run under OrderingStrict or OrderingStopOnFailure gives what its
-// lanes still hold back to the broker, unhandled.
+// consumer. What its lanes still hold goes back to the broker, unhandled, in a
+// run under OrderingStrict or OrderingStopOnFailure and in any whose driver can
+// extend a lease.
 //
 // A run with WithDeadLetter closes its dead-letter publisher once the handlers
 // have returned. It waits for a driver that is slow to do that until d has
@@ -785,14 +796,6 @@ type runItem struct {
 	// giving it back, set when the driver could not delay its redelivery
 	// (requeueAfter) and read as the worker leaves the slot (leave).
 	parkFor time.Duration
-	// watch is what an ordered run's lane guard notes of d's lease. A worker
-	// reads the first of it for every delivery, and clears the handle under
-	// the lock every worker needs, so it lies next to fields the worker
-	// clears in any case.
-	watch laneWatch
-	// fetchedAt is the runner's fetchedAt for the fetch that brought d: the
-	// clock reading the lease scheduler measures d's lease from (track).
-	fetchedAt time.Time
 	// group is the deliveries a RunBatch dispatch handed to one worker
 	// together, and ds is the same set as the slice the BatchHandler is
 	// given. Both belong to the group's LEADER — the first item of the
@@ -800,6 +803,13 @@ type runItem struct {
 	// append rather than preallocated, because preallocating a fetch buffer
 	// per admission slot is megabytes for a runner that may never batch.
 	group []*runItem
+	// watch is what the run's lane guard notes of d's lease. A worker reads
+	// the first of it for every delivery, and clears the handle under the
+	// lock every worker needs. It stands between group and ds because it
+	// starts a cache line of the slot there, as Go lays that out on a 64-bit
+	// machine. In front of group, a run with four workers and nothing else to
+	// do took a sixth longer for each message.
+	watch laneWatch
 	ds    []*Delivery
 	// hold is the timer a strictly ordered retry waits on. It is created the
 	// first time this slot holds a failed delivery and reset afterwards, so
@@ -807,10 +817,10 @@ type runItem struct {
 	// until something fails (rule 3).
 	hold clock.Timer
 	// lease is the scheduler entry for this delivery. It lives here, in a
-	// slot allocated once per Run, so that tracking a delivery's lease costs
+	// slot allocated once per Run, so that extending a delivery's lease costs
 	// no allocation (the specification's "never one timer per delivery").
 	//
-	// It is last, because an ordered run seldom needs it (laneGuard).
+	// It is last, because a run seldom needs it (laneGuard).
 	lease leaseTicket
 }
 
@@ -845,27 +855,19 @@ type runner struct {
 	// narrows anything, which is what keeps a delivery from paying for a
 	// deadline nobody asked for.
 	deadlines leasectx.Source
-	// leases is the shared lease-extension scheduler, nil when
-	// WithLeaseExtension is off and the run is not ordered.
+	// guard keeps the leases of what the run holds, and the lanes of an
+	// ordered run inside them, and leases is the shared lease-extension
+	// scheduler it does so with. Both are nil when the driver cannot extend a
+	// lease and the run is not ordered, and for a source whose deliveries
+	// cannot be settled.
+	guard  *laneGuard
 	leases *leaseScheduler
-	// guard keeps the lanes of an ordered run inside the leases of what they
-	// hold. It is nil in a relaxed run and in RunBatch, which hold no lane,
-	// and for a source whose deliveries cannot be settled.
-	guard *laneGuard
 	// extends reports that the driver can extend a lease, read once at Run
 	// (rule 4). A driver that does not claim the feature has no lease the
-	// runner can keep alive, whatever its settler offers, so its deliveries
-	// are not tracked: a hold is cut to half of the lease it reports
-	// (parkUntil, laneGuard.spare) and no extension is counted.
+	// runner can keep alive, whatever its settler offers: a hold is cut to
+	// half of the lease it reports (parkUntil, laneGuard.spare) and no
+	// extension is counted.
 	extends bool
-	// fetchedAt is the clock's reading as the last fetch returned. It is read
-	// only for WithLeaseExtension in a run that is not ordered, whose guard
-	// reads its own (admit), once per fetch, and handed to each delivery of
-	// that fetch (runItem.fetchedAt), so that the scheduler measures a lease
-	// stamped without a monotonic reading from a reading of its own at the
-	// cost of one clock read per fetch rather than one per delivery. Only the
-	// fetch loop's goroutine touches it.
-	fetchedAt time.Time
 	// dlqCtx bounds every dead-letter publication. It is the runner's own
 	// and NOT Run's, for the reason ConsumerHandle.settleCtx is not the
 	// caller's: a handler draining after Run's context is done may still
@@ -1022,9 +1024,8 @@ func newRunner(ctx context.Context, c *ConsumerHandle, h Handler, bh BatchHandle
 	// its values and drain until WithDrainTimeout runs out.
 	r.runCtx, r.stopHandlers = context.WithCancel(context.WithoutCancel(ctx))
 	ordered := bh == nil && cfg.orderMode != OrderingRelaxed
-	r.wide = ordered
-	guarded := ordered && c.settler != nil
-	if guarded || cfg.leaseLead > 0 && r.extends {
+	guarded := c.settler != nil && (ordered || r.extends)
+	if guarded {
 		fallback := c.cfg.AckDeadline
 		if fallback <= 0 {
 			fallback = DefaultLeaseExtension
@@ -1076,7 +1077,15 @@ func newRunner(ctx context.Context, c *ConsumerHandle, h Handler, bh BatchHandle
 	if bh != nil {
 		lane = r.handleGroup
 	}
-	lanes, err := newLanes(cfg.concurrency, laneCapacity(cfg.concurrency, n, ordered), cfg.ordering, lane)
+	room := 0
+	switch {
+	case ordered:
+		room = 2 * n
+	case guarded:
+		room = n
+	}
+	r.wide = room > 0
+	lanes, err := newLanes(cfg.concurrency, laneCapacity(cfg.concurrency, n, room), cfg.ordering, lane)
 	if err != nil {
 		//nolint:contextcheck // shutdown takes no context on purpose: nothing is admitted yet
 		r.shutdown()
@@ -1084,7 +1093,12 @@ func newRunner(ctx context.Context, c *ConsumerHandle, h Handler, bh BatchHandle
 	}
 	r.lanes = lanes
 	if guarded {
-		r.guard = newLaneGuard(r.leases, lanes, r.free, r.extends, cfg.settlement == SettlementManual)
+		r.guard = newLaneGuard(r.leases, lanes, r.free, guardMode{
+			ordered: ordered,
+			whole:   ordered || cfg.leaseLead > 0,
+			extends: r.extends,
+			manual:  cfg.settlement == SettlementManual,
+		})
 	}
 	return r, nil
 }
@@ -1129,10 +1143,13 @@ func (r *runner) loop() error {
 			return err
 		}
 		got, ferr := r.c.Receive(r.fetchCtx, r.buf[:n])
-		if r.leases != nil && r.guard == nil && got > 0 {
-			r.fetchedAt = r.c.clock.Now()
-		}
 		r.recycleRange(got, n)
+		for i := range got {
+			r.fill(i)
+		}
+		if r.guard != nil {
+			r.guard.admit(r.held[:got])
+		}
 		var serr error
 		if r.bh != nil {
 			serr = r.dispatchGroups(got)
@@ -1162,30 +1179,16 @@ func (r *runner) acquire() (int, error) {
 // fetch (ConsumerHandle.Drain, a cancelled Run, a halt), so nothing else would
 // ever settle them, and they would hold InFlight and the broker's credit
 // until a lease expired — or for ever, on a broker with none.
-//
-// An ordered run moves the whole fetch into its slots before it submits any of
-// it, for the guard to note (laneGuard.admit). Any other run moves each delivery
-// as it submits it.
 func (r *runner) dispatch(got int) error {
-	ordered := r.guard != nil
-	if ordered {
-		for i := range got {
-			r.fill(i)
-		}
-		r.guard.admit(r.held[:got])
-	}
 	var err error
 	for i := range got {
-		if !ordered {
-			r.fill(i)
-		}
-		it := r.held[i]
-		r.held[i] = nil
-		if err == nil && ordered {
-			err = r.guard.takeRoom(r.fetchCtx, it)
-		}
+		it := r.take(i)
 		if err == nil {
-			err = r.lanes.submit(r.fetchCtx, it)
+			route := it.watch.route // as the guard of an ordered run placed it
+			if !r.ordered() || it.watch.h == nil {
+				route = r.lanes.route(&it.d)
+			}
+			err = r.submit(it, route)
 		}
 		if err != nil {
 			r.giveBack(it)
@@ -1194,16 +1197,29 @@ func (r *runner) dispatch(got int) error {
 	return err
 }
 
-// take moves the fetched delivery at i into its admission slot and hands the
-// slot on.
+// submit queues the delivery in slot it, or the batch that one leads, on the
+// lane that route leads to. It blocks until the lane has room, the fetch is
+// stopped or the pool closes. An item it accepts is always handled.
+func (r *runner) submit(it *runItem, route dispatch.Route) error {
+	if r.guard != nil {
+		var err error
+		if route, err = r.guard.takeRoom(r.fetchCtx, it, route); err != nil {
+			return err
+		}
+	}
+	return r.lanes.pool.Submit(r.fetchCtx, route, it)
+}
+
+// take hands on the admission slot of the fetched delivery at i.
 func (r *runner) take(i int) *runItem {
-	r.fill(i)
 	it := r.held[i]
 	r.held[i] = nil
 	return it
 }
 
-// fill moves the fetched delivery at i into its admission slot.
+// fill moves the fetched delivery at i into its admission slot. The whole fetch
+// is moved before any of it is submitted, for the lane guard to note
+// (laneGuard.admit).
 //
 // The fetch buffer must not keep a settlement handle the runner has handed
 // on: under ConsumerConfig.BufferReuse a stale copy would name a record a
@@ -1213,7 +1229,6 @@ func (r *runner) fill(i int) {
 	it := r.held[i]
 	it.d = r.buf[i]
 	it.received = it.d.Message
-	it.fetchedAt = r.fetchedAt
 	r.buf[i] = Delivery{}
 }
 
@@ -1247,13 +1262,7 @@ func (r *runner) passOver(it *runItem) {
 // be called more than once. It reports false for a delivery that is not the
 // caller's to give back (laneGuard.drop).
 func (r *runner) endLease(it *runItem) bool {
-	switch {
-	case r.guard != nil:
-		return r.guard.drop(it)
-	case r.leases != nil:
-		r.leases.release(&it.lease)
-	}
-	return true
+	return r.guard == nil || r.guard.drop(it)
 }
 
 // recycleRange returns the slots a short fetch did not fill.
@@ -1299,15 +1308,17 @@ func (r *runner) handle(it *runItem) {
 		r.passOver(it)
 		return
 	}
-	if r.guard != nil && r.guard.asks(it) && r.turnedAway(it) {
+	switch g := r.guard; {
+	case g == nil:
+	case g.ordered:
+		if g.asks(it) && r.turnedAway(it) {
+			return
+		}
+	case !g.fresh(it) && !g.begin(it):
+		r.passOver(it)
 		return
 	}
 	r.hold(d)
-	if r.leases != nil && r.guard == nil {
-		// Tracked from the slot, before any copy a handler is given is
-		// made, so that every copy says the lease is kept (LeaseKept).
-		r.leases.track(&it.lease, d, it.fetchedAt)
-	}
 	// The slot is released, or handed to the park with its delivery, once
 	// the worker is done with it (leave).
 	defer r.leave(it)
@@ -1365,10 +1376,10 @@ func owned(d *Delivery, settleable bool) *Delivery {
 // It goes back under SettlementManual as well: the caller owns the settlement
 // of what its handler is given, and this delivery never reached the handler.
 //
-// So it is in an ordered run whose handlers have been cut (cutHandlers). One of
-// its lanes may hold everything the run has (newLanes), and each of those would
-// be given a context that has ended, one after another, by a handler that may
-// not look at it.
+// So it is in a run with wide lanes whose handlers have been cut (cutHandlers).
+// One lane may hold everything the run has, and each of those would be given a
+// context that has ended, one after another, by a handler that may not look at
+// it.
 func (r *runner) stopped() bool {
 	select {
 	case <-r.halted:
@@ -1377,6 +1388,10 @@ func (r *runner) stopped() bool {
 		return r.wide && r.cut()
 	}
 }
+
+// ordered reports that the run keeps an order on its lanes, for deliveries that
+// can be given back.
+func (r *runner) ordered() bool { return r.guard != nil && r.guard.ordered }
 
 // turnedAway gives back a delivery that its lane's worker has come to and that
 // an ordered run must not handle. It reports whether it did, and then the slot
@@ -1424,12 +1439,12 @@ func (r *runner) dispatchOne(it *runItem, d *Delivery) bool {
 
 // handlerCtx is the context one handler is given: Run's own context,
 // narrowed by WithHandlerTimeout, or by the delivery's lease deadline when
-// nothing else bounds it.
+// nothing else bounds it. For a batch that is the first of its deliveries'.
 //
 // A runner that narrows nothing hands over Run's context itself, which costs
 // no allocation and no scheduler work — the case every driver without a lease
 // takes, and the one the dispatch budget is measured on.
-func (r *runner) handlerCtx(it *runItem) (context.Context, func()) {
+func (r *runner) handlerCtx(items ...*runItem) (context.Context, func()) {
 	if r.deadlines == nil {
 		return r.runCtx, noRelease
 	}
@@ -1440,7 +1455,12 @@ func (r *runner) handlerCtx(it *runItem) (context.Context, func()) {
 		ctx, rel := r.deadlines.Derive(r.runCtx, r.c.clock.Now().Add(r.cfg.handlerTimeout))
 		return ctx, rel
 	}
-	expires := r.leaseEnd(it)
+	var expires time.Time
+	for _, it := range items {
+		if end := r.leaseEnd(it); expires.IsZero() || !end.IsZero() && end.Before(expires) {
+			expires = end
+		}
+	}
 	if expires.IsZero() {
 		return r.runCtx, noRelease
 	}
@@ -1448,12 +1468,12 @@ func (r *runner) handlerCtx(it *runItem) (context.Context, func()) {
 	return ctx, rel
 }
 
-// leaseEnd is when the lease of the delivery in slot it runs out: the end its
-// driver reported, or the later one an ordered run has had it extended to. It
-// is the zero time when the driver reports none.
+// leaseEnd is when the lease of the delivery in slot it runs out: the end the
+// delivery reports, or the later one a run that goes on extending it has had it
+// moved to. It is the zero time when the driver reports none.
 func (r *runner) leaseEnd(it *runItem) time.Time {
 	expires := it.d.Info().LeaseExpires
-	if r.guard == nil {
+	if r.guard == nil || !r.guard.whole {
 		return expires
 	}
 	return r.guard.leaseEnd(it, expires)
@@ -1757,6 +1777,10 @@ func (r *runner) postpone(it *runItem, d *Delivery, delay time.Duration) bool {
 		// nothing overtakes the message.
 		return r.holdLane(it, delay)
 	}
+	var refused <-chan struct{}
+	if r.guard != nil {
+		refused = r.guard.holdOn(it)
+	}
 	for {
 		if !r.holdsPostponed(it, d, delay) {
 			r.requeueAfter(it, delay)
@@ -1767,7 +1791,7 @@ func (r *runner) postpone(it *runItem, d *Delivery, delay time.Duration) bool {
 		// strength of, and the hold is decided again for what is left of
 		// it. Read once, as the hold began, the refusal was missed, and
 		// the delivery was held past the lease the broker then took back.
-		left, ok := r.waitOr(it, delay, it.lease.refusal)
+		left, ok := r.waitOr(it, delay, refused)
 		if !ok {
 			// The runner is stopping, and the message goes back rather than
 			// waiting for a runner that will not call the chain again.
@@ -1862,7 +1886,7 @@ func (r *runner) holdLane(it *runItem, delay time.Duration) bool {
 // run was stopped, and the rest of the lane was handled as it drained, ahead
 // of it.
 func (r *runner) sendBack(it *runItem) {
-	if r.guard == nil {
+	if !r.ordered() {
 		r.requeue(&it.d)
 		return
 	}

@@ -111,6 +111,9 @@ func (r *runner) requeueAfter(it *runItem, delay time.Duration) {
 // be held (requeueAfter) goes to the park with its record's hold, its lease
 // ticket and its slot; any other slot is released here.
 func (r *runner) leave(it *runItem) {
+	if r.guard != nil {
+		r.guard.finished(it)
+	}
 	if it.parkFor > 0 {
 		r.park(it)
 		return
@@ -184,11 +187,8 @@ func (r *runner) retryLater(it *runItem, tries int) bool {
 // reused, then the record's hold, which must go before the slot that
 // holds the delivery is cleared, and then the slot.
 func (r *runner) release(it *runItem) {
-	switch {
-	case r.guard != nil:
+	if r.guard != nil {
 		r.guard.letGo(it, it.watch.h)
-	case r.leases != nil:
-		r.leases.release(&it.lease)
 	}
 	r.unhold(&it.d)
 	r.recycle(it)

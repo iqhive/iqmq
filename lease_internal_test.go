@@ -250,6 +250,8 @@ func (h *extensionLog) lease() (received, expires time.Time) {
 	return h.inf.ReceivedAt, h.inf.LeaseExpires
 }
 
+func (h *extensionLog) relet(by time.Duration) { h.inf.LeaseExpires = h.inf.LeaseExpires.Add(by) }
+
 func (h *extensionLog) keep(context.Context, uint32, time.Duration) error {
 	h.mu.Lock()
 	h.at = append(h.at, time.Now())
@@ -261,6 +263,29 @@ func (h *extensionLog) extensions() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.at)
+}
+
+// eighths is when the extensions were asked for, in eighths of a lease after
+// start.
+func (h *extensionLog) eighths(start time.Time, lease time.Duration) []time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	asked := make([]time.Duration, len(h.at))
+	for i, at := range h.at {
+		asked[i] = at.Sub(start) / (lease / 8)
+	}
+	return asked
+}
+
+// track has s extend the lease that d reports from t, as the lane guard does
+// when its turn at a delivery has come (laneGuard.takeTurn). fetched is a
+// reading of s's clock from when d arrived.
+func track(s *leaseScheduler, t *leaseTicket, d *Delivery, fetched time.Time) {
+	info := d.Info()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.fill(d.handle, d.gen, info.LeaseExpires.Sub(info.ReceivedAt), s.sinceNow(fetched, info.LeaseExpires))
+	s.add(t, s.sinceNow(fetched, info.LeaseExpires.Add(-s.lead)))
 }
 
 // TestLeaseSchedulerIsNotMovedByAWallClockStep: a lease is extended a lead
@@ -284,7 +309,7 @@ func TestLeaseSchedulerIsNotMovedByAWallClockStep(t *testing.T) {
 		defer s.close()
 		h := newExtensionLog(400 * time.Millisecond)
 		var tk leaseTicket
-		s.track(&tk, &Delivery{handle: h, gen: 1}, clk.Now())
+		track(s, &tk, &Delivery{handle: h, gen: 1}, clk.Now())
 		defer s.release(&tk)
 		clk.off.Store(-int64(5 * time.Second))
 		time.Sleep(time.Second)
@@ -301,9 +326,9 @@ func TestLeaseSchedulerIsNotMovedByAWallClockStep(t *testing.T) {
 		defer s.close()
 		near, far := newExtensionLog(400*time.Millisecond), newExtensionLog(30*time.Second)
 		var nearTk, farTk leaseTicket
-		s.track(&nearTk, &Delivery{handle: near, gen: 1}, clk.Now())
+		track(s, &nearTk, &Delivery{handle: near, gen: 1}, clk.Now())
 		defer s.release(&nearTk)
-		s.track(&farTk, &Delivery{handle: far, gen: 1}, clk.Now())
+		track(s, &farTk, &Delivery{handle: far, gen: 1}, clk.Now())
 		defer s.release(&farTk)
 		clk.off.Store(int64(time.Minute))
 		// The near lease wakes the scheduler after the step.
@@ -346,7 +371,7 @@ func TestLeaseSchedulerMeasuresAWallOnlyLeaseFromItsArrival(t *testing.T) {
 			h := newWallOnlyExtensionLog(clk.Now(), 600*time.Millisecond)
 			start := time.Now()
 			var tk leaseTicket
-			s.track(&tk, &Delivery{handle: h, gen: 1}, clk.Now())
+			track(s, &tk, &Delivery{handle: h, gen: 1}, clk.Now())
 			defer s.release(&tk)
 			time.Sleep(time.Second)
 			first, ok := h.first()
@@ -383,9 +408,6 @@ func (h *slowExtensionLog) keep(ctx context.Context, gen uint32, by time.Duratio
 // first, the last by about 800ms. It extends them side by side now, on up to
 // maxExtenders goroutines, so the last is asked for about four round trips
 // after it was due.
-//
-// Real time and not a synctest bubble: release waits on the ticket mutex an
-// extension holds across its round trip, and a mutex wait is not durable.
 func TestLeaseSchedulerExtendsLeasesDueTogetherSideBySide(t *testing.T) {
 	const (
 		n     = 50
@@ -406,7 +428,7 @@ func TestLeaseSchedulerExtendsLeasesDueTogetherSideBySide(t *testing.T) {
 			extensionLog: &extensionLog{inf: DeliveryInfo{ReceivedAt: start, LeaseExpires: expires}},
 			rtt:          rtt,
 		}
-		s.track(&tks[i], &Delivery{handle: hs[i], gen: 1}, start)
+		track(s, &tks[i], &Delivery{handle: hs[i], gen: 1}, start)
 	}
 	time.Sleep(lease + 200*time.Millisecond)
 	late, worst := 0, time.Duration(0)
@@ -469,7 +491,7 @@ func TestLeaseSchedulerCloseWaitsForTheExtensionsInFlight(t *testing.T) {
 			entered:      entered,
 			gate:         gate,
 		}
-		s.track(&tks[i], &Delivery{handle: h, gen: 1}, now)
+		track(s, &tks[i], &Delivery{handle: h, gen: 1}, now)
 	}
 	for range tks {
 		select {
@@ -548,7 +570,7 @@ func TestLeaseSchedulerWakeSurvivesSlotsReusedWhileItExtends(t *testing.T) {
 	}
 	tks := make([]leaseTicket, n)
 	for i := range tks {
-		s.track(&tks[i], lease(60*time.Millisecond, i%4 == 3), time.Now())
+		track(s, &tks[i], lease(60*time.Millisecond, i%4 == 3), time.Now())
 	}
 	time.Sleep(25 * time.Millisecond) // the wake is extending
 	var wg sync.WaitGroup
@@ -557,7 +579,7 @@ func TestLeaseSchedulerWakeSurvivesSlotsReusedWhileItExtends(t *testing.T) {
 		case 0: // the slot is reused for a new delivery
 			wg.Go(func() {
 				s.release(&tks[i])
-				s.track(&tks[i], lease(time.Hour, false), time.Now())
+				track(s, &tks[i], lease(time.Hour, false), time.Now())
 			})
 		case 1:
 			wg.Go(func() { s.release(&tks[i]) })
@@ -565,7 +587,7 @@ func TestLeaseSchedulerWakeSurvivesSlotsReusedWhileItExtends(t *testing.T) {
 	}
 	extra := make([]leaseTicket, 8)
 	for i := range extra {
-		s.track(&extra[i], lease(55*time.Millisecond, false), time.Now())
+		track(s, &extra[i], lease(55*time.Millisecond, false), time.Now())
 	}
 	wg.Wait()
 	time.Sleep(150 * time.Millisecond)

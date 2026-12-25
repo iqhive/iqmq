@@ -117,9 +117,9 @@ func TestRunExtendsTheLeaseOfAHeldDelivery(t *testing.T) {
 // TestRunExtendsALeaseOnlyALeadBeforeItRunsOut is the other edge of
 // TestRunExtendsTheLeaseOfAHeldDelivery: an hour's lease with a second's lead
 // is first extended a second before the hour, and not as the handler begins.
-// The runner hands the scheduler a clock reading from each fetch to measure
-// the lease from (runItem.fetchedAt); a delivery that reached it without one
-// had its extension due at once.
+// The lane guard reads the clock for each fetch to measure the lease from
+// (laneGuard.admit); a delivery that reached the scheduler without such a
+// reading had its extension due at once.
 func TestRunExtendsALeaseOnlyALeadBeforeItRunsOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newFakeBroker(fakeConfig{extend: true, lease: time.Hour}, "orders")
@@ -856,7 +856,14 @@ func TestRunLeaseSchedulerIsWhatKeepsALongHandlersDelivery(t *testing.T) {
 	)
 
 	t.Run("off", func(t *testing.T) {
-		cl, b := openFakeWith(t, fakeConfig{extend: true, lease: lease}, "orders")
+		b := newFakeBroker(fakeConfig{extend: true, lease: lease}, "orders")
+		var extended atomic.Int64
+		cl := mq.NewClient(b, mq.WithHooks(mq.Hooks{OnSettle: func(_ context.Context, e mq.SettleEvent) {
+			if e.Kind == mq.SettleExtend && e.Attempt == 1 {
+				extended.Add(1)
+			}
+		}}))
+		defer func() { _ = cl.Close() }()
 		c := consume(t, cl, mq.ConsumerConfig{})
 		publishN(t, cl, 1)
 		sw := sweepLeases(t, b, "orders", "billing", sweep)
@@ -875,8 +882,10 @@ func TestRunLeaseSchedulerIsWhatKeepsALongHandlersDelivery(t *testing.T) {
 		if err := run.stop(); !errors.Is(err, context.Canceled) {
 			t.Fatalf("Run = %v, want context.Canceled", err)
 		}
-		if got := c.Stats().LeaseExtensions; got != 0 {
-			t.Fatalf("LeaseExtensions = %d with no scheduler running, want 0", got)
+		// The copy that came back waited for the handler, and its lease was
+		// kept until it had its turn.
+		if got := extended.Load(); got != 0 {
+			t.Fatalf("the lease under the handler was extended %d times without the option, want 0", got)
 		}
 		h.mu.Lock()
 		attempts := append([]uint32(nil), h.attempts...)

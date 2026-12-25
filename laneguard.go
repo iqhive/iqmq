@@ -12,22 +12,34 @@ import (
 	"github.com/iqhive/iqmq/internal/dispatch"
 )
 
-// laneGuard keeps the lanes of an ordered run inside the leases of the
-// deliveries on them.
+// laneGuard keeps the leases of the deliveries a run holds for as long as the
+// run needs them.
 //
-// A lane of an ordered run is held while a strict retry or a postponement
-// waits on it and while its handlers run, and the deliveries queued behind
-// wait with it as the broker counts their leases down. Nothing read those
-// leases. A few backoffs well inside the lease, a few slow handlers in a row
-// or one long cooldown together outlasted them, and the broker handed the
-// deliveries to another consumer, which handled a later message of a key
-// before an earlier one, while this run went on to handle them all again.
+// A run fetches ahead of its workers, up to its in-flight bound. What it has
+// fetched waits on its lanes, each delivery behind the ones before it, as the
+// broker counts their leases down, and nothing read those leases. Once the
+// deliveries held times what their handlers took came to more than a lease,
+// every delivery a worker came to had lost its own: the handler was called, the
+// broker refused the settlement and handed the message out again behind the
+// others, and the run did not get any further.
 //
-// Where the driver can extend a lease, the lease scheduler extends the lease
-// of every delivery the run has admitted: the one in the handler, the ones
-// queued on the lane and the ones the fetch loop holds until a full lane has
-// room. Where the driver cannot, or refuses, the lane is held for part of what
-// is left of the earliest such lease on it (spare). The message it was held for
+// Where the driver can extend a lease, the lease scheduler extends those of the
+// deliveries the run has admitted: the ones queued on a lane and the ones the
+// fetch loop holds until a full lane has room. By default it does so until a
+// worker starts on the delivery (tend, begin). From then on the handler has what
+// is left of the lease, so a message whose handler hangs goes to another
+// consumer after one lease, as it always did. A run under WithLeaseExtension,
+// and an ordered one, keep the lease until they are done with the delivery
+// (look).
+//
+// An ordered run has a lane to keep in order as well. It is held while a strict
+// retry or a postponement waits on it, and the deliveries queued behind wait
+// with it. A few backoffs well inside the lease, a few slow handlers in a row or
+// one long cooldown together outlasted their leases, and the broker handed the
+// deliveries to another consumer, which handled a later message of a key before
+// an earlier one, while this run went on to handle them all again. Where the
+// driver cannot extend a lease, or refuses, the lane is held for part of what is
+// left of the earliest such lease on it (spare). The message it was held for
 // then goes back to the broker, and with it, at once and in their order, the
 // later ones of its key that the run has (runner.holdLane, runner.sendBack).
 // The lane remembers them, because the broker may have sent more of that key by
@@ -35,32 +47,28 @@ import (
 //
 // A run whose consumer may not extend its leases, though the driver can, gives
 // nothing back for a lease that is over or would be. It handles what it holds,
-// late and out of its order. Going back costs a message one of the attempts its
-// broker counts, with no handler called, and in such a run that would happen to
-// whatever waits for longer than a lease. A broker that allows a few attempts
-// would drop messages that no handler has seen (leaseScheduler.mayNotExtend).
-// For the same reason its lanes take fewer messages to wait there (takeRoom).
+// late, and an ordered one out of its order. Going back costs a message one of
+// the attempts its broker counts, with no handler called, and in such a run that
+// would happen to whatever waits for longer than a lease. A broker that allows a
+// few attempts would drop messages that no handler has seen
+// (leaseScheduler.refusesAll, leaseScheduler.mayNotExtend). For the same reason
+// its lanes take fewer messages to wait there (takeRoom).
 //
 // Nearly every delivery is settled long before its lease needs anything. Of
 // such a one the guard only makes a note in its slot (admit), under one lock
 // for the whole fetch, and the note goes as the slot does (runFree.put): no
 // timer, no allocation and no lock of its own. The lease scheduler's one
-// goroutine, on its one timer, looks through the slots when the first of the
-// deliveries noted would need extending (look), and only a delivery still in
-// its slot by then costs more.
+// goroutine, on its one timer, looks through the slots when that is due, and
+// only a delivery still in its slot by then costs more.
 //
 // A run whose deliveries have no lease is never held up by any of this: its
-// slots carry no note, and the scheduler never looks. A lane of it goes back
-// only as the run stops (runner.turnedAway).
+// slots carry no note, and the scheduler never looks. A lane of an ordered one
+// goes back only as the run stops (runner.turnedAway).
 type laneGuard struct {
+	guardMode
 	leases *leaseScheduler
 	lanes  *lanes
 	free   *runFree
-	// extends reports that the driver can extend a lease.
-	extends bool
-	// manual reports that a handler may keep its delivery once the run has
-	// let it go (SettlementManual).
-	manual bool
 	// slots is every admission slot of the run. takeOff exchanges some of
 	// them, under mu and the free list's.
 	slots []*runItem
@@ -76,22 +84,51 @@ type laneGuard struct {
 
 	// looker is the scheduler's ticket for the next look.
 	looker leaseTicket
+	// stale is a time that whatever the driver received before it may have
+	// waited for longer than lookEvery since. It is for a run that keeps only
+	// what waits (fresh, tend).
+	stale atomic.Int64
 
 	// mu guards lookAt, which is when that look is due and math.MaxInt64
-	// while none is, admitted, which counts the deliveries noted, and the
-	// notes (laneWatch).
+	// while none is, admitted, which counts the deliveries noted, the notes
+	// (laneWatch), and what follows.
 	mu       sync.Mutex
 	lookAt   int64
 	admitted uint64
+	// The rest is for a run that keeps only what waits. waited is how long its
+	// deliveries had to wait for a worker lately, and took how long a worker was
+	// busy with one. refused is when the driver was last asked for an extension
+	// while it grants none (leaseScheduler.refusesAll), and zero while it does,
+	// and from is the slot after that of the delivery it was asked about.
+	waited, took recent
+	refused      int64
+	from         int
+}
+
+// guardMode is what a lane guard is to do for its run.
+type guardMode struct {
+	// ordered reports that the run keeps an order on its lanes
+	// (OrderingStrict, OrderingStopOnFailure).
+	ordered bool
+	// whole reports that the run keeps a lease until it is done with the
+	// delivery, and not only until a worker starts on it: an ordered run does,
+	// and one under WithLeaseExtension.
+	whole bool
+	// extends reports that the driver can extend a lease. Where it cannot, only
+	// an ordered run has a guard.
+	extends bool
+	// manual reports that a handler may keep its delivery once the run has
+	// let it go (SettlementManual).
+	manual bool
 }
 
 // guardedLane is what the guard keeps for one lane. put is for the fetch loop
-// alone, and back and gave are for the lane's worker.
+// alone, and back and gave are for the worker of an ordered run's lane.
 type guardedLane struct {
-	// put is how many deliveries the fetch loop has brought to the lane, and
-	// came how many of them the lane's worker has come to. waits says that the
-	// fetch loop waits for the lane to have fewer, and room wakes it
-	// (takeRoom).
+	// put is how many deliveries the fetch loop has brought to the lane, a batch
+	// counting as one, and came how many of them the lane's worker has come to.
+	// waits says that the fetch loop waits for the lane to have fewer, and room
+	// wakes it (takeRoom).
 	put   uint64
 	came  atomic.Uint64
 	waits atomic.Bool
@@ -127,37 +164,61 @@ type sentBack struct {
 // worker, and reads it without a lock. The writes are made under the guard's
 // mutex (admit, drop) or the free list's (runFree.put), and whoever goes
 // through all the slots reads the notes under both, all but lane, which is for
-// those two alone. The look writes taken as well, and the lane's worker where,
+// those two alone. The look writes turn as well, and the lane's worker where,
 // also of a delivery the fetch loop has not offered to the lane yet (takeOff).
 //
 // h and gen are copies of the delivery's own: a handler or a middleware may
 // write to the delivery it is given, and the look reads these meanwhile.
+//
+// What a run without an order needs of every delivery comes first and fits into
+// 64 bytes. The note starts a cache line (runItem.watch), so the fetch loop and
+// the worker hand each other that one and no second.
 type laneWatch struct {
 	h   settlementHandle
 	gen uint32
-	// taken reports that the guard has taken its turn at the delivery, and so
-	// that the slot's ticket says what has become of its lease (takeTurn).
-	taken atomic.Bool
-	// ordered reports that the delivery is ordered against the others whose
-	// route has the same key: it has a key of its own, or a partition under
-	// OrderingByPartition.
-	ordered bool
+	// turn says whose the lease is: turnOpen, turnTaken or turnOver.
+	turn atomic.Uint32
+	// received is when the driver received the delivery, on the scheduler's
+	// clock, and began when a worker started on it, in a run that keeps only
+	// what waits. began is that worker's alone.
+	received int64
+	began    int64
+	// lane is the lane the delivery counts for, or the batch that it leads,
+	// until the lane's worker comes to it (takeRoom, cameTo).
+	lane *guardedLane
 	// where is where the delivery is: onLane, inPark or wentBack.
 	where uint8
-	// lane is the lane the delivery counts for, until the lane's worker comes
-	// to it (takeRoom, cameTo).
-	lane *guardedLane
+	// lost reports that the delivery is to go back while the rest of its batch
+	// is handled (runner.beginGroup).
+	lost bool
+	// ordered reports that the delivery is ordered against the others whose
+	// route has the same key: it has a key of its own, or a partition under
+	// OrderingByPartition. It, route and seq are an ordered run's.
+	ordered bool
 	// route leads to the delivery's lane, and seq is its place in the order
 	// the run admitted its deliveries in.
 	route dispatch.Route
 	seq   uint64
-	// by is the length of the lease the driver granted. received is when the
-	// driver received the delivery and until when that lease runs out, on the
-	// scheduler's clock.
-	by       time.Duration
-	received int64
-	until    int64
+	// by is the length of the lease the driver granted, and until when that
+	// lease runs out, on the scheduler's clock. again is when a look may ask for
+	// it once more if the driver refused to extend it the last time (due).
+	by           time.Duration
+	until, again int64
+	// fetched is when the run fetched it, on the scheduler's clock (held).
+	fetched int64
 }
+
+// The states of a noted delivery's lease (laneWatch.turn).
+const (
+	// turnOpen is a lease whose extension is not due yet.
+	turnOpen uint32 = iota
+	// turnTaken is one the guard has taken its turn at, so that the slot's
+	// ticket says what has become of it (takeTurn).
+	turnTaken
+	// turnOver is one whose delivery a worker has started on, in a run that
+	// keeps only what waits. Nothing extends it any more.
+	turnOver
+)
 
 // The places of a noted delivery (laneWatch.where).
 const (
@@ -176,40 +237,50 @@ const (
 	leaseNone int32 = iota
 	// leaseKept is a lease the scheduler extends.
 	leaseKept
+	// leaseRefused is a lease of a run that keeps only what waits, whose last
+	// extension failed for a reason that goes for the others as well
+	// (leaseScheduler.refusesAll). It is asked for again while the lease runs
+	// (laneGuard.waits, laneGuard.due).
+	leaseRefused
 	// leaseEnds is a lease nothing extends any more, or ever did.
 	leaseEnds
+	// leaseLost is a lease the driver said was over when it was asked to
+	// extend it.
+	leaseLost
 )
 
 // onItsWay is how long after a message went back to the broker another of its
 // key may still arrive that the broker had sent before it knew.
 const onItsWay = time.Second
 
-// newLaneGuard builds the guard of an ordered run over its lanes and its
-// slots, all of which are on the free list still.
-func newLaneGuard(leases *leaseScheduler, l *lanes, free *runFree, extends, manual bool) *laneGuard {
+// newLaneGuard builds the guard of a run over its lanes and its slots, all of
+// which are on the free list still.
+func newLaneGuard(leases *leaseScheduler, l *lanes, free *runFree, mode guardMode) *laneGuard {
 	l.nameLanes()
 	g := &laneGuard{
-		leases:  leases,
-		lanes:   l,
-		free:    free,
-		extends: extends,
-		manual:  manual,
-		slots:   slices.Clone(free.ring),
-		held:    make([]guardedLane, len(l.inTurn)),
-		lookAt:  math.MaxInt64,
+		guardMode: mode,
+		leases:    leases,
+		lanes:     l,
+		free:      free,
+		slots:     slices.Clone(free.ring),
+		held:      make([]guardedLane, len(l.inTurn)),
+		lookAt:    math.MaxInt64,
 	}
 	for i := range g.held {
 		g.held[i].room = make(chan struct{}, 1)
 	}
 	g.looker.look = g.look
+	if !g.whole {
+		g.looker.look = g.tend
+	}
 	return g
 }
 
 // admit notes the leases of one fetch's deliveries in their slots. It takes the
 // whole fetch before the first of them is offered to its lane, because the loop
-// may wait there for room behind a lane that is held, with the rest of the
-// fetch still in its hands. They have been moved into their slots by then,
-// because a worker may read one that is still there (takeOff).
+// may wait there for room on a full lane, with the rest of the fetch still in
+// its hands. They have been moved into their slots by then, because a worker may
+// read one that is still there (takeOff).
 //
 // The clock is read once per fetch, and only for one that has a lease. A
 // driver's stamps are read against that reading, for the reason
@@ -264,15 +335,28 @@ func (g *laneGuard) note(slots []*runItem) {
 				until = later(now, by)
 			}
 			earliest = min(earliest, g.turn(by, until))
+			if !g.whole {
+				earliest = min(earliest, later(now, lookEvery(by)))
+				if now-received > int64(lookEvery(by)) {
+					// It waited in the driver.
+					g.stale.Store(now)
+				}
+			}
 		}
-		g.admitted++
 		w := &it.watch
-		w.h, w.gen, w.seq, w.where = d.handle, d.gen, g.admitted, onLane
-		w.route, w.ordered = g.lanes.place(d)
-		w.by, w.received, w.until = by, received, until
+		w.h, w.gen, w.where, w.lost = d.handle, d.gen, onLane, false
+		w.by, w.received, w.until, w.fetched = by, received, until, now
+		if g.ordered {
+			g.admitted++
+			w.seq = g.admitted
+			w.route, w.ordered = g.lanes.place(d)
+		}
 		// Every copy of the delivery says so, until an extension is refused
 		// or the run lets the delivery go (Delivery.LeaseKept).
-		d.leaseKept = g.extends
+		d.leaseKept = g.extends && g.whole
+		if w.turn.Load() != turnOpen {
+			w.turn.Store(turnOpen)
+		}
 	}
 	if earliest < g.lookAt {
 		g.arm(earliest)
@@ -280,45 +364,51 @@ func (g *laneGuard) note(slots []*runItem) {
 }
 
 // takeRoom has the fetch loop wait, in a run that may not extend its leases,
-// until the lane of the delivery in slot it has room for it, or ctx is done.
+// until the lane that route leads to has room for the delivery in slot it, or for
+// the batch that one leads, or until ctx is done. It returns the route to submit
+// it with, which names the lane where route does not.
 //
 // Nothing keeps the leases of what waits on a lane of such a run, and each
 // message that waits there for longer than its own costs an attempt. A lane that
-// takes all the run can hold has that many of them wait behind one that failed.
-// So this one takes no more than a lane of any other run (laneCapacity), and the
-// rest stays with the broker. What was on the lane before the run found out
-// counts as well. There can be more of that, and then the lane takes nothing
-// until it has come down.
+// takes all the run can hold has that many of them wait behind one that failed or
+// takes long. So this one takes no more than a lane of a run that keeps no leases
+// (laneCapacity), and the rest stays with the broker. What was on the lane before
+// the run found out counts as well. There can be more of that, and then the lane
+// takes nothing until it has come down.
 //
 // The lane's worker makes room as it comes to a message (cameTo), or to where
 // one was that has gone back since (gone). It comes to all that was put on the
 // lane, so the loop does not wait for ever.
-func (g *laneGuard) takeRoom(ctx context.Context, it *runItem) error {
+func (g *laneGuard) takeRoom(ctx context.Context, it *runItem, route dispatch.Route) (dispatch.Route, error) {
 	w := &it.watch
 	if w.h == nil {
-		return nil
+		return route, nil
 	}
-	lane := &g.held[g.lanes.pool.Route(w.route)]
+	if !route.Keyed {
+		route = g.lanes.next()
+	}
+	lane := &g.held[g.lanes.pool.Route(route)]
 	w.lane = lane
 	lane.put++
 	if !g.leases.mayNotExtend() {
-		return nil
+		return route, nil
 	}
-	most := uint64(laneCapacity(len(g.held), len(g.slots), false))
+	most := uint64(laneCapacity(len(g.held), len(g.slots), 0))
 	lane.waits.Store(true)
 	defer lane.waits.Store(false)
 	for lane.put-lane.came.Load() > most {
 		select {
 		case <-lane.room:
 		case <-ctx.Done():
-			return ctx.Err()
+			return route, ctx.Err()
 		}
 	}
-	return nil
+	return route, nil
 }
 
-// cameTo has the lane's worker count the delivery in slot it as one the lane
-// holds no more, and wake the fetch loop if that waits for it (takeRoom).
+// cameTo has the lane's worker count the delivery in slot it, or the batch that
+// one leads, as one the lane holds no more, and wake the fetch loop if that waits
+// for it (takeRoom).
 func (g *laneGuard) cameTo(it *runItem) {
 	lane := it.watch.lane
 	if lane == nil {
@@ -366,7 +456,8 @@ func (g *laneGuard) arm(turn int64) {
 // eighth of its lease, and has the scheduler look again when the next one's
 // does. That eighth is what keeps a run that received its deliveries one after
 // another from going through all of its slots once for each of them. It runs on
-// one of the scheduler's goroutines, and one look at a time.
+// one of the scheduler's goroutines, and one look at a time. A run that keeps
+// only what waits has a look of its own (tend).
 //
 // It holds the free list's lock, so no slot is given up during the pass. A
 // delivery that is settled, or being settled, needs no extension: the driver
@@ -381,7 +472,7 @@ func (g *laneGuard) look() {
 	g.free.mu.Lock()
 	for _, it := range g.slots {
 		w := &it.watch
-		if w.h == nil || w.taken.Load() || w.where == wentBack {
+		if w.h == nil || w.turn.Load() != turnOpen || w.where == wentBack {
 			continue
 		}
 		soon := now + int64(w.by/8)
@@ -403,21 +494,29 @@ func (g *laneGuard) look() {
 
 // takeTurn hands the lease of the delivery in slot it to the scheduler, to
 // extend from its turn on, or, where the driver extends none, marks it as one
-// that runs out. The caller holds mu, and has the slot or keeps it from being
-// given up (look).
-func (g *laneGuard) takeTurn(it *runItem) {
+// that runs out. In a run that keeps only what waits it is for the caller to
+// have the lease extended. It reports false, and does nothing, when the turn is
+// not open. The caller holds mu, and has the slot or keeps it from being given
+// up (look).
+//
+// The turn is taken under the ticket's mutex, so that whoever finds it taken and
+// then releases the ticket finds the delivery in it (leaseScheduler.release).
+func (g *laneGuard) takeTurn(it *runItem) bool {
 	t, w := &it.lease, &it.watch
-	if g.extends {
-		t.mu.Lock()
-		t.h, t.gen, t.by = w.h, w.gen, w.by
-		t.until.Store(w.until)
-		t.state.Store(leaseKept)
-		g.leases.add(t, g.turn(w.by, w.until))
-		t.mu.Unlock()
-	} else {
-		t.state.Store(leaseEnds)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !w.turn.CompareAndSwap(turnOpen, turnTaken) {
+		return false
 	}
-	w.taken.Store(true)
+	if !g.extends {
+		t.state.Store(leaseEnds)
+		return true
+	}
+	t.fill(w.h, w.gen, w.by, w.until)
+	if g.whole {
+		g.leases.add(t, g.turn(w.by, w.until))
+	}
+	return true
 }
 
 // drop ends the guard's part in the delivery in slot it before the delivery
@@ -445,17 +544,21 @@ func (g *laneGuard) drop(it *runItem) bool {
 // h, or nil when it has no lease. It is all there is to do for a delivery its
 // worker is done with, on the path every delivery takes: a look may still take
 // the turn of one that nobody settled, and the free list then refuses the slot
-// (runFree.put).
+// (runFree.put). In a run that keeps only what waits there is nothing left to do
+// by then (begin).
 //
 // A delivery its handler kept under SettlementManual stops saying that its
 // lease is kept (Delivery.LeaseKept).
 func (g *laneGuard) letGo(it *runItem, h settlementHandle) {
 	w := &it.watch
-	switch {
-	case h == nil:
-	case w.taken.Load():
+	switch turn := w.turn.Load(); {
+	case h == nil || turn == turnOver:
+	case !g.whole:
+		w.turn.Store(turnOver)
 		g.leases.release(&it.lease)
-		w.taken.Store(false)
+	case turn == turnTaken:
+		g.leases.release(&it.lease)
+		w.turn.Store(turnOpen)
 	case g.extends && g.manual:
 		h.unkeep(w.gen)
 	}
@@ -463,18 +566,30 @@ func (g *laneGuard) letGo(it *runItem, h settlementHandle) {
 
 // leaveLane takes the delivery in slot it off its lane, for the park to hold.
 // Its turn is taken now if it has not come, so that a refused extension can
-// wake the park (leaseTicket.wakeOnRefusal).
+// wake the park (leaseTicket.wakeOnRefusal). In a run that keeps only what waits
+// there is none to come.
 func (g *laneGuard) leaveLane(it *runItem) {
-	w := &it.watch
-	if w.h == nil {
+	if it.watch.h == nil || !g.whole {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !w.taken.Load() {
-		g.takeTurn(it)
+	g.takeTurn(it)
+	it.watch.where = inPark
+}
+
+// holdOn has the scheduler extend the lease of the delivery in slot it from now
+// on, whose worker is to hold it for longer, and returns the channel a refusal
+// is signalled on. The channel is nil when the run does not keep that lease.
+func (g *laneGuard) holdOn(it *runItem) <-chan struct{} {
+	if it.watch.h == nil || !g.whole {
+		return nil
 	}
-	w.where = inPark
+	refused := it.lease.refusals()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.takeTurn(it)
+	return refused
 }
 
 // spare is how much longer the lane may be held whose worker has the delivery
@@ -556,7 +671,7 @@ func (g *laneGuard) takeOff(it *runItem, later bool) []takenOff {
 			continue
 		}
 		ow.where = wentBack
-		if g.extends && !ow.taken.Load() {
+		if g.extends {
 			g.takeTurn(o)
 		}
 		g.slots[i] = &runItem{}
@@ -668,14 +783,14 @@ func (g *laneGuard) find(l *guardedLane, w *laneWatch, msg uint64, try uint32) (
 // whether it would overtake one that went back (early). A worker asks this of
 // every delivery, so the common answer costs it two loads.
 func (g *laneGuard) asks(it *runItem) bool {
-	return it.watch.taken.Load() || g.back.Load() != 0
+	return it.watch.turn.Load() == turnTaken || g.back.Load() != 0
 }
 
 // overdue reports whether the delivery in slot it is to go back because its
 // lease has run out as far as the run knows. The broker has handed the message
 // on by then. A run that may not extend its leases handles it all the same.
 func (g *laneGuard) overdue(it *runItem) bool {
-	return it.watch.taken.Load() && g.until(it) <= g.now() && !g.leases.mayNotExtend()
+	return it.watch.turn.Load() == turnTaken && g.until(it) <= g.now() && !g.leases.mayNotExtend()
 }
 
 // early reports whether the delivery in slot it is to go back unhandled because

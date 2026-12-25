@@ -65,8 +65,8 @@ const (
 	// The lane is never held past the lease of a delivery on it. Where the
 	// driver can extend a lease, Run extends that of every delivery it has
 	// fetched, the one in the handler and the ones waiting behind it, with or
-	// without WithLeaseExtension. (RunBatch holds no lane, and extends leases
-	// only with that option.) A handler that does not return keeps its
+	// without WithLeaseExtension. (RunBatch holds no lane, and keeps leases as a
+	// relaxed run does.) A handler that does not return keeps its
 	// message, and the lane, until the driver refuses to extend the lease any
 	// further, or until the run has been stopped and its drain timeout has
 	// passed. WithHandlerTimeout bounds only a handler that returns when its

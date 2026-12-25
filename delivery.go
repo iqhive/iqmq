@@ -248,8 +248,10 @@ func (d *Delivery) Extend(by time.Duration) error {
 // of a runner and what Run under OrderingStrict or OrderingStopOnFailure does by
 // itself where the driver can extend a lease.
 //
-// Info().LeaseExpires is the lease the driver granted at delivery, and an
-// extension does not move it. A handler or a middleware that measures a wait
+// Info().LeaseExpires is when the lease ends that the delivery had as its
+// handler started, and an extension made later does not move it. Under a runner
+// that extends leases until it is done with them, it is the lease the driver
+// granted at delivery. A handler or a middleware that measures a wait
 // against that lease asks this first: middleware.Retry does, because a wait
 // it cut short to stay inside the first lease gave back a message the runner
 // was holding safely, and each one came back as a redelivery the broker
@@ -335,10 +337,15 @@ type settlementHandle interface {
 	settled(gen uint32) bool
 	// info is the delivery's metadata, as the driver handed it over.
 	info() DeliveryInfo
-	// lease is info's ReceivedAt and LeaseExpires alone, for an ordered run,
-	// which reads them for every delivery (laneGuard.admit): info copies all
-	// of the metadata.
+	// lease is info's ReceivedAt and LeaseExpires alone, for the runner's lane
+	// guard, which reads them for every delivery (laneGuard.admit): info copies
+	// all of the metadata.
 	lease() (received, expires time.Time)
+	// relet moves the end of the lease in info and lease by as much as a runner
+	// had it extended while the delivery waited, before the delivery goes to its
+	// handler (laneGuard.begin). It stays on the driver's clock, which need not be
+	// the runner's.
+	relet(by time.Duration)
 	// native is the driver's own delivery object, or nil.
 	native() any
 	// extend moves the lease of generation gen, without settling it.
@@ -468,7 +475,8 @@ type settlementRecord struct {
 	// Native and Extend answer from.
 	//
 	// It is written by claim, once per delivery, before the Delivery that
-	// reaches it exists — and by nothing else, which is what makes those
+	// reaches it exists, and by relet, before a runner hands that Delivery to
+	// its handler — and by nothing else, which is what makes those
 	// accessors safe from any goroutine and why release no longer clears
 	// it (consumer.go's release). Under BufferReuse a
 	// later claim re-fills it, so a caller that retains a Delivery past its
@@ -778,6 +786,12 @@ func (r *settlementRecord) info() DeliveryInfo { return r.dd.Info }
 // consumer's. It is read under info's rules.
 func (r *settlementRecord) lease() (received, expires time.Time) {
 	return r.dd.Info.ReceivedAt, r.dd.Info.LeaseExpires
+}
+
+// relet moves the end of the lease in the metadata. The runner that calls it is
+// the only one that has the delivery then, and no extension of it is in flight.
+func (r *settlementRecord) relet(by time.Duration) {
+	r.dd.Info.LeaseExpires = r.dd.Info.LeaseExpires.Add(by)
 }
 
 // native is the driver's own delivery object. It is read under info's rules.

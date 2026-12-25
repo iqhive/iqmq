@@ -1,7 +1,6 @@
 package iqmq
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/iqhive/iqmq/internal/dispatch"
@@ -26,10 +25,11 @@ const (
 	// so the floor keeps a small MaxInFlight from costing a round trip per
 	// message.
 	minLaneCapacity = 2
-	// orderedLaneItems bounds the queues of an ordered run's lanes together
-	// (laneCapacity): 16 MiB of pointers. A run reaches it only past 256
-	// workers, with an in-flight bound of MaxPrefetch.
-	orderedLaneItems = 2 << 20
+	// wideLaneItems bounds the queues of a run's lanes together where each lane
+	// has room for everything the run holds (laneCapacity): 16 MiB of pointers.
+	// A run reaches it only past 256 workers, with an in-flight bound of
+	// MaxPrefetch.
+	wideLaneItems = 2 << 20
 )
 
 // lanes is the concurrency: N handler goroutines over one consumer, with
@@ -70,9 +70,9 @@ type lanes struct {
 	keyless     bool
 	partitioned bool
 
-	// inTurn is a route to every lane, by lane, and turn the lane the next
-	// delivery that is ordered against nothing goes to (place). They are an
-	// ordered run's, and only its fetch loop touches turn.
+	// inTurn is a route to every lane, by lane, and turn the lane whose turn it
+	// is (next). They are those of a run with a lane guard, and only its fetch
+	// loop touches turn.
 	inTurn []dispatch.Route
 	turn   int
 }
@@ -104,32 +104,36 @@ func newLanes(workers, capacity int, ordering Ordering, h func(*runItem)) (*lane
 	}, nil
 }
 
-// laneCapacity is how many items one lane holds, from the concurrency and the
-// runner's in-flight bound. The lanes together hold about what the runner
-// admits, which is what keeps a full lane blocking the fetch loop rather than
-// the fetch loop starving the lanes.
+// laneCapacity is how many items one lane holds, from the concurrency, the
+// runner's in-flight bound and room, which is how much of what the run holds
+// each lane is to have room for at least.
 //
-// Each lane of an ordered run holds all of it, and as much again of what the
-// lane has given back but its worker not come to yet (laneGuard.takeOff). Such
-// a run keeps a lane waiting for a message that failed or was postponed, and
-// once that lane was full the fetch loop waited with it. One key with trouble
-// held up every other, and the deliveries the driver had received meanwhile
-// lost their leases where the runner could not see them. The queues cost two
-// pointers for each worker and message, which orderedLaneItems bounds. A run
-// past that has narrower lanes, and there the loop may wait still. In a run that
-// may not extend its leases it waits as it used to (laneGuard.takeRoom).
+// The lanes together hold about what the runner admits, which is what keeps a
+// full lane blocking the fetch loop rather than the fetch loop starving the
+// lanes. That is all of it where room is zero, in a run that has nothing to do
+// while its deliveries wait.
+//
+// A run that looks after the leases of what waits (laneGuard) has room for all
+// of it on each lane. Where most messages had a few of the keys, or one worker
+// was slow, the fetch loop waited for the one full lane, and the deliveries the
+// driver had received meanwhile lost their leases where the run could not see
+// them. An ordered run has room for as much again, of what a lane has given back
+// but its worker not come to yet (laneGuard.takeOff). It keeps a lane waiting
+// for a message that failed or was postponed as well, and one key with trouble
+// held up every other.
+//
+// The queues cost a pointer for each worker and message, or two, which
+// wideLaneItems bounds. A run past that has narrower lanes, and there the loop
+// may wait still. In a run that may not extend its leases it waits as it used to
+// (laneGuard.takeRoom).
 //
 // The worker floor is not decoration: resolveRun refuses a concurrency below
 // 1, and a division that trusted it turned a dropped validation check into a
 // divide-by-zero panic inside the pool's constructor rather than the
 // CodeInvalidConfig the caller asked for.
-func laneCapacity(workers, inFlight int, ordered bool) int {
+func laneCapacity(workers, inFlight, room int) int {
 	workers = max(workers, 1)
-	c := max(inFlight/workers, minLaneCapacity)
-	if ordered {
-		c = max(c, min(2*inFlight, orderedLaneItems/workers))
-	}
-	return c
+	return max(inFlight/workers, minLaneCapacity, min(room, wideLaneItems/workers))
 }
 
 // route is the lane decision for one delivery.
@@ -211,28 +215,22 @@ func (l *lanes) nameLanes() {
 // same one. It reports whether the delivery is ordered against others, those
 // whose route has the same key.
 //
-// One that is not may go anywhere. The pool spreads such items over the lanes
-// in turn without saying where each went, so this does the same by naming the
-// lane itself.
+// One that is not may go anywhere (next).
 func (l *lanes) place(d *Delivery) (r dispatch.Route, ordered bool) {
 	if r = l.route(d); r.Keyed {
 		return r, true
 	}
+	return l.next(), false
+}
+
+// next is a route to the lane whose turn it is, for a delivery that may go to
+// any. The pool spreads such items over the lanes in turn without saying where
+// each went, so this does the same by naming the lane itself.
+func (l *lanes) next() dispatch.Route {
 	if l.turn++; l.turn == len(l.inTurn) {
 		l.turn = 0
 	}
-	return l.inTurn[l.turn], false
-}
-
-// submit queues it on its lane, blocking until the lane has room, ctx is done
-// or the pool closes. An item it accepts is always handled. One an ordered run
-// has placed already goes to that lane (place).
-func (l *lanes) submit(ctx context.Context, it *runItem) error {
-	r := it.watch.route
-	if it.watch.h == nil {
-		r = l.route(&it.d)
-	}
-	return l.pool.Submit(ctx, r, it)
+	return l.inTurn[l.turn]
 }
 
 // close stops accepting items and waits for every item already accepted to be

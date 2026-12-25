@@ -14,11 +14,11 @@ import (
 // over a driver that can extend a lease. It is closed as the test ends.
 func guardOver(t *testing.T, slots int, manual bool) *laneGuard {
 	t.Helper()
-	return guardFor(t, 1, slots, manual)
+	return guardFor(t, 1, slots, guardMode{ordered: true, whole: true, extends: true, manual: manual})
 }
 
-// guardFor is guardOver for a run with a lane for each of that many workers.
-func guardFor(t *testing.T, workers, slots int, manual bool) *laneGuard {
+// guardFor is guardOver for a run of any kind, with a lane for each worker.
+func guardFor(t *testing.T, workers, slots int, mode guardMode) *laneGuard {
 	t.Helper()
 	s, err := newLeaseScheduler(t.Context(), clock.Real{}, true, 0, time.Minute)
 	if err != nil {
@@ -30,7 +30,7 @@ func guardFor(t *testing.T, workers, slots int, manual bool) *laneGuard {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.close() })
-	return newLaneGuard(s, l, newRunFree(slots), true, manual)
+	return newLaneGuard(s, l, newRunFree(slots), mode)
 }
 
 // TestALookTakesTheTurnsThatComeSoon: the guard goes through every slot of the
@@ -361,6 +361,27 @@ func TestALaneLearnsNothingFromADeliveryItTurnsAway(t *testing.T) {
 	}
 }
 
+// TestDeliveriesWithoutAKeyTakeTheLanesInTurn: a guarded run names the lane of a
+// delivery that may go to any, and does it as the pool would: each lane once
+// before any of them again.
+func TestDeliveriesWithoutAKeyTakeTheLanesInTurn(t *testing.T) {
+	l, err := newLanes(5, 10, OrderingByKey, func(*runItem) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.close() }()
+	l.nameLanes()
+	for round := range 3 {
+		var took [5]int
+		for range took {
+			took[l.pool.Route(l.next())]++
+		}
+		if want := [5]int{1, 1, 1, 1, 1}; took != want {
+			t.Errorf("round %d gives the lanes %v deliveries, want one each", round, took)
+		}
+	}
+}
+
 // TestALaneCountsWhatItTookBeforeTheRunFoundOut: a lane takes all that its run
 // can hold until the run finds out that it may not extend its leases, and only
 // its share of that from then on. What it has taken by then counts. It did not,
@@ -370,26 +391,33 @@ func TestALaneLearnsNothingFromADeliveryItTurnsAway(t *testing.T) {
 func TestALaneCountsWhatItTookBeforeTheRunFoundOut(t *testing.T) {
 	const workers, slots, before = 4, 64, 40
 	const share = slots / workers
-	for _, tc := range []struct{ name, key string }{
-		{"with a key", "k"},
-		{"without one", ""},
+	for _, tc := range []struct {
+		name  string
+		route dispatch.Route
+	}{
+		{"with a key", dispatch.Keyed(1)},
+		{"without one", dispatch.Keyless()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				g := guardFor(t, workers, slots, false)
+				g := guardFor(t, workers, slots, guardMode{extends: true})
 				// bring has the fetch loop bring messages until one more is on the
 				// lane that got the first. The workers of the other lanes come to
 				// theirs at once.
 				var lane *guardedLane
 				bring := func() *runItem {
 					for {
-						it := &runItem{d: Delivery{Message: Message{Key: []byte(tc.key)}, handle: newExtensionLog(time.Minute), gen: 1}}
+						it := &runItem{d: Delivery{handle: newExtensionLog(time.Minute), gen: 1}}
 						g.admit([]*runItem{it})
-						if err := g.takeRoom(t.Context(), it); err != nil {
+						route, err := g.takeRoom(t.Context(), it, tc.route)
+						if err != nil {
 							return nil // the test has ended
 						}
 						if lane == nil {
 							lane = it.watch.lane
+						}
+						if !route.Keyed || it.watch.lane != &g.held[g.lanes.pool.Route(route)] {
+							t.Error("the message goes to another lane than it counts for")
 						}
 						if it.watch.lane == lane {
 							return it
@@ -427,33 +455,38 @@ func TestALaneCountsWhatItTookBeforeTheRunFoundOut(t *testing.T) {
 	}
 }
 
-// TestALaneOfAnOrderedRunHoldsAllOfIt: any lane of an ordered run has room for
-// everything the run may have in flight, twice, so that one lane that waits
-// never stops the fetch loop. The queues of all the lanes together stay inside
-// orderedLaneItems, and a relaxed run's are what they were.
-func TestALaneOfAnOrderedRunHoldsAllOfIt(t *testing.T) {
-	for _, tc := range []struct{ workers, inFlight, relaxed, ordered int }{
+// TestALaneOfAGuardedRunHoldsAllOfIt: any lane of a run that looks after the
+// leases of what waits has room for everything the run may have in flight, and
+// in an ordered run for twice that, so that one lane that waits never stops the
+// fetch loop. The queues of all the lanes together stay inside wideLaneItems,
+// and those of any other run are what they were.
+func TestALaneOfAGuardedRunHoldsAllOfIt(t *testing.T) {
+	for _, tc := range []struct{ workers, inFlight, room, want int }{
+		{1, 1, 0, 2},
+		{1, 128, 0, 128},
+		{8, 128, 0, 16},
+		{MaxConcurrency, 128, 0, 2},
+		{MaxConcurrency, MaxPrefetch, 0, 4},
 		{1, 1, 2, 2},
-		{1, 128, 128, 256},
-		{8, 128, 16, 256},
-		{MaxConcurrency, 128, 2, 256},
-		{256, MaxPrefetch, 16, 2 * MaxPrefetch},
-		{512, MaxPrefetch, 8, MaxPrefetch},
-		{MaxConcurrency, MaxPrefetch, 4, MaxPrefetch / 2},
+		{1, 128, 256, 256},
+		{8, 128, 128, 128},
+		{MaxConcurrency, 128, 256, 256},
+		{256, MaxPrefetch, 2 * MaxPrefetch, 2 * MaxPrefetch},
+		{512, MaxPrefetch, 2 * MaxPrefetch, MaxPrefetch},
+		{MaxConcurrency, MaxPrefetch, 2 * MaxPrefetch, MaxPrefetch / 2},
+		{MaxConcurrency, MaxPrefetch, MaxPrefetch, MaxPrefetch / 2},
 	} {
-		if got := laneCapacity(tc.workers, tc.inFlight, false); got != tc.relaxed {
-			t.Errorf("a lane of a relaxed run with %d workers and %d in flight holds %d, want %d", tc.workers, tc.inFlight, got, tc.relaxed)
-		}
-		if got := laneCapacity(tc.workers, tc.inFlight, true); got != tc.ordered {
-			t.Errorf("a lane of an ordered run with %d workers and %d in flight holds %d, want %d", tc.workers, tc.inFlight, got, tc.ordered)
+		if got := laneCapacity(tc.workers, tc.inFlight, tc.room); got != tc.want {
+			t.Errorf("a lane of a run with %d workers and %d in flight, which is to have room for %d, holds %d, want %d",
+				tc.workers, tc.inFlight, tc.room, got, tc.want)
 		}
 	}
 	for workers := 1; workers <= MaxConcurrency; workers++ {
 		for inFlight := 1; inFlight <= MaxPrefetch; inFlight *= 2 {
-			relaxed, ordered := laneCapacity(workers, inFlight, false), laneCapacity(workers, inFlight, true)
-			if ordered < relaxed || ordered*workers > orderedLaneItems {
-				t.Fatalf("a lane of an ordered run with %d workers and %d in flight holds %d, want at least a relaxed one's %d, and %d in all of them at most",
-					workers, inFlight, ordered, relaxed, orderedLaneItems)
+			narrow, wide := laneCapacity(workers, inFlight, 0), laneCapacity(workers, inFlight, 2*inFlight)
+			if wide < narrow || wide*workers > wideLaneItems {
+				t.Fatalf("a wide lane of a run with %d workers and %d in flight holds %d, want at least a narrow one's %d, and %d in all of them at most",
+					workers, inFlight, wide, narrow, wideLaneItems)
 			}
 		}
 	}

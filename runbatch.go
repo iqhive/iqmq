@@ -95,17 +95,18 @@ func noBatchHandler(h BatchHandler) bool {
 func (r *runner) dispatchGroups(got int) error {
 	for i := 0; i < got; {
 		lead := r.held[i]
-		route := r.lanes.route(&r.buf[i])
+		route := r.lanes.route(&lead.d)
 		lead.group = lead.group[:0]
 		j := i
 		for ; j < got; j++ {
-			if j > i && r.lanes.route(&r.buf[j]) != route {
+			if j > i && r.lanes.route(&r.held[j].d) != route {
 				break
 			}
 			lead.group = append(lead.group, r.take(j))
 		}
-		if err := r.lanes.pool.Submit(r.fetchCtx, route, lead); err != nil {
+		if err := r.submit(lead, route); err != nil {
 			for _, it := range lead.group {
+				r.endLease(it)
 				r.requeueNow(&it.d)
 			}
 			r.recycleGroup(lead)
@@ -151,28 +152,29 @@ func (r *runner) leaveGroup(lead *runItem) {
 // handleGroup runs one batch on a worker goroutine: the handler, then the
 // settlement its result asks for, then the slots back.
 func (r *runner) handleGroup(lead *runItem) {
-	items := lead.group
-	select {
-	case <-r.halted:
-		// A halted runner does not start handling another batch; every
-		// delivery in it goes back to the broker, in every settlement mode
-		// (see runner.stopped).
-		for _, it := range items {
+	if r.guard != nil {
+		r.guard.cameTo(lead)
+	}
+	if r.stopped() {
+		// Every delivery of the batch goes back to the broker, in every
+		// settlement mode.
+		for _, it := range lead.group {
 			if !it.d.Settled() {
+				r.endLease(it)
 				r.requeue(&it.d)
 			}
 		}
 		r.recycleGroup(lead)
 		return
-	default:
 	}
+	if r.guard != nil {
+		if lead = r.beginGroup(lead); lead == nil {
+			return
+		}
+	}
+	items := lead.group
 	for _, it := range items {
 		r.hold(&it.d)
-	}
-	if r.leases != nil {
-		for _, it := range items {
-			r.leases.track(&it.lease, &it.d, it.fetchedAt)
-		}
 	}
 	// Each slot goes back, or to the park with its delivery, once the batch
 	// is settled, its lease ticket released before the slot is recycled: a
@@ -181,13 +183,68 @@ func (r *runner) handleGroup(lead *runItem) {
 	// the race FuzzDispatcher found (release).
 	defer r.leaveGroup(lead)
 	ds := r.batchOf(lead, items)
-	// The batch's deadline is the leader's, because a group is one fetch's
-	// worth of deliveries and their leases were granted together; a handler
-	// that is given a batch is given one context for it.
-	ctx, release := r.handlerCtx(lead)
+	// A handler that is given a batch is given one context for it, which ends
+	// with the first lease of the batch to run out. They were granted together
+	// mostly, and may have been extended one by one since.
+	ctx, release := r.handlerCtx(items...)
 	err := r.invokeBatch(ctx, ds)
 	release()
 	r.settleGroup(items, err)
+}
+
+// beginGroup ends the wait of a batch's deliveries for their worker, and gives
+// back those whose leases are gone (laneGuard.begin). It returns the leader of
+// the others, and nil when there are none.
+//
+// The extensions a batch needs before it starts are asked for side by side.
+func (r *runner) beginGroup(lead *runItem) *runItem {
+	g, items := r.guard, lead.group
+	var late []*runItem
+	for _, it := range items {
+		if !g.fresh(it) {
+			late = append(late, it)
+		}
+	}
+	if len(late) == 0 {
+		return lead
+	}
+	sideBySide(len(late), func(i int) bool {
+		late[i].watch.lost = !g.begin(late[i])
+		return true
+	})
+	lost := late[:0]
+	for _, it := range late {
+		if it.watch.lost {
+			lost = append(lost, it)
+		}
+	}
+	if len(lost) == 0 {
+		return lead
+	}
+	var next *runItem
+	var group []*runItem
+	for _, it := range items {
+		if it.watch.lost {
+			continue
+		}
+		if next == nil {
+			next, group = it, it.group[:0]
+		}
+		group = append(group, it)
+	}
+	if next != nil {
+		next.group = group
+	}
+	// The leader goes last, for the reason recycleGroup gives.
+	for _, it := range lost {
+		if it != lead {
+			r.passOver(it)
+		}
+	}
+	if lead.watch.lost {
+		r.passOver(lead)
+	}
+	return next
 }
 
 // batchOf is the slice a batch handler is given: the leader's own, which it

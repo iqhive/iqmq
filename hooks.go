@@ -28,8 +28,8 @@ import (
 // operation. It must not block: a hook on the settlement path holds up the
 // settlement, and the specification says callbacks must never block driver progress.
 // It has to be safe for concurrent use, because operations run side by side:
-// OnSettle is called on every worker of a run, and on up to 16 more goroutines
-// while the run extends leases.
+// OnSettle is called on every worker of a run, and on other goroutines while the
+// run extends leases, up to 16 of them side by side.
 // Hooks are set once, when the client is built (WithHooks), and never
 // afterwards.
 type Hooks struct {
@@ -41,6 +41,10 @@ type Hooks struct {
 	// messages.
 	OnReceive func(context.Context, ReceiveEvent)
 	// OnSettle runs when a settlement has succeeded or failed.
+	//
+	// It also runs for each extension of a lease, with the kind SettleExtend. A
+	// run extends leases without being asked, on a driver that can, where
+	// deliveries wait long for a worker (WithLeaseExtension).
 	//
 	// Its context is context.Background(). A settlement and a lease
 	// extension have no context of their own: Delivery.Ack takes none, the

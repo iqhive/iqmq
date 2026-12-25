@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -50,6 +49,9 @@ type queueBroker struct {
 	// beyond what the run has fetched, as the SQS one does, and not beyond what
 	// it has settled.
 	ahead bool
+	// clock is how far the driver's clock, which its stamps are from, is ahead of
+	// the run's.
+	clock time.Duration
 	// counts, when set, is the attempt the driver reports for a message, where
 	// that is not how many times the broker has sent it.
 	counts func(m *queued) uint32
@@ -88,11 +90,12 @@ type queued struct {
 	// nth is which message of all that were published it is, from 0, and
 	// attempts how many times it has been sent.
 	nth, attempts uint32
-	// tag names the delivery the message is out with, or is zero. The lease of
-	// that one runs out at ends, and extending counts its extensions in flight.
-	tag       uint64
-	ends      time.Time
-	extending int
+	// tag names the delivery the message is out with, or is zero. That one went
+	// out at since, its lease runs out at ends, and extending counts its
+	// extensions in flight.
+	tag         uint64
+	since, ends time.Time
+	extending   int
 }
 
 // newQueueRig opens a client over b, in a bubble. Every test of b checks at its
@@ -176,18 +179,18 @@ func (b *queueBroker) send() {
 		}
 		out++
 		b.tag++
-		m.tag = b.tag
+		m.tag, m.since = b.tag, now
 		m.attempts++
 		info := mq.DeliveryInfo{
 			Topic: "orders", Subscription: "billing",
-			ReceivedAt: now, Attempt: m.attempts, Redelivered: m.attempts > 1,
+			ReceivedAt: now.Add(b.clock), Attempt: m.attempts, Redelivered: m.attempts > 1,
 		}
 		if b.counts != nil {
 			info.Attempt = b.counts(m)
 		}
 		if b.lease > 0 {
-			info.LeaseExpires = now.Add(b.lease)
-			b.runsOut(m, info.LeaseExpires)
+			info.LeaseExpires = info.ReceivedAt.Add(b.lease)
+			b.runsOut(m, now.Add(b.lease))
 		}
 		b.received = append(b.received, mq.DriverDelivery{
 			Message: &mq.Message{ID: m.id, Key: []byte(m.key), Body: []byte(m.body)},
@@ -1027,30 +1030,43 @@ func TestAnOrderedRunThatMayNotExtendWaitsOutARetry(t *testing.T) {
 	}
 }
 
-// The runs of the three tests below hold up to narrowRun messages, on
-// narrowWorkers lanes, and fetch up to narrowFetch at a time.
+// The runs of a consumer that may not extend its leases hold up to narrowRun
+// messages in these tests, on narrowWorkers lanes, and fetch up to narrowFetch
+// at a time.
 const narrowRun, narrowWorkers, narrowFetch = 64, 4, 8
 
 // mayNotExtend starts such a run of h over b, which refuses to extend a lease,
 // and returns once the run knows that. The driver receives ahead of the run.
-func (b *queueBroker) mayNotExtend(t *testing.T, h mq.HandlerFunc) (*leaseRig, *leaseRun) {
+func (b *queueBroker) mayNotExtend(t *testing.T, h mq.HandlerFunc, start func(*leaseRun, mq.HandlerFunc, ...mq.RunOption)) (*leaseRig, *leaseRun) {
 	b.lease, b.ahead = heldLease, true
 	if b.extend == nil {
 		b.extend = func(context.Context, string) error { return &mq.OpError{Code: mq.CodeForbidden} }
 	}
 	r := newQueueRig(t, b)
-	r.publish("k/first")
 	a := r.consumer("A", narrowFetch)
-	a.run(func(ctx context.Context, d *mq.Delivery) error {
-		if string(d.Body) == "first" {
-			// The run asks for the first extension meanwhile.
+	start(a, func(ctx context.Context, d *mq.Delivery) error {
+		switch string(d.Body) {
+		case "first":
+			// The run asks for its first extension meanwhile, that of the second
+			// at the latest.
 			time.Sleep(heldLease * 7 / 8)
 			return nil
+		case "second":
+			return nil
+		default:
+			return h(ctx, d)
 		}
-		return h(ctx, d)
-	}, mq.WithOrderingByKey(), mq.WithConcurrency(narrowWorkers), mq.WithMaxInFlight(narrowRun))
+	}, mq.WithConcurrency(narrowWorkers), mq.WithMaxInFlight(narrowRun))
+	r.publish("k/first")
+	synctest.Wait() // so that the second is not of the same batch
+	r.publish("k/second")
 	time.Sleep(heldLease)
 	return r, a
+}
+
+// ordered is run for an ordered run.
+func (l *leaseRun) ordered(h mq.HandlerFunc, opts ...mq.RunOption) {
+	l.run(h, append(opts, mq.WithOrderingByKey())...)
 }
 
 // failsAtFirst is a handler that fails the message body the first time, after
@@ -1077,7 +1093,7 @@ func TestAnOrderedRunThatMayNotExtendFetchesNoMoreThanItUsedTo(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const messages = 100
 		b := &queueBroker{}
-		r, a := b.mayNotExtend(t, failsAtFirst("k0-00", 0, heldLease*3/2))
+		r, a := b.mayNotExtend(t, failsAtFirst("k0-00", 0, heldLease*3/2), (*leaseRun).ordered)
 		defer r.close()
 		before := b.sent()
 		r.publish(interleaved(1, messages)...)
@@ -1109,7 +1125,7 @@ func TestAFetchLoopThatWaitsForRoomGoesOnOnceTheRunMayExtend(t *testing.T) {
 			}
 			return &mq.OpError{Code: mq.CodeForbidden}
 		}}
-		r, a := b.mayNotExtend(t, failsAtFirst("k0-00", heldLease*13/16, heldLease))
+		r, a := b.mayNotExtend(t, failsAtFirst("k0-00", heldLease*13/16, heldLease), (*leaseRun).ordered)
 		defer r.close()
 		messages := interleaved(1, 100)
 		r.publish(messages...)
@@ -1125,7 +1141,7 @@ func TestAFetchLoopThatWaitsForRoomGoesOnOnceTheRunMayExtend(t *testing.T) {
 func TestAFetchLoopThatWaitsForRoomEndsWithTheRun(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := &queueBroker{}
-		r, a := b.mayNotExtend(t, takes(heldLease/2))
+		r, a := b.mayNotExtend(t, takes(heldLease/2), (*leaseRun).ordered)
 		defer r.close()
 		r.publish(interleaved(1, 100)...)
 		time.Sleep(heldLease / 4)
@@ -1449,11 +1465,8 @@ func hangsOnce(body string, patience *time.Duration) func(context.Context, strin
 		*patience = time.Until(end)
 		select {
 		case <-ctx.Done():
-			// A driver takes a moment to give up. The bubble's clock cannot
-			// make it: a worker waiting for the ticket's mutex stops it.
-			for range 1000 {
-				runtime.Gosched()
-			}
+			// A driver takes a moment to give up.
+			time.Sleep(time.Millisecond)
 		case <-time.After(5 * heldLease):
 		}
 		return errors.New("no answer")
