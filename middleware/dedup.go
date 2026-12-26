@@ -184,13 +184,16 @@ func Dedup(cfg DedupConfig) mq.Middleware {
 				// is no side effect for KeepOnFailure to protect. A kept key
 				// made the next offer a duplicate, acked unhandled.
 				forgetKey(ctx, store, k)
-			case (herr != nil || settledWithoutAck(d) || keptUnsettled(d)) && forget:
+			case (herr != nil || keptUnsettled(d) || settledWithoutAck(d)) && forget:
 				// A handler that nacked or rejected its own delivery and
 				// returned nil has failed it as surely as one that returned
 				// an error: it asked for the message again, and a remembered
 				// key would ack that redelivery as a duplicate, unprocessed.
 				// One that kept its delivery to settle later may still do
-				// the same after it returns, which Dedup cannot see.
+				// the same after it returns, which Dedup cannot see. It is
+				// asked first, because a delivery may be settled at any
+				// moment and stays settled: in the other order a Nack
+				// between the two questions answered no to both.
 				forgetKey(ctx, store, k)
 			}
 			return herr

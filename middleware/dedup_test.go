@@ -4,9 +4,12 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/middleware"
@@ -158,6 +161,67 @@ func TestDedupForgetsAKeyWhoseKeptDeliveryIsNackedLater(t *testing.T) {
 	_ = r.stop()
 	if n := duplicates.Load(); n != 0 {
 		t.Fatalf("Dedup acked %d redelivery(ies) of a kept delivery nacked after its handler returned as a duplicate", n)
+	}
+}
+
+// TestDedupForgetsAKeyNackedWhileItDecides: the same failure, with the Nack
+// landing as Dedup decides. It asked first whether the delivery was settled
+// without an Ack and then whether it was kept unsettled. A Nack between the two
+// made both answers no, the key stayed, and the redelivery was acked as a
+// duplicate without a handler having done the work. The handler's wait is swept
+// over the time a Nack takes, so that some of the Nacks land there.
+func TestDedupForgetsAKeyNackedWhileItDecides(t *testing.T) {
+	const messages = 10_000
+	h := newHarness(t)
+	var calls, duplicates atomic.Int64
+	var kept atomic.Pointer[mq.Delivery]
+	chain := middleware.Dedup(middleware.DedupConfig{
+		Store: mustNewLRUStore(t, 2*messages),
+		OnDuplicate: func(context.Context, *mq.Delivery, string) {
+			duplicates.Add(1)
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	handler := mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+		n := calls.Add(1)
+		if d.Info().Attempt > 1 {
+			return d.Ack()
+		}
+		for !kept.CompareAndSwap(nil, d) { // to a worker, which nacks it at once
+			if ctx.Err() != nil {
+				return nil // the test has ended, and the worker with it
+			}
+			runtime.Gosched()
+		}
+		wait := time.Duration(n%1000) * time.Nanosecond
+		if n%2 == 0 {
+			wait *= 32 // a Nack takes 10 to 20 times as long under the race detector
+		}
+		for start := time.Now(); time.Since(start) < wait; {
+		}
+		return nil
+	})
+	var worker sync.WaitGroup
+	worker.Go(func() {
+		for ctx.Err() == nil {
+			if d := kept.Swap(nil); d != nil {
+				_ = d.Nack()
+			}
+			runtime.Gosched()
+		}
+	})
+	t.Cleanup(func() {
+		cancel()
+		worker.Wait()
+	})
+	r := h.run(chain(handler), mq.WithSettlement(mq.SettlementManual))
+	h.publish(messages, strconv.Itoa)
+	waitFor(t, "every redelivery to be handled or acked as a duplicate", func() bool {
+		return calls.Load()+duplicates.Load() == 2*messages
+	})
+	_ = r.stop()
+	if n := duplicates.Load(); n != 0 {
+		t.Fatalf("Dedup acked %d of %d redeliveries of a nacked message as duplicates", n, messages)
 	}
 }
 

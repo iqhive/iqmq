@@ -2,7 +2,9 @@ package idempotency_test
 
 import (
 	"context"
+	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -121,6 +123,81 @@ func TestAKeptDeliveryNackedLaterIsNotCommitted(t *testing.T) {
 	})
 	if c := ic.Counts(); c.Skipped != 0 {
 		t.Fatalf("Counts = %+v: the redelivery of a kept delivery nacked after its handler returned was skipped as a duplicate", c)
+	}
+}
+
+// TestANackWhileTheMiddlewareDecidesIsNotCommitted: the same failure, with the
+// Nack landing as the middleware decides. It asked first whether the delivery
+// was settled without an Ack and then whether it was kept unsettled. A Nack
+// between the two made both answers no, the claim was committed, and the
+// redelivery was skipped as a duplicate without a handler having done the
+// work. The handler's wait is swept over the time a Nack takes, so that some of
+// the Nacks land there.
+func TestANackWhileTheMiddlewareDecidesIsNotCommitted(t *testing.T) {
+	const messages = 10_000
+	cl, _ := memory.NewForTest(t, memory.TestTopics("orders"))
+	c, err := cl.Consumer(context.Background(), mq.ConsumerConfig{Topic: "orders", Subscription: "billing"})
+	if err != nil {
+		t.Fatalf("opening the consumer: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	store, err := idempotency.NewMemoryStore(idempotency.MemoryOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	ic, err := idempotency.New(idempotency.Config{Store: store, Key: idempotency.KeyFromID(), Window: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int64
+	var kept atomic.Pointer[mq.Delivery]
+	ctx, cancel := context.WithCancel(context.Background())
+	handler := mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+		n := calls.Add(1)
+		if d.Info().Attempt > 1 {
+			return d.Ack()
+		}
+		for !kept.CompareAndSwap(nil, d) { // to a worker, which nacks it at once
+			if ctx.Err() != nil {
+				return nil // the test has ended, and the worker with it
+			}
+			runtime.Gosched()
+		}
+		wait := time.Duration(n%1000) * time.Nanosecond
+		if n%2 == 0 {
+			wait *= 32 // a Nack takes 10 to 20 times as long under the race detector
+		}
+		for start := time.Now(); time.Since(start) < wait; {
+		}
+		return nil
+	})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		_ = c.Run(ctx, ic.Middleware()(handler), mq.WithSettlement(mq.SettlementManual))
+	})
+	wg.Go(func() {
+		for ctx.Err() == nil {
+			if d := kept.Swap(nil); d != nil {
+				_ = d.Nack()
+			}
+			runtime.Gosched()
+		}
+	})
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+	for i := range messages {
+		if err := cl.Publish(context.Background(), "orders", &mq.Message{ID: strconv.Itoa(i), Body: []byte("x")}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitUntil(t, "every redelivery to be handled or skipped", func() bool {
+		return calls.Load()+ic.Counts().Skipped == 2*messages
+	})
+	if n := ic.Counts().Skipped; n != 0 {
+		t.Fatalf("%d of %d redeliveries of a nacked message were skipped as duplicates", n, messages)
 	}
 }
 

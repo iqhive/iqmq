@@ -51,10 +51,11 @@ func runGuarded(t *testing.T, handler mq.Handler) (func(id string), *idempotency
 	return publish, ic
 }
 
-// waitUntil polls cond for up to five seconds.
+// waitUntil polls cond for up to a minute, which a slow machine may need and a
+// test that passes does not wait out.
 func waitUntil(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return

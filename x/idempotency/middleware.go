@@ -374,16 +374,6 @@ func (i *Interceptor) handle(ctx context.Context, next mq.Handler, d *mq.Deliver
 		i.abort(ctx, claim)
 		return herr
 	}
-	if settledWithoutAck(d) {
-		// The handler nacked or rejected its own delivery and returned nil:
-		// it has asked for the message again, and a committed key would
-		// make that redelivery a duplicate, acked unprocessed. So the claim
-		// is released as for a failure, and the handler's nil stands --
-		// the runner leaves a settled delivery alone either way.
-		i.c.failed.Add(1)
-		i.abort(ctx, claim)
-		return nil
-	}
 	if keptUnsettled(d) {
 		// The handler kept its delivery under mq.SettlementManual and has not
 		// settled it yet, so whether the work is done is decided after this
@@ -391,6 +381,21 @@ func (i *Interceptor) handle(ctx context.Context, next mq.Handler, d *mq.Deliver
 		// key would skip as a duplicate. The claim is released and the
 		// redelivery, if one comes, is processed. It is not a failure: the
 		// handler has not said it failed.
+		//
+		// This is asked before settledWithoutAck, because the delivery may be
+		// settled at any moment and stays settled. In the other order a Nack
+		// between the two questions answered no to both, and the key was
+		// committed.
+		i.abort(ctx, claim)
+		return nil
+	}
+	if settledWithoutAck(d) {
+		// The handler nacked or rejected its own delivery and returned nil:
+		// it has asked for the message again, and a committed key would
+		// make that redelivery a duplicate, acked unprocessed. So the claim
+		// is released as for a failure, and the handler's nil stands --
+		// the runner leaves a settled delivery alone either way.
+		i.c.failed.Add(1)
 		i.abort(ctx, claim)
 		return nil
 	}

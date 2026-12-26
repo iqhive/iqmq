@@ -110,10 +110,11 @@ func (r *running) wait() error {
 	}
 }
 
-// waitFor polls cond for up to five seconds.
+// waitFor polls cond for up to a minute, which a slow machine may need and a
+// test that passes does not wait out.
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
