@@ -20,12 +20,13 @@ import (
 //
 // A poller asks for messages only when the ring has room for them, and the source
 // keeps the windows of what is in the ring open for as long as the consumer goes
-// on fetching. Most messages then reach a run with three eighths of a window left
-// or more, however slow its handlers are. Up to v1.1.6 the ring took as many as the
-// consumer's Prefetch, and each poller had one more answer in its hands. Behind a
-// run with slow handlers, which holds as many again, their windows closed before
-// they were fetched. The service counted a receive for each of them each time, and
-// a redrive policy moved messages to the dead-letter queue that nobody had read.
+// on fetching or settling. Most messages then reach a run with three eighths of a
+// window left or more, however slow its handlers are. Up to v1.1.6 the ring took as
+// many as the consumer's Prefetch, and each poller had one more answer in its
+// hands. Behind a run with slow handlers, which holds as many again, their windows
+// closed before they were fetched. The service counted a receive for each of them
+// each time, and a redrive policy moved messages to the dead-letter queue that
+// nobody had read.
 //
 // How many the ring takes is a compromise (claimRoom), and each part of it was
 // measured, on the fake service with windows of 30s and three receives:
@@ -176,9 +177,11 @@ func (s *source) keepLooking() {
 // keepQueued has the service end the windows of the deliveries in the ring a
 // whole one from now, if less than half of theirs is left.
 //
-// It lets them close once the ring has gone unfetched for a window longer than
-// it did lately. The consumer has stopped fetching then, because its handlers
-// hang or it is shutting down, and the messages are for the others on the queue.
+// It lets them close once the consumer has fetched and settled nothing for a
+// window longer than it went without either lately. It has stopped then, because
+// its handlers hang or it is shutting down, and the messages are for the others
+// on the queue. A settlement counts, because a run fetches nothing for as long as
+// the next message it has is for a worker with enough to do.
 //
 // A failure is not reported. A consumer without the permission to change a
 // message's visibility has the window the receive gave it, as it always had, and
@@ -200,9 +203,9 @@ func (s *source) keepQueued() {
 			due = append(due, ref)
 		}
 	}
-	idle := s.unfetched(now, first) > s.waited+s.deadline
+	stopped := s.idle(now, first) > s.waited+s.deadline
 	s.mu.Unlock()
-	if idle {
+	if stopped {
 		return
 	}
 	ctx, cancel := s.untilClosed()
@@ -278,10 +281,6 @@ func (s *source) keep(ctx context.Context, refs []*delivery, now time.Time) {
 // those whose windows have closed as well: a consumer that comes back only once
 // they all have would otherwise never be waited for long enough, and would get
 // none at all.
-//
-// How long the ring had waited counts for two windows, however long it was. A
-// consumer that has fetched since and stops again keeps the messages from the
-// others for about a window, and not for as long as it once stood still.
 func (s *source) fetched(now, first time.Time, n, room int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -293,18 +292,35 @@ func (s *source) fetched(now, first time.Time, n, room int) {
 			s.takes = lately{}
 		}
 	}
-	if d := s.unfetched(now, first); d >= s.waited || now.Sub(s.waitedAt) > 2*min(s.waited, s.deadline) {
-		s.waited, s.waitedAt = d, now
-	}
-	s.took = now
+	s.atWork(now, first)
 }
 
-// unfetched is how long the ring, whose oldest delivery was received at first,
-// has been waiting for a Fetch: since the last one, or since it got something
-// when it was empty then. The caller holds mu.
-func (s *source) unfetched(now, first time.Time) time.Duration {
-	if first.Before(s.took) {
-		first = s.took
+// settles notes that the consumer settles something.
+func (s *source) settles() {
+	now := s.b.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.atWork(now, s.active)
+}
+
+// atWork notes that the consumer fetches or settles something at now, after it
+// has been idle since first or later. That counts for two windows, however long
+// it was: a consumer that has worked since and stops again keeps the messages
+// from the others for about a window, and not for as long as it once stood still.
+// The caller holds mu.
+func (s *source) atWork(now, first time.Time) {
+	if d := s.idle(now, first); d >= s.waited || now.Sub(s.waitedAt) > 2*min(s.waited, s.deadline) {
+		s.waited, s.waitedAt = d, now
+	}
+	s.active = now
+}
+
+// idle is how long the consumer has fetched and settled nothing: since it last
+// did, or since the ring got something when it was empty then, whose oldest
+// delivery was received at first. The caller holds mu.
+func (s *source) idle(now, first time.Time) time.Duration {
+	if first.Before(s.active) {
+		first = s.active
 	}
 	return now.Sub(first)
 }

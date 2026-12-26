@@ -733,6 +733,58 @@ func TestARunThatMayNotExtendFetchesNoMoreThanItUsedTo(t *testing.T) {
 	}
 }
 
+// TestARunWaitsForAFullLaneWhereARequeueWithdraws: a run goes on past a busy
+// worker whose lane is long, because its guard keeps the leases of what waits. It
+// fetches one message for each that is done then, and the others stay in the
+// source. On a FIFO queue of SQS a requeue takes those back, and each has used up
+// an attempt without a handler having seen it. So the run waits for a full lane
+// there, as it did before it looked at leases, and holds most of the others when a
+// message fails. An ordered run gives them back itself, for the order's sake.
+func TestARunWaitsForAFullLaneWhereARequeueWithdraws(t *testing.T) {
+	const messages, keys = 240, 8
+	// The worker of k0 is busy with its first message. All the others go past it,
+	// or those ahead of k0's tenth: a lane has room for eight, and the fetch loop
+	// has the next in its hands.
+	const past, upTo = messages - messages/keys, 9*keys - 9
+	for _, tc := range []struct {
+		name      string
+		withdraws bool
+		run       func(*leaseRun, mq.HandlerFunc, ...mq.RunOption)
+		opts      []mq.RunOption
+		want      int
+	}{
+		{"Run, and a requeue takes back one message", false, (*leaseRun).run, nil, past},
+		{"Run", true, (*leaseRun).run, nil, upTo},
+		{"Run under WithLeaseExtension", true, (*leaseRun).run, []mq.RunOption{mq.WithLeaseExtension(heldLease / 4)}, upTo},
+		{"RunBatch", true, (*leaseRun).runEach, nil, upTo},
+		{"Run, ordered", true, (*leaseRun).ordered, nil, past},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &queueBroker{lease: heldLease, extend: extendsEvery, withdraws: tc.withdraws}
+				r := newQueueRig(t, b)
+				defer r.close()
+				sent := interleaved(keys, messages)
+				r.publish(sent...)
+				a := r.consumer("A", 0)
+				tc.run(a, func(_ context.Context, d *mq.Delivery) error {
+					if string(d.Body) == "k0-00" {
+						time.Sleep(heldLease / 2)
+					}
+					return nil
+				}, append(tc.opts, mq.WithConcurrency(16))...)
+				time.Sleep(heldLease / 4)
+				if got := r.count(); got != tc.want {
+					t.Errorf("%d messages handled beside the busy worker, want %d", got, tc.want)
+				}
+				time.Sleep(heldLease / 2)
+				a.end()
+				r.wantEachOnceInOrder(sent)
+			})
+		})
+	}
+}
+
 // TestARunGetsThroughWhereALeaseHasACeiling: nsqd keeps a message in flight for
 // a quarter of an hour, however often it is touched, and other brokers have such
 // a ceiling as well. What has to wait for longer goes back, and in time. Handled
@@ -983,23 +1035,29 @@ func TestAStoppedRunDoesNotWaitForExtensions(t *testing.T) {
 // that waits. Once the drain timeout has passed, what is left there goes back to
 // the broker. A handler that does not look at its context would be given one
 // after another with a context that has ended, and Run would return after the
-// last of them.
+// last of them. So it is where the lanes are shorter, because a requeue
+// withdraws.
 func TestARunThatHasCutItsHandlersGivesBackWhatWaits(t *testing.T) {
 	const takes = heldLease * 12 / 10
+	run := func(l *leaseRun, opts ...mq.RunOption) {
+		l.run(func(context.Context, *mq.Delivery) error { time.Sleep(takes); return nil }, opts...)
+	}
+	runBatch := func(l *leaseRun, opts ...mq.RunOption) {
+		l.runBatch(func(context.Context, []*mq.Delivery) error { time.Sleep(takes); return nil }, opts...)
+	}
 	for _, tc := range []struct {
-		name string
-		run  func(*leaseRun, ...mq.RunOption)
+		name      string
+		withdraws bool
+		run       func(*leaseRun, ...mq.RunOption)
 	}{
-		{"Run", func(l *leaseRun, opts ...mq.RunOption) {
-			l.run(func(context.Context, *mq.Delivery) error { time.Sleep(takes); return nil }, opts...)
-		}},
-		{"RunBatch", func(l *leaseRun, opts ...mq.RunOption) {
-			l.runBatch(func(context.Context, []*mq.Delivery) error { time.Sleep(takes); return nil }, opts...)
-		}},
+		{"Run", false, run},
+		{"RunBatch", false, runBatch},
+		{"Run, where a requeue withdraws", true, run},
+		{"RunBatch, where a requeue withdraws", true, runBatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				b := &queueBroker{lease: heldLease, extend: extendsEvery}
+				b := &queueBroker{lease: heldLease, extend: extendsEvery, withdraws: tc.withdraws}
 				r := newQueueRig(t, b)
 				defer r.close()
 				r.publish("k1/m1", "k2/m2", "k3/m3", "k4/m4")

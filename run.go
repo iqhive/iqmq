@@ -827,12 +827,13 @@ type runItem struct {
 // runner is one Run: the fetch loop, the lanes, the retry and failure
 // policies and the dead-letter publisher.
 type runner struct {
-	// wide is whether each lane may hold everything the run has (newLanes).
-	wide bool
-	c    *ConsumerHandle
-	h    Handler
-	bh   BatchHandler
-	cfg  runConfig
+	// cutEnds is whether a run whose handlers have been cut starts no other
+	// (stopped).
+	cutEnds bool
+	c       *ConsumerHandle
+	h       Handler
+	bh      BatchHandler
+	cfg     runConfig
 
 	runCtx context.Context
 	// stopHandlers cancels runCtx. It is what WithDrainTimeout spends when
@@ -1081,10 +1082,16 @@ func newRunner(ctx context.Context, c *ConsumerHandle, h Handler, bh BatchHandle
 	switch {
 	case ordered:
 		room = 2 * n
-	case guarded:
+	case guarded && !c.withdraws:
+		// A fetch loop that never waits for a lane fetches one message for each
+		// that is done, and leaves the others in the source. A requeue that
+		// takes those back costs each of them an attempt, and a message that
+		// kept failing brought good ones that no handler had seen to the
+		// dead-letter queue. With narrow lanes the run mostly holds them by
+		// then. (An ordered run gives them back itself, for the order's sake.)
 		room = n
 	}
-	r.wide = room > 0
+	r.cutEnds = ordered || guarded
 	lanes, err := newLanes(cfg.concurrency, laneCapacity(cfg.concurrency, n, room), cfg.ordering, lane)
 	if err != nil {
 		//nolint:contextcheck // shutdown takes no context on purpose: nothing is admitted yet
@@ -1376,16 +1383,16 @@ func owned(d *Delivery, settleable bool) *Delivery {
 // It goes back under SettlementManual as well: the caller owns the settlement
 // of what its handler is given, and this delivery never reached the handler.
 //
-// So it is in a run with wide lanes whose handlers have been cut (cutHandlers).
-// One lane may hold everything the run has, and each of those would be given a
-// context that has ended, one after another, by a handler that may not look at
-// it.
+// So it is in a run that keeps an order, or the leases of what waits, once its
+// handlers have been cut (cutHandlers). One lane may hold everything the run
+// has, and each of those would be given a context that has ended, one after
+// another, by a handler that may not look at it.
 func (r *runner) stopped() bool {
 	select {
 	case <-r.halted:
 		return true
 	default:
-		return r.wide && r.cut()
+		return r.cutEnds && r.cut()
 	}
 }
 

@@ -450,6 +450,30 @@ func TestAMessageLeftOnTheQueueHoldsBackTheRestOfItsGroup(t *testing.T) {
 	ackBodies(t, next, "m1", "m2", "m3")
 }
 
+// TestTheDriverSaysWhetherARequeueWithdraws: a run without an order asks its
+// source whether a requeue takes others back, and leaves less in one that says so.
+// Only a FIFO queue does that.
+func TestTheDriverSaysWhetherARequeueWithdraws(t *testing.T) {
+	for _, fifo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("FIFO %v", fifo), func(t *testing.T) {
+			h := open(t, func(c *sq.Config) { c.FIFO = fifo })
+			src, err := h.back.OpenSource(t.Context(), mq.SourceConfig{Topic: topic(t, "says"), Subscription: "s", Prefetch: 1})
+			if err != nil {
+				t.Fatalf("OpenSource: %v", err)
+			}
+			defer func() { _ = src.Close() }()
+			// The root module names this method from v1.1.7.
+			says, ok := src.(interface{ RequeueWithdraws() bool })
+			if !ok {
+				t.Fatalf("the source (%T) does not say whether a requeue withdraws others", src)
+			}
+			if got := says.RequeueWithdraws(); got != fifo {
+				t.Errorf("RequeueWithdraws = %v, want %v", got, fifo)
+			}
+		})
+	}
+}
+
 // TestStopOnFailureOnAFIFOQueueLetsNothingOvertakeTheFailedMessage is the
 // reviewer's reproduction, which ElasticMQ confirmed: under
 // OrderingStopOnFailure with one message in flight, m1 fails, Run requeues it

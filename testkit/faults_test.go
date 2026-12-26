@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -126,6 +127,39 @@ func TestWrapForwardsKeep(t *testing.T) {
 			}
 			if err := keeper.Keep(t.Context(), &mq.DriverDelivery{}, time.Second); !errors.Is(err, tc.want) || kept != tc.keeps {
 				t.Errorf("Keep = %v and reached the driver %d times, want %v and %d", err, kept, tc.want, tc.keeps)
+			}
+		})
+	}
+}
+
+// withdrawing is a source whose requeue takes back others that wait in it.
+type withdrawing struct{ mq.Source }
+
+func (withdrawing) RequeueWithdraws() bool { return true }
+
+// TestWrapForwardsRequeueWithdraws: what a source says of its requeues reaches
+// the core through Wrap, and one that says nothing is not made to. A harness
+// would otherwise run such a driver with lanes its users never have.
+func TestWrapForwardsRequeueWithdraws(t *testing.T) {
+	for _, want := range []bool{false, true} {
+		t.Run(strconv.FormatBool(want), func(t *testing.T) {
+			br, err := memory.NewBroker(memory.Config{AutoCreate: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = br.Close() }()
+			inner := &rewired{Backend: br}
+			if want {
+				inner.source = func(s mq.Source) mq.Source { return withdrawing{s} }
+			}
+			src, err := testkit.Wrap(inner, testkit.Faults{}).OpenSource(t.Context(),
+				mq.SourceConfig{Topic: "orders", Subscription: "billing", Prefetch: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = src.Close() }()
+			if got := settlement.Withdraws(src); got != want {
+				t.Errorf("a requeue withdraws others by the wrapped source's word: %v, want %v", got, want)
 			}
 		})
 	}

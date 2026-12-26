@@ -240,6 +240,98 @@ func TestARunKeepsWhatHadWaitedInTheDriver(t *testing.T) {
 	})
 }
 
+// TestASlowRunOfFewGroupsHandlesEachMessageOnce: a run without an order gives the
+// messages of a group to one worker all the same, and on a FIFO queue it fetches
+// no more while the next message is for a worker with enough to do. Here that is
+// so for minutes at a time, in which its other handlers return and it settles
+// their messages. The driver keeps what waits in it for as long as that goes on.
+func TestASlowRunOfFewGroupsHandlesEachMessageOnce(t *testing.T) {
+	if v, old := orderedRunsLoseTheirLeases(t); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		const messages, groups, takes = 300, 10, 20 * time.Second
+		q := newSlowQueue(t, true, false, longPolls)
+		for i := range messages {
+			q.publish(q.name, &mq.Message{Key: fmt.Appendf(nil, "g%d", i%groups), Body: fmt.Appendf(nil, "m%d", i)})
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), messages*takes)
+		defer cancel()
+		var handled atomic.Int64
+		err := q.consumer(q.name, 32).Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+			time.Sleep(takes)
+			if handled.Add(1) == messages {
+				time.AfterFunc(time.Second, cancel)
+			}
+			return nil
+		}), mq.WithConcurrency(16))
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("Run = %v after %d messages, want all %d handled", err, handled.Load(), messages)
+		}
+		if most, dead := q.api.most(), q.server.Bodies(q.dead); most > 1 || len(dead) > 0 {
+			t.Errorf("a message was received %d times, and %d are in the dead-letter queue, want once and none", most, len(dead))
+		}
+	})
+}
+
+// TestAFailingMessageDoesNotTakeItsGroupAlong: a requeue on a FIFO queue takes
+// back the later messages of the group that wait in the driver, and each of them
+// counts one more receive. A run whose lanes had room for all it held left them
+// there, because it fetched one message for each that was done, and one that kept
+// failing took good ones to the dead-letter queue that no handler had seen. On
+// such a queue a run waits for a lane, as it always had, and mostly holds the rest
+// of the group by the time that its first message fails.
+func TestAFailingMessageDoesNotTakeItsGroupAlong(t *testing.T) {
+	const groups, row, tenth, takes = 100, 10, 10, 100 * time.Millisecond
+	// Which messages come in one answer with a failing one depends on where that
+	// one is.
+	for at := range 5 {
+		t.Run(fmt.Sprintf("the first of group %d and of every tenth after it", at), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q := newSlowQueue(t, true, false)
+				q.api.API = &farAPI{API: q.server, trip: 10 * time.Millisecond}
+				fails := map[string]bool{}
+				for i := range groups * row {
+					m := &mq.Message{Key: fmt.Appendf(nil, "g%d", i/row), Body: fmt.Appendf(nil, "m%d", i)}
+					fails[string(m.Body)] = i%row == 0 && i/row%tenth == at
+					q.publish(q.name, m)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+				defer cancel()
+				go func() {
+					for ctx.Err() == nil {
+						time.Sleep(time.Second)
+						if q.depth(q.name) == 0 {
+							cancel()
+						}
+					}
+				}()
+				err := q.consumer(q.name, 0).Run(ctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+					if fails[string(d.Body)] {
+						return errors.New("always")
+					}
+					time.Sleep(takes)
+					return nil
+				}), mq.WithConcurrency(8), mq.WithRetryBackoff(mq.ConstantBackoff(0)))
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("Run = %v, want it to get through all of the queue", err)
+				}
+				var bad, good int
+				for _, body := range q.server.Bodies(q.dead) {
+					if fails[body] {
+						bad++
+					} else {
+						good++
+					}
+				}
+				if bad != groups/tenth || good > 0 {
+					t.Errorf("%d messages that always fail and %d others are in the dead-letter queue, want all %d and none", bad, good, groups/tenth)
+				}
+			})
+		})
+	}
+}
+
 // TestARunThatMayNotExtendGoesOnAsItWas: without the permission to change a
 // message's visibility a run cannot keep what waits. It hands each message to a
 // handler, however late, as it did before it tried, and does not give any back
@@ -768,9 +860,9 @@ func TestEachPollerAsksOnceThereIsRoom(t *testing.T) {
 }
 
 // TestTheDriverKeepsWhatWaitsForAFetch: the windows of what the driver holds
-// stay open for as long as its consumer goes on fetching, however slowly, and no
-// longer than a window past that. A delivery says the lease it has as it is
-// handed out, and a quick consumer has the service change nothing.
+// stay open for as long as its consumer goes on fetching or settling, however
+// slowly, and no longer than a window past that. A delivery says the lease it has
+// as it is handed out, and a quick consumer has the service change nothing.
 func TestTheDriverKeepsWhatWaitsForAFetch(t *testing.T) {
 	const window = 30 * time.Second
 	open := func(t *testing.T) (*watchedAPI, *harness, string) {
@@ -928,6 +1020,38 @@ func TestTheDriverKeepsWhatWaitsForAFetch(t *testing.T) {
 					t.Errorf("after the second time %s came at receive %d, want %d", d.Body, d.Attempt, want)
 				}
 			}
+		})
+	})
+	t.Run("a consumer that settles what it has and fetches nothing", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			api, h, name := open(t)
+			c := h.consumer(name, 5)
+			const takes = 20 * time.Second
+			// The other five wait for more than three windows, twice.
+			for range 2 {
+				taken := h.receive(c, 5, time.Second)
+				for i := range 5 {
+					h.publish(name, &mq.Message{Body: fmt.Appendf(nil, "%s again", taken[i].Body)})
+				}
+				for len(taken) > 0 {
+					time.Sleep(takes)
+					for _, d := range taken {
+						if err := d.Extend(takes); err != nil {
+							t.Errorf("Extend = %v", err)
+						}
+					}
+					if err := taken[0].Ack(); err != nil {
+						t.Errorf("Ack = %v", err)
+					}
+					taken = taken[1:]
+				}
+			}
+			if most := api.most(); most != 1 {
+				t.Errorf("a message was received %d times, want once", most)
+			}
+			// It has gone without settling for as long as takes, and without a
+			// fetch for five times that.
+			letsGo(t, h, name, 2*window+takes)
 		})
 	})
 	t.Run("a quick consumer", func(t *testing.T) {

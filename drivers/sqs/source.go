@@ -20,7 +20,12 @@ import (
 
 // The source implements the mandatory consumption surface; its settler
 // implements the optional batched settlement and the optional lease extension.
-var _ mq.Source = (*source)(nil)
+var (
+	_ mq.Source = (*source)(nil)
+	// The root module's name for this, internal/settlement.Withdrawer, is there
+	// from v1.1.7.
+	_ interface{ RequeueWithdraws() bool } = (*source)(nil)
+)
 
 // source is one open subscription: N long-polling receivers feeding one
 // bounded ring, and the bookkeeping that makes a stale settlement detectable.
@@ -76,17 +81,18 @@ type source struct {
 	brought                 lately
 	room                    chan struct{}
 
-	// took is when a Fetch last took something out of the ring, and takes how
-	// much one took lately. unfilled reports that the last one found less than it
-	// had room for, or that there has been none yet. taken is how much all of them
-	// took, until that came to the consumer's Prefetch. waited is the longest the
-	// ring has had to wait for a Fetch lately, and waitedAt when that was
-	// (fetched). mu guards them, asked and brought.
-	took, waitedAt time.Time
-	takes          lately
-	unfilled       bool
-	taken          int
-	waited         time.Duration
+	// takes is how much a Fetch took out of the ring lately. unfilled reports that
+	// the last one found less than it had room for, or that there has been none
+	// yet. taken is how much all of them took, until that came to the consumer's
+	// Prefetch.
+	takes    lately
+	unfilled bool
+	taken    int
+	// active is when the consumer last fetched or settled something. waited is the
+	// longest it has gone without either lately, and waitedAt when that was
+	// (atWork). mu guards these, the three before them, asked and brought.
+	active, waitedAt time.Time
+	waited           time.Duration
 
 	// stale counts the superseded deliveries Fetch has dropped.
 	stale atomic.Uint64
@@ -144,6 +150,7 @@ func (b *Backend) newSource(cfg mq.SourceConfig, enc *encoder, url string) (*sou
 		url:      url,
 		deadline: deadline,
 		unfilled: true,
+		active:   b.now(),
 		room:     make(chan struct{}, 1),
 		drops:    make(chan struct{}, 1),
 		stop:     make(chan struct{}),
@@ -872,7 +879,7 @@ func (s *source) releaseContext(ctx context.Context) (context.Context, context.C
 // source is closed, and fills dst(n].
 //
 // The route here is the visibility window. The windows of what waits in the ring
-// are kept open only for as long as the application goes on fetching
+// are kept open only for as long as the application goes on fetching or settling
 // (keepQueued). Once one has passed, another poller of this source may have
 // received the message AGAIN and pushed it into the ring behind the delivery
 // nobody has fetched yet. A Fetch that handed out the older one would hand out a
@@ -942,8 +949,8 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 // a later delivery has superseded, or one whose visibility window has closed
 // while it waited to be fetched.
 //
-// The second half is for an application that has stopped fetching for a while.
-// The windows of what waits in the ring are not kept open then (keepQueued), so
+// The second half is for an application that has stopped for a while. The
+// windows of what waits in the ring are not kept open then (keepQueued), so
 // it can hold a delivery whose window has passed by the time a Fetch reaches it,
 // and handing that out gives the caller a delivery whose settlement is refused
 // through no fault of its own. Dropping it costs nothing: the message is
@@ -971,6 +978,11 @@ func (s *source) Stale() uint64 { return s.stale.Load() }
 
 // Settler settles this source's deliveries. There is one per source.
 func (s *source) Settler() mq.Settler { return s.set.settler() }
+
+// RequeueWithdraws reports whether a requeue takes back other messages that wait
+// for a Fetch, which costs each of them a receive. It does on a FIFO queue
+// (withdraw).
+func (s *source) RequeueWithdraws() bool { return s.b.cfg.FIFO }
 
 // Close releases the source, makes visible again what its ring still holds,
 // which nobody was handed and whose window is still open, and unblocks a

@@ -120,7 +120,9 @@ func newLanes(workers, capacity int, ordering Ordering, h func(*runItem)) (*lane
 // them. An ordered run has room for as much again, of what a lane has given back
 // but its worker not come to yet (laneGuard.takeOff). It keeps a lane waiting
 // for a message that failed or was postponed as well, and one key with trouble
-// held up every other.
+// held up every other. Only a run without an order whose source takes messages
+// back with a requeue has no more room than one with nothing to look after
+// (newRunner).
 //
 // The queues cost a pointer for each worker and message, or two, which
 // wideLaneItems bounds. A run past that has narrower lanes, and there the loop

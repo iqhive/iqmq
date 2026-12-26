@@ -6,6 +6,7 @@ import (
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/internal/errcode"
+	"github.com/iqhive/iqmq/internal/settlement"
 	"github.com/iqhive/iqmq/wire"
 )
 
@@ -474,6 +475,10 @@ func (s *envelopeSource) refuse(ctx context.Context, d *mq.DriverDelivery, cause
 // it must never do is return a wrapper of its own that implements Ack and Nack
 // and stops there.
 func (s *envelopeSource) Settler() mq.Settler { return s.src.Settler() }
+
+// RequeueWithdraws is the wrapped source's answer (settlement.Withdrawer): the
+// envelope changes nothing about what a requeue takes back.
+func (s *envelopeSource) RequeueWithdraws() bool { return settlement.Withdraws(s.src) }
 
 // Close closes the wrapped source.
 func (s *envelopeSource) Close() error { return s.src.Close() }

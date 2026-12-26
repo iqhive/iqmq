@@ -14,6 +14,7 @@ import (
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/internal/errcode"
+	"github.com/iqhive/iqmq/internal/settlement"
 	"github.com/iqhive/iqmq/memory"
 	"github.com/iqhive/iqmq/testkit"
 )
@@ -130,6 +131,9 @@ func (s *rewiredSource) Settler() mq.Settler {
 	}
 	return s.settler(inner)
 }
+
+// RequeueWithdraws passes the source's own answer on.
+func (s *rewiredSource) RequeueWithdraws() bool { return settlement.Withdraws(s.Source) }
 
 // ignoredExtend is a settler that accepts every lease extension and moves
 // nothing: the defect a lease probe that only reads Extend's answer cannot see.

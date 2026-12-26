@@ -126,7 +126,10 @@ type ConsumerHandle struct {
 	// keeper is the settler's optional Keep, asserted with it. It is nil for a
 	// driver whose Extend the runner's lease scheduler calls.
 	keeper settlement.Keeper[DriverDelivery]
-	life   *lifecycle.Lifecycle
+	// withdraws is what the source says of its requeues, asked once at open as
+	// well (settlement.Withdrawer).
+	withdraws bool
+	life      *lifecycle.Lifecycle
 	// settleCtx bounds every settlement. It is the handle's own context and
 	// not the caller: the specification forbids retaining a caller's context beyond
 	// the operation it was given for, and the operation that opened this
@@ -776,6 +779,7 @@ func newConsumer(ctx context.Context, cl *Client, cfg ConsumerConfig) (*Consumer
 		settler:   src.Settler(),
 		clock:     cl.clock,
 		hooks:     cl.hooks,
+		withdraws: settlement.Withdraws(src),
 		buf:       make([]DriverDelivery, resolved.Prefetch),
 		fetchGate: make(chan struct{}, 1),
 		reuse:     resolved.BufferReuse,

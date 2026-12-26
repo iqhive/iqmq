@@ -137,6 +137,7 @@ func (s *settler) AckBatch(ctx context.Context, ds []*mq.DriverDelivery) error {
 // ackResults is AckBatch with the per-item results exposed, which is what the
 // driver's own tests assert on.
 func (s *settler) ackResults(ctx context.Context, ds []*mq.DriverDelivery) []error {
+	s.src.settles()
 	errs := make([]error, len(ds))
 	refs := make([]*delivery, len(ds))
 	for i, d := range ds {
@@ -269,6 +270,7 @@ func (s *settler) NackBatch(ctx context.Context, ds []*mq.DriverDelivery, o mq.N
 //   - Drop deletes the message, which is the one action that destroys it, and
 //     is only ever reached from an explicit NackActionDrop.
 func (s *settler) nackResults(ctx context.Context, ds []*mq.DriverDelivery, o mq.NackOptions) []error {
+	s.src.settles()
 	errs := make([]error, len(ds))
 	refs := make([]*delivery, len(ds))
 	for i, d := range ds {

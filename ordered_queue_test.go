@@ -58,6 +58,8 @@ type queueBroker struct {
 	// forgets reports that the broker is done with a message once it has sent
 	// it, and that nothing settles one.
 	forgets bool
+	// withdraws is what the source says of its requeues (settlement.Withdrawer).
+	withdraws bool
 
 	mu       sync.Mutex
 	prefetch int
@@ -273,6 +275,8 @@ func (s queueSource) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, e
 }
 
 func (s queueSource) Close() error { return nil }
+
+func (s queueSource) RequeueWithdraws() bool { return s.b.withdraws }
 
 func (s queueSource) Settler() mq.Settler {
 	switch extending := (extendingQueueSettler{queueSettler(s)}); {

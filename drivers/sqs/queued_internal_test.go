@@ -51,7 +51,7 @@ func TestTheDriverExtendsOnlyWhatIsDueInItsRing(t *testing.T) {
 		inflight: map[string]*delivery{},
 		url:      queueURL("q"),
 		deadline: window,
-		took:     now,
+		active:   now,
 	}
 	put := func(name string, left, age time.Duration) *delivery {
 		ref := &delivery{id: name, handle: name, src: src, url: src.url, received: now.Add(-age)}

@@ -44,6 +44,7 @@ var optionalSurfaces = []optionalSurface{
 	{"BatchSettler", func(v any) bool { _, ok := v.(mq.BatchSettler); return ok }},
 	{"DeadlineExtender", func(v any) bool { _, ok := v.(mq.DeadlineExtender); return ok }},
 	{"Keeper", func(v any) bool { _, ok := v.(settlement.Keeper[mq.DriverDelivery]); return ok }},
+	{"Withdrawer", settlement.Withdraws},
 	{"AdminBackend", func(v any) bool { _, ok := v.(mq.AdminBackend); return ok }},
 	{"HealthReporter", func(v any) bool { _, ok := v.(mq.HealthReporter); return ok }},
 }
@@ -99,6 +100,12 @@ func (s *stubSource) Settler() mq.Settler { return s.settler }
 
 func (*stubSource) Close() error { return nil }
 
+// withdrawingSource is a Source whose requeue takes back others that wait in it,
+// as the one of a FIFO queue on SQS does.
+type withdrawingSource struct{ stubSource }
+
+func (*withdrawingSource) RequeueWithdraws() bool { return true }
+
 // batchSettlerOver is the value a driver's Source.Settler returns when the
 // driver settles through the kit's coalescing settler.
 func batchSettlerOver(t *testing.T, inner mq.Settler) any {
@@ -112,23 +119,23 @@ func batchSettlerOver(t *testing.T, inner mq.Settler) any {
 }
 
 // wrappedSource is the source the envelope's adapter hands the core.
-func wrappedSource(t *testing.T, inner mq.Settler) mq.Source {
+func wrappedSource(t *testing.T, src mq.Source) mq.Source {
 	t.Helper()
 	env, err := driverkit.NewEnvelope(driverkit.EnvelopeConfig{Mode: mq.MetadataPortableEnvelope})
 	if err != nil {
 		t.Fatalf("NewEnvelope: %v", err)
 	}
-	return env.WrapSource(&stubSource{settler: inner})
+	return env.WrapSource(src)
 }
 
 // reportingSource is wrappedSource built with a refusal report.
-func reportingSource(t *testing.T, inner mq.Settler) mq.Source {
+func reportingSource(t *testing.T, src mq.Source) mq.Source {
 	t.Helper()
 	env, err := driverkit.NewEnvelope(driverkit.EnvelopeConfig{Mode: mq.MetadataPortableEnvelope})
 	if err != nil {
 		t.Fatalf("NewEnvelope: %v", err)
 	}
-	return env.WrapSourceReporting(&stubSource{settler: inner}, func(mq.DeliveryInfo, error, bool) {})
+	return env.WrapSourceReporting(src, func(mq.DeliveryInfo, error, bool) {})
 }
 
 // settlementSurfaces are the ones the specification makes optional on a Settler.
@@ -163,22 +170,28 @@ var wrapperCases = []wrapperCase{
 	},
 	{
 		name:     "(*Envelope).WrapSource",
-		forwards: nil,
-		why: "its subject is a Source, which the specification gives no optional interface of " +
-			"its own, so the wrapped source must answer none of them. What a " +
-			"source adapter can still narrow is the settler it hands on, which " +
-			"is (*envelopeSource).Settler's row.",
-		rich: func(t *testing.T) any { return wrappedSource(t, &fullSettler{}) },
-		bare: func(t *testing.T) any { return wrappedSource(t, bareSettler{}) },
+		forwards: []string{"Withdrawer"},
+		why: "its subject is a Source, and what a requeue takes back is the one " +
+			"thing the core asks a source about beside the SPI. The specification " +
+			"gives a Source no optional interface of its own, so the wrapped one " +
+			"must answer none of the others. What a source adapter can still " +
+			"narrow is the settler it hands on, which is " +
+			"(*envelopeSource).Settler's row.",
+		rich: func(t *testing.T) any {
+			return wrappedSource(t, &withdrawingSource{stubSource{settler: &fullSettler{}}})
+		},
+		bare: func(t *testing.T) any { return wrappedSource(t, &stubSource{settler: bareSettler{}}) },
 	},
 	{
 		name:     "(*Envelope).WrapSourceReporting",
-		forwards: nil,
+		forwards: []string{"Withdrawer"},
 		why: "it is WrapSource with a report of what the wrapper refuses, which " +
 			"changes nothing about the surfaces: the same source adapter, the " +
 			"same settler passed through.",
-		rich: func(t *testing.T) any { return reportingSource(t, &fullSettler{}) },
-		bare: func(t *testing.T) any { return reportingSource(t, bareSettler{}) },
+		rich: func(t *testing.T) any {
+			return reportingSource(t, &withdrawingSource{stubSource{settler: &fullSettler{}}})
+		},
+		bare: func(t *testing.T) any { return reportingSource(t, &stubSource{settler: bareSettler{}}) },
 	},
 	{
 		name:     "(*envelopeSource).Settler",
@@ -188,8 +201,8 @@ var wrapperCases = []wrapperCase{
 			"wrapping it; the pass-through is what keeps the settlement " +
 			"surfaces, and it is checked here because a future adapter that " +
 			"wrapped would silently drop them.",
-		rich: func(t *testing.T) any { return wrappedSource(t, &fullSettler{}).Settler() },
-		bare: func(t *testing.T) any { return wrappedSource(t, bareSettler{}).Settler() },
+		rich: func(t *testing.T) any { return wrappedSource(t, &stubSource{settler: &fullSettler{}}).Settler() },
+		bare: func(t *testing.T) any { return wrappedSource(t, &stubSource{settler: bareSettler{}}).Settler() },
 	},
 }
 
