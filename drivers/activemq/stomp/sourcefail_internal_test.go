@@ -77,12 +77,12 @@ func TestAPumpReportsTheBrokersSentenceWhetherOrNotItIsStillTheLiveSubscription(
 		}
 		// `sub2` is the observable for the connection too, and deliberately so
 		// rather than asserting `conn == nil` -- which this fixture starts at
-		// nil, so that check could not fail. `dropConnection` clears `conn` and
+		// nil, so that check could not fail. `fail` clears `conn` and
 		// `sub2` together under one lock, so a surviving subscription is proof
 		// that the repair did not run.
 		if s.sub2 != live {
 			t.Errorf("a superseded pump retired the live subscription and, with it, the live connection: " +
-				"`dropConnection` clears both. Neither is the one that died")
+				"`fail` clears both. Neither is the one that died")
 		}
 	})
 

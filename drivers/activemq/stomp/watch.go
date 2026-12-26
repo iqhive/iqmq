@@ -81,8 +81,7 @@ type watchedConn struct {
 	// dropped a dead connection itself) re-entered the same Once and
 	// deadlocked the reader. Measured, as a goroutine leak in every test that
 	// killed a socket: `readLoop` parked in `watchedConn.Read` -> `notify` ->
-	// `socketDied` -> `dropConnection` -> `MustDisconnect` ->
-	// `watchedConn.Close`.
+	// `socketDied` -> `MustDisconnect` -> `watchedConn.Close`.
 	fired atomic.Bool
 	dead  func(error)
 

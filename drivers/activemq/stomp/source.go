@@ -662,7 +662,7 @@ func (s *Source) connection(ctx context.Context) (*gostomp.Conn, error) {
 	//	Ack of each reports a lost lease
 	//
 	// Every close the driver makes of a source's connection of its own accord
-	// forgets the connection first ([Source.dropConnection],
+	// forgets the connection first ([Source.connectionLost],
 	// [Source.replaceConnection], [Source.fail], [Source.unsubscribe] and
 	// Close), so the identity check in
 	// [Source.socketDied] leaves those alone, a requeue's drop among them,
@@ -813,19 +813,22 @@ func redialsSpent(last error) error {
 // re-dialled, and one that acted then would forget the connection that works.
 // The cause is dropped because the PUMP owns the fetch's terminal error --
 // see the bottom of this method.
+//
+// The check and the repair are one use of mu, as [Source.fail]'s are. The
+// notice used to let mu go after its check. The pump could then repair the same
+// death and the next fetch subscribe again, and the notice went on to
+// invalidate the tokens of the NEW subscription. The Ack of each reported a
+// lost lease and the broker never got one, so a consumer that held its whole
+// window received nothing more, with Run still running and the client Ready.
 func (s *Source) socketDied(conn *gostomp.Conn) {
 	s.mu.Lock()
-	live := s.conn == conn
-	s.mu.Unlock()
-	if !live {
+	defer s.mu.Unlock()
+	if s.conn != conn {
 		// The notice is about a connection this source has already replaced
 		// or given up, so there is nothing to invalidate and nothing to
-		// forget: acting on it would take away the one that works. With the
-		// notice delivered INLINE on go-stomp's reader goroutine this
-		// should be unreachable -- the reader sees the error before
-		// `processLoop`, so before the pump and before any fetch can
-		// re-dial -- and it is here because that ordering is the library's
-		// and not this driver's.
+		// forget: acting on it would take away the one that works. The pump
+		// can be here first: a broker's ERROR frame reaches it whether or not
+		// go-stomp's reader has met the socket's end behind that frame.
 		return
 	}
 	// The tokens go first and they go IMMEDIATELY: this is the earliest
@@ -876,13 +879,9 @@ func (s *Source) socketDied(conn *gostomp.Conn) {
 	// seen that channel close. Close used to wait for the socket alone, let
 	// the drains go, and leave that reader blocked for good: in 11 of 200
 	// runs with one dying connection, and 17 of 200 with two.
-	s.mu.Lock()
-	if s.conn == conn {
-		s.lost, s.replacing = true, false
-		s.conn, s.sub2 = nil, nil
-		s.dying = &dyingConn{conn: conn, done: s.pumpDone, prior: s.stillDying(s.dying)}
-	}
-	s.mu.Unlock()
+	s.lost, s.replacing = true, false
+	s.conn, s.sub2 = nil, nil
+	s.dying = &dyingConn{conn: conn, done: s.pumpDone, prior: s.stillDying(s.dying)}
 	// What this deliberately does NOT do is remember the cause or wake a
 	// parked fetch. The PUMP owns the fetch's terminal error, because the
 	// pump is what saw whatever the broker said before it hung up -- and a
@@ -941,18 +940,9 @@ func stopped(done <-chan struct{}) bool {
 	}
 }
 
-// loseConnection is [Source.dropConnection] for a connection that died, which
-// the next dial replaces as a RECONNECTION and the configuration may forbid.
-func (s *Source) loseConnection() {
-	s.mu.Lock()
-	s.lost, s.replacing = true, false
-	s.mu.Unlock()
-	s.dropConnection()
-}
-
-// replaceConnection is [Source.dropConnection] for a connection this source
-// lets go itself while it still works ([Source.retire], from a requeue's reset
-// or from [Source.ensureSubscribed] once the client's connection has moved).
+// replaceConnection drops a connection this source lets go itself while it
+// still works ([Source.retire], from a requeue's reset or from
+// [Source.ensureSubscribed] once the client's connection has moved).
 // The next dial is part of the same operation and not a reconnection, so it
 // goes back to the node this connection reached, and a failed one is not
 // counted against Config.ReconnectAttempts ([Source.connection]). It used to
@@ -980,18 +970,6 @@ func (s *Source) letGoLocked() *gostomp.Conn {
 	}
 	s.conn, s.sub2 = nil, nil
 	return conn
-}
-
-// dropConnection forgets this source's connection, so that the next
-// subscribe dials a new one.
-func (s *Source) dropConnection() {
-	s.mu.Lock()
-	conn := s.conn
-	s.conn, s.sub2 = nil, nil
-	s.mu.Unlock()
-	if conn != nil {
-		s.b.writerOf(conn).cut()
-	}
 }
 
 // subscribeOptions are the SUBSCRIBE frame's headers.
@@ -1815,8 +1793,11 @@ var errBufferReplaced = errors.New("iqmq/activemq/stomp: the buffer was replaced
 // A buffer that has been replaced by the time the question is answered belongs
 // to a subscription that has gone, and this fetch may have replaced it itself
 // to subscribe again. What it still holds and the error its pump recorded are
-// not this fetch's answer, so the fetch starts again. It cannot spin: every new
-// start takes another replacement.
+// not this fetch's answer, so the fetch starts again. Every new start takes
+// another replacement. The fetch can make that one itself, at the price of a
+// new connection each time, so it cannot spin, but nothing pauses it either:
+// with a broker that ends each connection as it is made, one fetch can dial
+// several times.
 func (s *Source) fetchOnce(ctx context.Context, dst []mq.DriverDelivery) (int, error) {
 	buf := s.buffer()
 	// A subscription whose connection died is re-established here rather
@@ -2342,15 +2323,36 @@ func (s *Source) Close() error {
 // connection died every delivery this source handed out is stale, and a
 // settlement carrying one must be refused rather than applied to whatever
 // takes its place.
+//
+// The BACKEND's connection died, which for a source means the client is being
+// repaired around it: its own connection goes too, so that the next fetch
+// re-establishes both and a settlement in flight is refused rather than
+// written to a subscription nothing will answer for.
+//
+// All of that is one use of mu, as in [Source.fail]. It used to be four, with
+// the buffer swapped last, after the socket's close. The client can dial again
+// before this returns and the next fetch subscribe again, and a close that took
+// its time then had the swap throw away what the NEW subscription had buffered.
+// Nothing was left to acknowledge those deliveries, so when they were the
+// broker's whole window the consumer received nothing more, with Run still
+// running and the client Ready.
 func (s *Source) connectionLost(cause error) {
+	s.mu.Lock()
 	s.table.InvalidateAll()
-	// The BACKEND's connection died, which for a source means the client is
-	// being repaired around it: its own connection goes too, so that the
-	// next fetch re-establishes both and a settlement in flight is refused
-	// rather than written to a subscription nothing will answer for.
-	s.loseConnection()
-	s.remember(cause)
-	s.swapBuffer()
+	s.lost, s.replacing = true, false
+	conn := s.conn
+	s.conn, s.sub2 = nil, nil
+	if cause != nil && s.lastErr == nil {
+		s.lastErr = cause
+	}
+	old := s.replaceBufferLocked()
+	s.mu.Unlock()
+	// The buffer goes first, because only its close wakes a waiting fetch or
+	// the pump [Source.Close] waits for, and the socket's can take seconds.
+	s.discardBuffer(old)
+	if conn != nil {
+		s.b.writerOf(conn).cut()
+	}
 }
 
 // reset is the requeue mechanism: unsubscribe, re-subscribe, and let the
