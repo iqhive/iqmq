@@ -22,8 +22,8 @@ import (
 // enough to be useful while developing, and it is the one that catches a facade
 // defect before a container run does.
 //
-// It is skipped in the ordinary test run: 155 scenarios per profile each open a
-// client, and `make ci` runs the package several times.
+// It is skipped in the ordinary test run: every scenario opens a client for each
+// profile, and `make ci` runs the package several times.
 func TestConformance(t *testing.T) {
 	if os.Getenv("IQMQ_NATSUNIFIED_CONFORMANCE") == "" {
 		t.Skip("set IQMQ_NATSUNIFIED_CONFORMANCE=1 to run the suite through the facade against embedded servers; the shipped evidence is conformance/suites/natsunified_test.go")

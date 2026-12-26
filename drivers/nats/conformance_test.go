@@ -19,7 +19,7 @@ import (
 // the specification asks what a driver does against the broker it ships against and not
 // against a library the test compiled in.
 //
-// It is skipped in the ordinary test run: 155 scenarios each open a client, and
+// It is skipped in the ordinary test run: every scenario opens a client, and
 // `make ci` runs the package several times.
 func TestConformance(t *testing.T) {
 	if os.Getenv("IQMQ_NATS_CONFORMANCE") == "" {

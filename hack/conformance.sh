@@ -55,7 +55,7 @@ run_one() { # mode suite
   local args=(-race -count=1 -run "$pattern" -timeout "$timeout" -v)
   [ -n "$tags" ] && args+=(-tags "$tags")
   echo "==> $m/$name: (cd $dir && go test ${args[*]} ./...)"
-  # The grep drops the per-subtest noise of 156 scenarios; pipefail keeps
+  # The grep drops the per-subtest noise of the scenarios; pipefail keeps
   # `go test`'s own status, which is the only thing that decides the run.
   #
   # And the log is kept, because `go test -run PAT` exits 0 and prints PASS
