@@ -144,7 +144,7 @@ func Facts() []Fact {
 		},
 		{
 			Driver: "activemq", Subject: "delays",
-			Claim:  "Scheduled delivery is broker-specific and section-specific, and each product ignores the other's spelling: over AMQP 1.0 Artemis reads the x-opt-delivery-delay message annotation and ActiveMQ Classic reads the AMQ_SCHEDULED_DELAY application property, while over STOMP both brokers read AMQ_SCHEDULED_DELAY as a frame header; Classic additionally needs schedulerSupport=\"true\", which the pinned image does not set. An FQQN (address::queue) is how a consumer names an existing queue on an Artemis address.",
+			Claim:  "Scheduled delivery is broker-specific and section-specific: over AMQP 1.0 Artemis reads the x-opt-delivery-delay message annotation, and ActiveMQ Classic reads that and its own AMQ_SCHEDULED_DELAY application property, while over STOMP both brokers read AMQ_SCHEDULED_DELAY as a frame header; Classic additionally needs schedulerSupport=\"true\", which the pinned image does not set. An FQQN (address::queue) is how a consumer names an existing queue on an Artemis address.",
 			Source: "apache/activemq-artemis:2.44.0-alpine and apache/activemq-classic:6.2.0, both directions; Artemis and ActiveMQ Classic scheduled-message documentation",
 		},
 

@@ -141,8 +141,8 @@ func (c Config) profileName() string {
 // Artemis a message annotation `x-opt-delivery-delay: 2000` delayed delivery
 // by 2.0 s (with a plain string key and with an `amqp.Symbol` key alike) and
 // `AMQ_SCHEDULED_DELAY` as an annotation delayed nothing; on Classic an
-// application property `AMQ_SCHEDULED_DELAY: 2000` delayed delivery by 2.2 s
-// and the annotation form delayed nothing.
+// application property `AMQ_SCHEDULED_DELAY: 2000` delayed delivery by 2.2 s.
+// Classic reads Artemis's annotation too, but its own form is the property.
 //
 // Both rules are the RELATIVE form, and the core restates a DeliverAt for
 // them: it goes out as the delay left until the instant, measured on

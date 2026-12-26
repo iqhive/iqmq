@@ -937,7 +937,7 @@ no promise about the order they return in.
 **A scheduled publication works on both brokers, through one header.**
 
 That is simpler than the AMQP 1.0 arm, where the same feature lives in a
-different **section** on each product and each ignores the other's spelling. It
+different **section** on each product and has a spelling of its own there. It
 is also one thing weaker: **STOMP has no absolute form**, so a caller's
 `PublishOptions.DeliverAt` becomes a **duration the driver resolved** against the
 injected clock, and a `DeliverAt` already in the past is published **at once**:

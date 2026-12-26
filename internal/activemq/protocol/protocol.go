@@ -17,9 +17,9 @@
 // the four combinations really do differ:
 //
 //   - the scheduled-delivery slot differs by broker AND by protocol. Over AMQP
-//     1.0 Artemis reads a MESSAGE ANNOTATION and Classic reads an APPLICATION
-//     PROPERTY, and each ignores the other's; over STOMP both read one frame
-//     header. [DelaySlot] is that fact.
+//     1.0 Artemis reads a MESSAGE ANNOTATION and Classic's own form is an
+//     APPLICATION PROPERTY; over STOMP both read one frame header.
+//     [DelaySlot] is that fact.
 //   - de-duplication exists on Artemis (`_AMQ_DUPL_ID`) and not on Classic.
 //   - a STOMP `selector` filters on Classic and is ignored on Artemis when the
 //     subscription is a fully qualified queue name.
@@ -289,8 +289,8 @@ const (
 	// Measured: `x-opt-delivery-delay` (whole milliseconds, int64) and
 	// `x-opt-delivery-time` (absolute epoch milliseconds) are both honoured
 	// on Artemis as annotations, with a plain `string` key and with an
-	// `amqp.Symbol` key alike. Measured on Classic: an annotation is IGNORED
-	// and the message is delivered immediately.
+	// `amqp.Symbol` key alike. Classic 6.2.0 reads the first as well once its
+	// scheduler is on, but its own form is DelayProperty.
 	DelayAnnotation
 	// DelayProperty is Classic's AMQP 1.0 APPLICATION-PROPERTY section.
 	//

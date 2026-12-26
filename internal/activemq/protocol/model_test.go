@@ -286,7 +286,7 @@ func modelDelay(t *testing.T, k Kind) {
 				}
 			}
 			if f.Slot != want {
-				t.Errorf("the delay slot is %v, want %v: measured, each broker IGNORES the other's slot and delivers the message immediately", f.Slot, want)
+				t.Errorf("the delay slot is %v, want %v, the broker's own form", f.Slot, want)
 			}
 			if got, _ := f.Slot.Keys(); got != wantKey {
 				t.Errorf("the delay key is %q, want %q", got, wantKey)

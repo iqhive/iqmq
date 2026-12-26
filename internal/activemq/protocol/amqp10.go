@@ -46,10 +46,11 @@ import (
 //   - the MESSAGE-ANNOTATIONS section carries — on ARTEMIS ONLY —
 //     `x-opt-delivery-delay` and `x-opt-delivery-time`.
 //
-// The last two are the same feature in two different sections, and each broker
-// IGNORES the other's: measured, an `AMQ_SCHEDULED_DELAY` annotation on
-// Artemis and an `x-opt-delivery-delay` annotation on Classic both delivered
-// immediately. [Fields.Slot] is what carries that decision to the driver.
+// The last two are the same feature in two different sections. Artemis ignores
+// Classic's: measured, an `AMQ_SCHEDULED_DELAY` annotation delivered
+// immediately. Classic 6.2.0 reads Artemis's annotation as well as its own
+// property once its scheduler is on, and neither while it is off.
+// [Fields.Slot] is what carries that decision to the driver.
 type amqp10 struct{}
 
 var _ Protocol = amqp10{}
@@ -369,5 +370,5 @@ func scheduleNote(b activemq.Broker) string {
 	if b == activemq.Artemis {
 		return "measured: the delay is the message ANNOTATION x-opt-delivery-delay in whole milliseconds, or x-opt-delivery-time as absolute epoch milliseconds; both work with a plain string key and with an amqp.Symbol key, and AMQ_SCHEDULED_DELAY sent as an annotation is ignored"
 	}
-	return "measured: the delay is the APPLICATION PROPERTY AMQ_SCHEDULED_DELAY in whole milliseconds, or AMQ_SCHEDULED_TIME as absolute epoch milliseconds; the x-opt-delivery-delay annotation form Artemis reads is ignored here and the message is delivered immediately"
+	return "measured: the delay is the APPLICATION PROPERTY AMQ_SCHEDULED_DELAY in whole milliseconds, or AMQ_SCHEDULED_TIME as absolute epoch milliseconds; the x-opt-delivery-delay annotation that Artemis reads works here as well, and neither works while the broker's scheduler is off"
 }
