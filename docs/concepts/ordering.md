@@ -183,7 +183,10 @@ delivered it, not from what the chain made of it.
 somewhere.
 
 `Delivery.Attempt` is **the broker's** delivery count, and it is `0` on a
-broker that does not keep one. A message the runner gave back under relaxed
+broker that does not keep one. Where a broker says every time that the delivery
+is the first, it stays `1`, with the same effect: Pulsar does that on Exclusive
+and Failover subscriptions, and RabbitMQ 4.0 to 4.2 on classic queues over
+AMQP 1.0. A message the runner gave back under relaxed
 ordering carries nothing else — so on such a broker the runner can never
 conclude that the attempts are exhausted, the failure policy is never reached,
 and the message is retried for as long as it keeps failing.

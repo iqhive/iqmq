@@ -60,7 +60,7 @@ documented scope, or you asked for it explicitly.
 ## The same message keeps arriving and never gets dead-lettered. Why?
 
 Almost certainly because your broker does not keep a delivery count, so
-`Delivery.Attempt` is `0`, and under the default `mq.OrderingRelaxed` the
+`Delivery.Attempt` is `0`, or `1` every time, and under the default `mq.OrderingRelaxed` the
 runner has no count to compare with `mq.WithMaxAttempts`. Use
 `mq.OrderingStrict` — which holds the message in the process and counts
 exactly — or a broker with a native count. The matrix says which have one.

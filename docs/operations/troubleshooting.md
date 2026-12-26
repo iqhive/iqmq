@@ -28,7 +28,7 @@ are not.
 
 | Symptom | Cause | What to do |
 |---|---|---|
-| the same message over and over, never dead-lettered | the broker keeps no delivery count, so `Delivery.Attempt` is 0 and under `mq.OrderingRelaxed` the runner can never call it exhausted | `mq.OrderingStrict`, which counts in-process, or a broker with a native count. See [ordering](../concepts/ordering.md#the-attempt-bound-can-be-unreachable). |
+| the same message over and over, never dead-lettered | the broker keeps no delivery count, so `Delivery.Attempt` is 0, or 1 every time, and under `mq.OrderingRelaxed` the runner can never call it exhausted | `mq.OrderingStrict`, which counts in-process, or a broker with a native count. See [ordering](../concepts/ordering.md#the-attempt-bound-can-be-unreachable). |
 | throughput collapses after one failure | `mq.OrderingStrict` at `mq.WithConcurrency(1)`: one worker parked for the whole backoff, up to the configured 30-second cap | raise the concurrency, or shorten `mq.ExponentialBackoff.Max` |
 | `mq.ErrLeaseLost` on settle | the lease expired and the broker redelivered while the handler ran | `mq.WithLeaseExtension`, `mq.WithLeaseDeadline`, or a faster handler. `ConsumerStats.Redelivered` counts it. |
 | `mq.ErrLeaseLost` for most messages, and the same ones again and again | they waited for a worker for longer than the lease, on a driver or a consumer that cannot extend it | a smaller `Prefetch`, or more concurrency. See [acks and leases](../concepts/acks-and-leases.md#the-wait-for-a-worker-counts-too). |
