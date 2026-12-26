@@ -39,15 +39,18 @@ drivers/amqp10/errors.go	out[i].Code, out[i].Retryable, out[i].Ambiguous = code,
 drivers/amqp10/settler.go	oe.Code, oe.Ambiguous, oe.Retryable = mq.CodeSettlementUnknown, true, false	drivers/amqp10
 # ---- drivers/gcppubsub ----
 drivers/gcppubsub/errors.go	Code:  mq.CodeUnavailable, Retryable: true, Ambiguous: true,	drivers/gcppubsub
+drivers/gcppubsub/sink.go	Ambiguous: true,	drivers/gcppubsub
 # ---- drivers/jetstream ----
 drivers/jetstream/errors.go	js.ErrAsyncPublishTimeout	drivers/jetstream
 drivers/jetstream/errors.go	js.ErrJetStreamPublisherClosed	drivers/jetstream
 drivers/jetstream/sink.go	oe.Ambiguous = true	drivers/jetstream
 # ---- drivers/kafka (franz-go); its cross-driver pin lives in kafkago ----
 drivers/kafka/errors.go	kerr.NotEnoughReplicasAfterAppend	drivers/kafka,drivers/kafka/kafkago
-drivers/kafka/errors.go	kerr.RequestTimedOut	drivers/kafka,drivers/kafka/kafkago
+drivers/kafka/errors.go	{Match: driverkit.MatchIs(kerr.RequestTimedOut), Code: mq.CodeSettlementUnknown	drivers/kafka,drivers/kafka/kafkago
 drivers/kafka/errors.go	{Match: driverkit.MatchIs(kgo.ErrRecordTimeout	drivers/kafka,drivers/kafka/kafkago
 drivers/kafka/errors.go	kerr.OutOfOrderSequenceNumber	drivers/kafka,drivers/kafka/kafkago
+drivers/kafka/errors.go	{Match: driverkit.MatchContains("topic purged while buffered")	drivers/kafka,drivers/kafka/kafkago
+drivers/kafka/errors.go	{Match: driverkit.MatchIs(errOlderOffset), Code: mq.CodeSettlementUnknown	drivers/kafka,drivers/kafka/kafkago
 drivers/kafka/sink.go	Ambiguous: true,	drivers/kafka,drivers/kafka/kafkago
 drivers/kafka/sink.go	oe.Ambiguous = true	drivers/kafka,drivers/kafka/kafkago
 drivers/kafka/settler.go	oe.Code, oe.Ambiguous = mq.CodeSettlementUnknown, true	drivers/kafka,drivers/kafka/kafkago
@@ -89,6 +92,7 @@ drivers/sqs/errors.go	oe.Ambiguous = true	drivers/sqs
 drivers/sqs/errors.go	Code:      mq.CodeCorruptMessage,	drivers/sqs
 # ---- x/kafkatx, x/pulsartx ----
 x/kafkatx/kafkatx.go	Ambiguous: ambiguous,	x/kafkatx
+x/kafkatx/kafkatx.go	Ambiguous: mq.IsAmbiguous(failure),	x/kafkatx
 x/pulsartx/pulsartx.go	Ambiguous: ambiguous,	x/pulsartx
 # ---- excluded: not per-rule constructions ----
 # driverkit's generic mapper builds an *OpError from whatever Rule matched, so

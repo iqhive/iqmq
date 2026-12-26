@@ -17,12 +17,15 @@ PINNED	drivers/amqp10/errors.go	{Match: matchOutcome(OutcomeReceived)
 UNPINNED	drivers/amqp10/settler.go	oe.Code, oe.Ambiguous, oe.Retryable = mq.CodeSettlementUnknown, true, false
 UNPINNED	drivers/amqp10/sink.go	oe.Ambiguous = true
 PINNED	drivers/gcppubsub/errors.go	Code:  mq.CodeUnavailable, Retryable: true, Ambiguous: true,
+UNPINNED	drivers/gcppubsub/sink.go	Ambiguous: true,
 UNPINNED	drivers/jetstream/errors.go	js.ErrAsyncPublishTimeout
 UNPINNED	drivers/jetstream/errors.go	js.ErrJetStreamPublisherClosed
 PINNED	drivers/jetstream/sink.go	oe.Ambiguous = true
 UNPINNED	drivers/kafka/errors.go	kerr.NotEnoughReplicasAfterAppend
 UNPINNED	drivers/kafka/errors.go	kerr.OutOfOrderSequenceNumber
-UNPINNED	drivers/kafka/errors.go	kerr.RequestTimedOut
+UNPINNED	drivers/kafka/errors.go	{Match: driverkit.MatchContains("topic purged while buffered")
+UNPINNED	drivers/kafka/errors.go	{Match: driverkit.MatchIs(errOlderOffset), Code: mq.CodeSettlementUnknown
+UNPINNED	drivers/kafka/errors.go	{Match: driverkit.MatchIs(kerr.RequestTimedOut), Code: mq.CodeSettlementUnknown
 UNPINNED	drivers/kafka/errors.go	{Match: driverkit.MatchIs(kgo.ErrRecordTimeout
 PINNED	drivers/kafka/kafkago/errors.go	kgo.NotEnoughReplicasAfterAppend
 PINNED	drivers/kafka/kafkago/errors.go	kgo.OutOfOrderSequenceNumber
@@ -59,4 +62,5 @@ UNPINNED	publisher.go	Code:      CodeSettlementUnknown,
 UNPINNED	publisher.go	Code: CodeAmbiguous, Ambiguous: true, Err: unattributedCause{err},
 UNPINNED	reqreply/reqreply.go	Code: mq.CodeClosed, Ambiguous: true, Err: errClosedUnanswered
 UNPINNED	x/kafkatx/kafkatx.go	Ambiguous: ambiguous,
+PINNED	x/kafkatx/kafkatx.go	Ambiguous: mq.IsAmbiguous(failure),
 PINNED	x/pulsartx/pulsartx.go	Ambiguous: ambiguous,
