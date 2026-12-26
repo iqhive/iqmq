@@ -309,11 +309,13 @@ func (g *laneGuard) begin(it *runItem) bool {
 }
 
 // needs is how much of its lease, granted for by, a delivery has to have left
-// as its handler starts: as much as a worker was busy for with one lately, and
-// an eighth of the lease more. Seven eighths are enough for any, because what
-// has not waited has no more.
+// as its handler starts: as much as a worker was busy for with one lately and a
+// quarter of the lease more, or the whole lease.
+//
+// Some drivers settle nothing any more shortly before a lease ends. JetStream's
+// does not in the last fifth of a short one, nor NSQ's in the last two seconds.
 func (g *laneGuard) needs(now int64, by time.Duration) time.Duration {
-	return min(g.took.longest(now), by*3/4) + by/8
+	return min(g.took.longest(now)+by/4, by)
 }
 
 // extendNow has the driver extend the lease of the delivery in slot it, which

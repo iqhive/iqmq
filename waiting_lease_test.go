@@ -125,6 +125,7 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 		{name: "one worker", workers: 1, takes: heldLease / 20},
 		{name: "eight workers", workers: 8, takes: heldLease / 4},
 		{name: "handlers that need most of the lease", workers: 1, takes: heldLease * 8 / 10},
+		{name: "handlers that need nearly all of it", workers: 1, takes: heldLease * 19 / 20},
 		{name: "one message in twenty fails once", workers: 1, takes: heldLease / 20, fails: 20},
 		{name: "SettlementManual", workers: 1, takes: heldLease / 20, opts: []mq.RunOption{mq.WithSettlement(mq.SettlementManual)}},
 		{name: "WithLeaseDeadline", workers: 1, takes: heldLease * 3 / 10, opts: []mq.RunOption{mq.WithLeaseDeadline()}},
@@ -141,7 +142,7 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 				sent := keyless(messages)
 				r.publish(sent...)
 				failed := map[string]bool{}
-				calls := 0
+				calls, late := 0, 0
 				a.run(func(ctx context.Context, d *mq.Delivery) error {
 					r.mu.Lock()
 					calls++
@@ -155,6 +156,12 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 					case <-time.After(tc.takes):
 					case <-ctx.Done():
 						return ctx.Err()
+					}
+					// JetStream's driver settles nothing in the last fifth of a short lease.
+					if left := time.Until(d.Info().LeaseExpires); !d.LeaseKept() && left < min(heldLease/5, heldLease-tc.takes) {
+						r.mu.Lock()
+						late++
+						r.mu.Unlock()
 					}
 					switch {
 					case fails:
@@ -177,6 +184,9 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 				r.wantEachOnce(sent)
 				if want := messages + len(failed); calls != want {
 					t.Errorf("%d handler calls, want %d", calls, want)
+				}
+				if late > 0 {
+					t.Errorf("%d handler calls ended with too little of the lease left to settle, want none", late)
 				}
 				a.wantCalm()
 			})

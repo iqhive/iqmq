@@ -16,13 +16,13 @@ import (
 )
 
 // slowTopic opens a client over an nsqd that keeps the time of the test's bubble,
-// and returns what opens a consumer of one channel and what publishes to its
-// topic.
-func slowTopic(t *testing.T) (consumer func(prefetch int) *mq.ConsumerHandle, publish func(body string)) {
+// and returns what opens a consumer of one channel, whose message timeout is that
+// long, and what publishes to its topic.
+func slowTopic(t *testing.T, timeout time.Duration) (consumer func(prefetch int) *mq.ConsumerHandle, publish func(body string)) {
 	t.Helper()
 	server := nsqfake.New()
 	cl, err := nq.OpenWithClient(t.Context(), server.Producer(), driverkit.ClientOwned, nq.Config{
-		Addrs: []string{"nsqfake:4150"}, Clock: server,
+		Addrs: []string{"nsqfake:4150"}, Clock: server, AckDeadline: timeout,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -61,21 +61,25 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
 	}
 	for _, tc := range []struct {
-		name  string
-		fails int
+		name    string
+		timeout time.Duration
+		takes   time.Duration
+		fails   int
 	}{
-		{name: "every message succeeds"},
-		{name: "one message in twenty fails once", fails: 20},
+		{name: "every message succeeds", timeout: nq.DefaultAckDeadline, takes: time.Second},
+		{name: "one message in twenty fails once", timeout: nq.DefaultAckDeadline, takes: time.Second, fails: 20},
+		// The driver sends no FIN in the last two of the ten seconds.
+		{name: "a short message timeout", timeout: 10 * time.Second, takes: 3 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				consumer, publish := slowTopic(t)
+				consumer, publish := slowTopic(t, tc.timeout)
 				c := consumer(0)
 				const messages = 500
 				for i := range messages {
 					publish(fmt.Sprintf("m%03d", i))
 				}
-				slowRun(t, c, messages, time.Second, tc.fails)
+				slowRun(t, c, messages, tc.takes, tc.fails)
 			})
 		})
 	}
@@ -91,7 +95,7 @@ func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
 		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
-		consumer, publish := slowTopic(t)
+		consumer, publish := slowTopic(t, nq.DefaultAckDeadline)
 		hungRun(t, consumer, nq.DefaultAckDeadline, 20, publish)
 	})
 }

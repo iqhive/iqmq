@@ -389,12 +389,12 @@ func WithLeaseDeadline() RunOption {
 // Without it, on a driver that can extend a lease, a run still keeps the leases
 // of the deliveries that wait for a worker, because each waits for the handlers
 // of the ones ahead of it. It leaves a lease alone from the start of the handler,
-// which has what is left of it: normally at least a quarter, and as much as the
-// handlers before it took. So a delivery whose handler hangs goes to another
-// consumer after one lease, and so do the ones stuck behind it, once they have
-// waited for a lease longer than any other had to lately. With this option the
-// runner keeps all of them until the handler returns, or until the run has been
-// stopped and its drain timeout has passed.
+// which has what is left of it: normally a quarter of a lease more than the
+// handlers before it took, or all of it. So a delivery whose handler hangs goes
+// to another consumer after one lease, and so do the ones stuck behind it, once
+// they have waited for a lease longer than any other had to lately. With this
+// option the runner keeps all of them until the handler returns, or until the run
+// has been stopped and its drain timeout has passed.
 //
 // Run under OrderingStrict or OrderingStopOnFailure keeps every lease as this
 // option does (OrderingStrict), with a lead of a quarter of the lease, and this
