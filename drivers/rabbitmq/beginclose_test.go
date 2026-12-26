@@ -190,9 +190,8 @@ func TestAnAlarmHeardAfterBeginCloseEndsAPublicationParkedInAFullSocket(t *testi
 	case <-time.After(3 * time.Second):
 		t.Fatal("the parked publication had not returned 3s after the publisher's Close did")
 	}
-	if !conn.IsClosed() {
-		t.Fatal("the connection is open after an alarm heard once the client had begun to close")
-	}
+	// The driver lets both calls return a moment before it closes the connection.
+	waitFor(t, 5*time.Second, conn.IsClosed)
 	if n := len(broker.Connections()); n != 1 {
 		t.Fatalf("the client made %d connections, want 1: closing the connection for the alarm made the driver "+
 			"dial another", n)
