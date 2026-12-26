@@ -56,10 +56,9 @@ history.
 
 | Signal | Means |
 |---|---|
-| the new `Open` returns an error whose `mq.CodeOf` is `mq.CodeUnauthorized` or `mq.CodeForbidden` | the new credential is wrong, or has not propagated. Nothing was swapped. |
-| `mq.CodeOf(err)` on the new `Open` is `mq.CodeUnauthorized` or `mq.CodeForbidden` | the new credential is wrong, or has not propagated. Nothing was swapped. || the old client's `Health()` goes `mq.HealthDegraded` **during** the drain | the old credential was revoked before the drain finished. Shorten the overlap next time, or lengthen the drain. |
-| the new `Open` fails with `mq.CodeUnauthorized` or `mq.CodeForbidden` | the new credential is wrong, or has not propagated. Nothing was swapped. |
-| the old client's `Health()` goes `mq.HealthDegraded` **during** the drain | the old credential was revoked before the drain finished. Shorten the overlap next time, or lengthen the drain. || `ConsumerStats.SettleFailures` rising on the old client | it is failing to settle what it already holds. Those messages will be redelivered to the new client — a duplicate, not a loss. |
+| `mq.CodeOf(err)` on the new `Open` is `mq.CodeUnauthorized` or `mq.CodeForbidden` | the new credential is wrong, or has not propagated. Nothing was swapped. |
+| the old client's `Health()` goes `mq.HealthDegraded` **during** the drain | the old credential was revoked before the drain finished. Next time keep it valid for longer, or give the drain a shorter bound. |
+| `ConsumerStats.SettleFailures` rises on the old client | it is failing to settle what it already holds. Those messages are redelivered to the new client: duplicates, and none lost. |
 | `Shutdown` returns non-nil | the drain hit its deadline and handlers were cancelled. Whatever they were doing is unfinished and unsettled, so it comes back. An error that says `the close has not finished` can also mean that only the driver's own close is left, which goes on in the background. |
 
 ## The gap
