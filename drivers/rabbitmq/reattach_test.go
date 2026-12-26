@@ -256,8 +256,8 @@ func TestCriticalAPublisherReplacedByARetriedDialResolvesWhatItHeld(t *testing.T
 
 // TestCriticalAConsumerReplacedByARetriedDialWakesItsParkedNack pins the
 // consumer's side of the same replacement: a channel a failed attempt left
-// behind is retired the way a lost one is -- `claimLost` then `discard` --
-// and not merely overwritten.
+// behind is retired the way a lost one is -- by `claimLost` -- and not merely
+// overwritten.
 //
 // The one thing only the retirement does is wake a delayed nack that is
 // parked on the old channel waiting for its re-publication's confirm. The old

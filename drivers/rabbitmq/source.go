@@ -1639,7 +1639,6 @@ func (s *source) onCancel(gen uint32, tag string) (ch client.Channel, ours, agai
 		if !s.claimLost(gen, nil) {
 			return nil, true, false
 		}
-		s.discard()
 		return ch, true, true
 	}
 	s.cancelled.Store(true)
@@ -1903,7 +1902,6 @@ func (s *source) onChannelLost(gen uint32, cause error) {
 		}
 		return
 	}
-	s.discard()
 	s.forgetDelayExchange(cause)
 	if s.isClosed() || s.b.closing() {
 		return
@@ -2017,7 +2015,6 @@ func (s *source) restoreDelayExchange(ctx context.Context, cn client.Conn) {
 // never sees a delivery it cannot settle.
 func (s *source) invalidate() {
 	s.claimLost(0, nil)
-	s.discard()
 }
 
 // claimLost marks the current channel gone and reports whether THIS caller
@@ -2030,6 +2027,16 @@ func (s *source) invalidate() {
 // before now is stale from this moment rather than from whenever the
 // replacement channel opens -- a window in which a settlement would otherwise
 // be sent to a channel the broker has already closed.
+//
+// The tokens are invalidated and the ring is drained under that lock as well,
+// so that no attach comes in between. Both used to follow it. A pump that
+// stood still there while the dial loop attached the source again then threw
+// away what the new channel had delivered. Those messages stayed
+// unacknowledged on it, and when they were the whole prefetch the consumer
+// received nothing more
+// (TestALostChannelIsClearedAwayBeforeTheSourceHasAnother). Nothing takes `mu`
+// while it holds the token table's lock or the ring's, so the order cannot
+// deadlock.
 //
 // A gen of zero means "whatever is current", which is what the backend's
 // supervision loop asks for: it knows the connection has gone and does not
@@ -2044,10 +2051,10 @@ func (s *source) claimLost(gen uint32, cause error) bool {
 		return false
 	}
 	if s.pumpCancel != nil {
-		// The pump's context is cancelled BEFORE the drain in `discard`,
-		// which is the order that closes the window on [source.pumpCancel]:
-		// a push that has already completed is removed by the drain, and one
-		// that is still blocked returns rather than inserting.
+		// The pump's context is cancelled BEFORE the drain below, which is
+		// the order that closes the window on [source.pumpCancel]: a push that
+		// has already completed is removed by the drain, and one that is still
+		// blocked returns rather than inserting.
 		s.pumpCancel()
 		s.pumpCancel = nil
 	}
@@ -2063,6 +2070,8 @@ func (s *source) claimLost(gen uint32, cause error) bool {
 	// had no channel to lose.
 	s.stranded.Store(s.started)
 	s.gen++
+	s.tokens.InvalidateAll()
+	s.adapter.Drain(nil)
 	s.mu.Unlock()
 	for _, w := range woken {
 		select {
@@ -2071,16 +2080,6 @@ func (s *source) claimLost(gen uint32, cause error) bool {
 		}
 	}
 	return true
-}
-
-// discard invalidates the tokens and throws away what the ring was holding.
-//
-// It is separate from [source.claimLost] because it must run OUTSIDE the
-// source's lock: the drain hands each delivery to a callback, and the token
-// table takes a lock of its own.
-func (s *source) discard() {
-	s.tokens.InvalidateAll()
-	s.adapter.Drain(nil)
 }
 
 // Fetch blocks until at least one delivery is available, ctx is done or the
@@ -2127,11 +2126,11 @@ func (s *source) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error
 // `admit` reads the generation, then claims a token, decodes the delivery,
 // unwraps its envelope and only then pushes into the ring, and the channel can
 // be replaced anywhere in between. `source.claimLost` cannot stop a push that
-// is already past the check: it cancels the pump and `source.discard` drains
-// the ring, and the insert lands in the drained ring afterwards. That is this
-// repository's recurring defect class -- a record placed where a drain has
-// already walked -- and the established answer is to re-read the flags after
-// the placement. Reading them HERE reads them after every placement at once.
+// is already past the check: it cancels the pump and drains the ring, and the
+// insert lands in the drained ring afterwards. That is this repository's
+// recurring defect class -- a record placed where a drain has already walked --
+// and the established answer is to re-read the flags after the placement.
+// Reading them HERE reads them after every placement at once.
 //
 // `driverkit.PushAdapter.Push` now refuses an insert once its context is
 // cancelled, which is the same guard one layer down and does NOT make this one

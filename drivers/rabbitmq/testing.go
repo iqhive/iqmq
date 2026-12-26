@@ -699,14 +699,13 @@ var errTableFullForTest = errcode.New(errcode.InvalidArgument,
 // replacement leaves behind, which no test can otherwise reach without
 // winning a race.
 //
-// The order is the one `source.claimLost` and `source.discard` run in and the
-// one a late admission lands between. The delivery is admitted under the
-// generation that IS current, so `source.admit`'s own staleness check passes,
-// and the channel is then replaced without the ring being drained again --
-// which is what the pump's own push does when it completes after
-// `source.discard` has walked the ring. The ring is then holding a delivery
-// from a channel the broker has already taken everything back on, and whether
-// that delivery can reach a caller is.
+// The delivery is admitted under the generation that IS current, so
+// `source.admit`'s own staleness check passes, and is taken out of the ring
+// again. It goes back in once the channel has been given up -- which is what
+// the pump's own push does when it completes after `source.claimLost` has
+// drained the ring. The ring is then holding a delivery from a channel the
+// broker has already taken everything back on, and the test asks whether that
+// delivery can reach a caller.
 func LateAdmissionForTest(b *Backend, body string) error {
 	_, srcs := b.children()
 	if len(srcs) != 1 {
@@ -724,8 +723,12 @@ func LateAdmissionForTest(b *Backend, body string) error {
 	if err := s.admit(s.b.ctx, gen, s.newStore(cn), nil, d); err != nil {
 		return err
 	}
+	late := make([]mq.DriverDelivery, 1)
+	if _, err := s.adapter.Fetch(s.b.ctx, late); err != nil {
+		return err
+	}
 	s.claimLost(0, nil)
-	return nil
+	return s.adapter.Push(s.b.ctx, late[0])
 }
 
 // SharedSlotForTest is the check: it makes the replacement
