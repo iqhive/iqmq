@@ -281,6 +281,12 @@ func (g *laneGuard) begin(it *runItem) bool {
 	if state == leaseRefused && until <= now {
 		state = leaseEnds // too late to ask again
 	}
+	if held := w.held(now); held-w.by > g.waited.longest(now) && now < g.lookAt {
+		// The guard had given this one up as stuck, and the others with it. They are
+		// not, if this one could wait as long. Their leases may end before the next
+		// look, and there is none once a look has found all of them stuck.
+		g.arm(now)
+	}
 	g.waited.note(now, w.held(now), w.by)
 	need, refused := g.needs(now, w.by), g.refused != 0
 	short := func() bool { return time.Duration(until-now) < need }

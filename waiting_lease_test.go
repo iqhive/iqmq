@@ -288,6 +288,59 @@ func TestABatchLongerThanTheLeaseCostsNoOtherItsOwn(t *testing.T) {
 	})
 }
 
+// TestACallLongerThanTheLeaseCostsNoOtherItsOwn: what waits behind a call of one and a
+// half leases counts as stuck for the last part of it, and the guard extends none of
+// those leases then. It has to begin again as the call returns. It did so only once the
+// run fetched something, or an eighth of a lease later, and by then the leases of all that
+// waited had run out, up to a whole prefetch.
+func TestACallLongerThanTheLeaseCostsNoOtherItsOwn(t *testing.T) {
+	const messages, calls = 100, 10
+	for _, how := range []struct {
+		name string
+		run  func(*leaseRun, mq.HandlerFunc, ...mq.RunOption)
+	}{{"Run", (*leaseRun).run}, {"RunBatch", (*leaseRun).runEach}} {
+		for _, tc := range []struct {
+			name string
+			// limit is the broker's, which the driver does not tell. With 1 the
+			// message of a long call does not come again.
+			limit uint32
+			// long is how many of the calls take that long.
+			long int
+		}{
+			{name: "the first call, and its message comes again", long: 1},
+			{name: "the first call, and it does not", limit: 1, long: 1},
+			{name: "every call, and their messages come again", long: calls},
+			{name: "every call, and they do not", limit: 1, long: calls},
+		} {
+			t.Run(how.name+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					b := &queueBroker{lease: heldLease, extend: extendsEvery, limit: tc.limit}
+					r := newQueueRig(t, b)
+					defer r.close()
+					r.publish(inRows(messages, 1)...)
+					a := r.consumer("A", 0)
+					var long []string
+					how.run(a, func(_ context.Context, d *mq.Delivery) error {
+						if len(long) < tc.long {
+							long = append(long, string(d.Body))
+							time.Sleep(heldLease * 3 / 2)
+						} else {
+							time.Sleep(heldLease / 20)
+						}
+						return nil
+					})
+					time.Sleep(calls * heldLease * 3 / 2)
+					got := b.ranOut()
+					a.end()
+					if !slices.Equal(got, long) {
+						t.Errorf("the leases of %d messages ran out, %.60q, want those of the %d under a long call alone", len(got), fmt.Sprint(got), len(long))
+					}
+				})
+			})
+		}
+	}
+}
+
 // TestABatchExtendsItsLeasesSideBySide: a batch that has waited has the lease of
 // each of its messages extended before its handler starts. One after another,
 // that would take longer than there is left of them.
