@@ -227,9 +227,11 @@ once more. The driver takes that credit back first, which adds a round trip to a
 header counts redeliveries, so Attempt is 1 on a first delivery. That is a
 **protocol field of the header section** rather than RabbitMQ's
 `x-delivery-count` header extension, which means the count needs no queue
-argument and no header a publisher must be careful not to overwrite. Whether a
-**classic** queue's redeliveries reach it is not verified here; the capability
-note says so and the claim withdraws on one.
+argument and no header a publisher must be careful not to overwrite. On a
+**classic** queue RabbitMQ 4.3 counts redeliveries too, but 4.0 to 4.2 leave the
+field at 0 (measured on 4.0.9, 4.2.9 and 4.3.5), so Attempt stays 1 there and
+`mq.WithMaxAttempts` above 1 is never reached under `mq.OrderingRelaxed`. The
+capability note promises no count on a classic queue.
 
 ## Ack / nack / extend mapping
 
