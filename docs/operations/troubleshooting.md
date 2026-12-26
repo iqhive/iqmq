@@ -10,9 +10,8 @@ are not.
 |---|---|
 | `mq.ErrUnsupported` from `client.Publisher` or `client.Consumer` | a `Requirement` the driver does not meet, or a config field it cannot honour. The message names the feature. |
 | an error whose `mq.CodeOf` is `mq.CodeInvalidConfig` | a field combination the driver rejects — `ConfirmDurable` on NATS Core or the memory engine, two subscriptions on `drivers/sqs`, a `Start` position needing a capability the driver lacks |
-| `mq.CodeOf(err) == mq.CodeInvalidConfig` | a field combination the driver rejects — `ConfirmDurable` on NATS Core or the memory engine, two subscriptions on `drivers/sqs`, a `Start` position needing a capability the driver lacks || `mq.ErrDriverNotRegistered` from `dsn.Open` | the driver's module is imported but its `Register` was never called on the registry you passed. Drivers do not use a global registry. |
-| `mq.CodeInvalidConfig` | a field combination the driver rejects — `ConfirmDurable` on NATS Core or the memory engine, two subscriptions on `drivers/sqs`, a `Start` position needing a capability the driver lacks |
-| `mq.ErrDriverNotRegistered` from `dsn.Open` | the driver's module is imported but its `Register` was never called on the registry you passed. Drivers do not use a global registry. || a DSN that is refused with a list of what is required | the DSN refusal names what a valid DSN needs rather than asserting what yours lacks; read it as a schema |
+| `mq.ErrDriverNotRegistered` from `dsn.Open` | the driver's module is imported but its `Register` was never called on the registry you passed. Drivers do not use a global registry. |
+| a DSN that is refused with a list of what is required | the DSN refusal names what a valid DSN needs rather than asserting what yours lacks; read it as a schema |
 
 ## Publishing
 
@@ -38,6 +37,7 @@ are not.
 | the runner stopped and returned a `*mq.PoisonError` | attempts exhausted with `mq.FailureHalt` (the default with no dead-letter destination), or a `mq.Halt(err)` from the handler | configure a dead-letter destination, or handle the class of failure |
 | `ConsumerStats.DeadLetterFailures` rising | dead-letter publications the runner could not confirm. The originals were requeued, not lost. | the dead-letter destination is broken; the messages are alive and will be retried |
 | a Java consumer throws `MissingSchemaException` on an Avro body that iqmq published | the schema has a logical type, and `codec/avro` by default writes a fingerprint that Java does not compute | set `SpecFingerprint` in the publisher's `avro.Config`, after reading [what it changes](../faq.md#why-does-java-refuse-the-avro-bodies-i-publish) |
+| a consumer ends with `mq.CodeResourceExhausted`, and the error says that messages hold its whole window or `MaxAckPending` | the consumer can neither decode nor settle those messages, so the broker sends it nothing else. None of them is lost, and `Client.Health()` is `mq.HealthDegraded` | the error names the remedy, and [JetStream](../drivers/jetstream.md#dead-letter-queue) and [STOMP](../drivers/activemq-stomp.md#messages-the-consumer-cannot-decode) have the steps. Opening the consumer again without them ends the same way |
 | nothing is consumed and no error | the subscription started at `mq.StartLatest` and nothing has been published since; or a position already existed and a `Start` change did nothing | `mq.StartEarliest` needs `FeatureReplay`; a restart resumes rather than re-reads |
 | a goroutine leak after `Close` | on some drivers a client library's own goroutine outlives the close by up to one of its timeouts | the driver pages record the ones that are known, with the upstream cause |
 
