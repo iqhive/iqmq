@@ -797,9 +797,10 @@ type runItem struct {
 	// (requeueAfter) and read as the worker leaves the slot (leave).
 	parkFor time.Duration
 	// group is the deliveries a RunBatch dispatch handed to one worker
-	// together, and ds is the same set as the slice the BatchHandler is
-	// given. Both belong to the group's LEADER — the first item of the
-	// group, which is what the lane pool carries — and both are grown by
+	// together, and belongs to the group's LEADER — the first item of the
+	// group, which is what the lane pool carries — until the worker comes to
+	// it (handleGroup). ds is the batch that the slot is the first item of, as
+	// the slice the BatchHandler is given. Both are grown by
 	// append rather than preallocated, because preallocating a fetch buffer
 	// per admission slot is megabytes for a runner that may never batch.
 	group []*runItem
@@ -1159,7 +1160,7 @@ func (r *runner) loop() error {
 		}
 		var serr error
 		if r.bh != nil {
-			serr = r.dispatchGroups(got)
+			serr = r.dispatchGroups(got, got < n)
 		} else {
 			serr = r.dispatch(got)
 		}
@@ -1287,13 +1288,18 @@ func (r *runner) recycle(it *runItem) {
 	if it == nil {
 		return
 	}
+	it.clear()
+	for !r.free.put(it) {
+		r.endLease(it)
+	}
+}
+
+// clear empties a slot for its next delivery.
+func (it *runItem) clear() {
 	it.d = Delivery{}
 	it.received = Message{}
 	it.attempts = 0
 	it.parkFor = 0
-	for !r.free.put(it) {
-		r.endLease(it)
-	}
 }
 
 // handle runs one delivery on a worker goroutine: the handler, then the

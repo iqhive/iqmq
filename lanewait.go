@@ -4,6 +4,8 @@ import (
 	"math"
 	"sync/atomic"
 	"time"
+
+	"github.com/iqhive/iqmq/internal/dispatch"
 )
 
 // This file is the lane guard of a run that keeps only the leases of what
@@ -272,11 +274,13 @@ func (g *laneGuard) begin(it *runItem) bool {
 	}
 	w := &it.watch
 	w.turn.Store(turnOver)
+	granted := w.until
 	until, state := g.leases.release(&it.lease)
 	if until == 0 {
-		until = w.until
+		until = granted
 	}
 	g.mu.Lock()
+	w.until = until
 	now := g.now()
 	if state == leaseRefused && until <= now {
 		state = leaseEnds // too late to ask again
@@ -302,7 +306,7 @@ func (g *laneGuard) begin(it *runItem) bool {
 	if !refused && (state == leaseLost || state == leaseEnds && short()) {
 		return false
 	}
-	if until != w.until {
+	if until != granted {
 		w.h.relet(w.moved(until))
 	}
 	return true
@@ -336,6 +340,7 @@ func (g *laneGuard) extendNow(it *runItem, until int64) (_ int64, state int32, r
 	until, state = g.leases.release(t)
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	w.until = until
 	switch {
 	case err == nil:
 		g.refused = 0
@@ -343,6 +348,198 @@ func (g *laneGuard) extendNow(it *runItem, until int64) (_ int64, state int32, r
 		g.refused = max(g.now(), 1)
 	}
 	return until, state, g.refused != 0
+}
+
+// batchEnded notes how long the batch in items took, once its handler has returned
+// and the run has settled it. cut reports that the handler failed after its context
+// had ended.
+//
+// A batch that takes longer than its leases may lose all of its messages, because
+// they are settled together at its end. They came again as the same batch, which
+// lost them in the same way, for ever. So the next batches get as many messages as
+// the handler gets through in three quarters of a lease, going by this one. They get
+// half as many when it was cut at the end of the lease (WithLeaseDeadline), because
+// nobody knows how long it would have taken.
+//
+// Each full batch that fits into its leases may raise the number again (larger), up to
+// what the largest fetch has brought. There is no limit any more once the driver has
+// settled a batch that took longer than the lease.
+//
+// A batch of one, which cannot be made any smaller, costs no reading of the
+// clock.
+func (g *laneGuard) batchEnded(items []*runItem, cut bool) {
+	w, n := &items[0].watch, len(items)
+	if w.h == nil || g.whole || n == 1 && g.most.Load() == 0 {
+		return
+	}
+	now := g.now()
+	took, aim := time.Duration(now-w.began), w.by*3/4
+	late, kept := false, false
+	if took > aim {
+		late, kept = g.unsettled(items, now)
+		late = late || cut
+	} else if g.most.Load() == 0 {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	most := int(g.most.Load())
+	switch {
+	case late:
+		if cut {
+			aim /= 2
+		}
+		g.each.note(now, took/time.Duration(n), w.by)
+		if n > g.fit {
+			g.late = now
+		}
+		most = max(1, int(float64(n)*float64(aim)/float64(took)))
+		g.fit = min(g.fit, most)
+	case took >= w.by && !kept:
+		most = 0
+	case took >= w.by || most == 0 || n < most || cut:
+		return
+	default:
+		g.fit = max(g.fit, n)
+		most = min(g.larger(n, took, w.by, now), int(g.largest.Load()))
+	}
+	g.most.Store(int64(most))
+}
+
+// larger is how many messages the batches after a full one of n get, whose handler took
+// less than the lease by. They are at least n, also when the batch of another worker has
+// taken too long in the meantime: it was not for the number of its messages then. The
+// caller holds the lock.
+//
+// They are as many as it gets through in three quarters of a lease, going by the longest
+// it took for each lately, and no more than twice as many. A handler whose messages differ
+// would lose many batches if a quick one were enough.
+//
+// Some handlers take as long for one message as for many. So they get one more when that
+// should fit into the lease, and a quarter more in any case once no batch has taken too
+// long for thirty-two leases. One that did although others as large had been in time
+// does not count: something else has held it up.
+func (g *laneGuard) larger(n int, took, by time.Duration, now int64) int {
+	g.each.note(now, took/time.Duration(n), by)
+	each := g.each.longest(now)
+	more := int(min(2*float64(n), float64(by*3/4)/float64(each)))
+	switch {
+	case more > n:
+		return more
+	case time.Duration(now-g.late) >= 32*by:
+		return n + max(1, n/4)
+	case took <= by*3/4 && time.Duration(n+1)*each < by:
+		return n + 1
+	}
+	return n
+}
+
+// share is where the next of n messages go that any worker may have, and how many of
+// them. all reports that the fetch has brought all there is.
+//
+// They all go to the lane whose turn it is, or while batches are kept small to the one
+// that has the fewest, which then has no more than an even part of what the run holds. So
+// none waits while another worker has nothing to do, and what a batch frees comes back to
+// its worker as one group. When there is no more than the fetch has brought, one worker
+// gets no more than fit into a batch.
+func (g *laneGuard) share(n int, all bool) (dispatch.Route, int) {
+	to, most := g.lanes.next(), int(g.most.Load())
+	if most == 0 {
+		return to, n
+	}
+	lanes, fewest := len(g.held), math.MaxInt
+	for i := range lanes {
+		lane := (g.lanes.turn + i) % lanes
+		if has := int(g.held[lane].has.Load()); has < fewest {
+			to, fewest = g.lanes.inTurn[lane], has
+		}
+	}
+	part := (len(g.slots)+lanes-1)/lanes - fewest
+	if all {
+		part = min(part, most)
+	}
+	return to, max(1, min(n, part))
+}
+
+// limit is how many messages the next batch gets at the most, and zero for all that came
+// to the lane together.
+//
+// The only worker of a run gets as many as the largest fetch has brought, from as many
+// fetches as it takes. When messages came a few at a time for a while, each few of them
+// would be a batch for good otherwise, because the next fetch brings as many as a batch
+// frees. It gets no more than that, because a handler may count on short batches where
+// the driver's answers are short, such as the ten messages of SQS.
+func (g *laneGuard) limit() int {
+	most := g.most.Load()
+	if most == 0 && len(g.held) == 1 {
+		most = g.largest.Load()
+	}
+	return int(most)
+}
+
+// fits is how many of n messages the next batch gets, and whether that is all it may
+// have. Messages that came to the lane together are more than a fetch has brought only
+// when some were left in hand while batches were kept small.
+func (g *laneGuard) fits(n int) (_ int, full bool) {
+	most := g.limit()
+	if most == 0 {
+		return min(n, int(g.largest.Load())), true
+	}
+	return min(n, most), n >= most
+}
+
+// fewLeft reports that what is left on a lane after a batch of n does not fill the next
+// one, and is no more than that. The slots of both go back together then. Otherwise the
+// fetch loop brings n messages behind those that are left, and so on in turn, and no
+// batch ever has more than a part of what the lane may hold.
+func (g *laneGuard) fewLeft(lane *guardedLane, n int) bool {
+	left := int(lane.has.Load()) - len(lane.free)
+	return left > 0 && left <= n && left < g.limit()
+}
+
+// forget is drop for slots that wait for those of the next batch (fewLeft). A look
+// goes by what is in a slot, and would meanwhile have the lease extended of a delivery
+// that its handler has kept under SettlementManual. In a run that keeps only what waits
+// none does so once a handler has started (begin).
+func (g *laneGuard) forget(slots []*runItem) {
+	if !g.whole {
+		return
+	}
+	for _, it := range slots {
+		g.drop(it)
+	}
+}
+
+// queued is how many of the lane's messages its worker has not come to.
+func (l *guardedLane) queued() int {
+	return int(l.has.Load()) - len(l.inHand) - len(l.free)
+}
+
+// leaves counts n messages off the lane, whose slots go back or to the park. A run with
+// no guard keeps no count.
+func (l *guardedLane) leaves(n int) {
+	if l != nil {
+		l.has.Add(-int64(n))
+	}
+}
+
+// unsettled reports what became of the deliveries of a batch that has ended, as far
+// as they are not settled. late is whether the lease of any was over before that:
+// the broker has taken it back, or it has failed and waits for its next attempt, or
+// nobody knows the outcome. kept is whether there is any other. Under
+// SettlementManual the handler may go on with a delivery, and may have extended its
+// lease, so one that it has not settled is not late.
+func (g *laneGuard) unsettled(items []*runItem, now int64) (late, kept bool) {
+	for _, it := range items {
+		switch w := &it.watch; {
+		case w.h == nil || w.h.settled(w.gen):
+		case w.h.lost(w.gen) || !g.manual && w.until <= now:
+			late = true
+		default:
+			kept = true
+		}
+	}
+	return late, kept
 }
 
 // finished notes how long the worker was busy with the delivery in slot it,

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/iqhive/iqmq/internal/dispatch"
 	"github.com/iqhive/iqmq/internal/errcode"
 )
 
@@ -23,7 +24,18 @@ import (
 // OrderingByKey a batch holds the deliveries of one key hash, and under
 // OrderingUnordered a whole fetch is one batch. A batch is therefore as large
 // as the fetch and the routing allow, and a runner whose every message has a
-// distinct key hands over batches of one.
+// distinct key hands over batches of one. With one worker, on a driver that can
+// extend a lease, what several fetches bring while h is busy makes one batch too, as
+// long as it routes the same way, but none larger than the largest fetch so far.
+//
+// The run settles the messages of a batch together at its end, so their leases
+// have to last for the whole of it. Without WithLeaseExtension, on a driver that can
+// extend a lease, a batch that takes longer than that and loses messages makes the
+// next ones smaller. They hold as many as h gets through in three quarters of a
+// lease, and of messages without a key each of several workers gets no more than an
+// even part of what the run may hold. They hold more again as they take less. About one
+// full batch in forty is larger in any case, to see whether h takes any longer for that,
+// and comes again if it takes too long. WithLeaseExtension keeps the leases instead.
 //
 // The result decides the batch:
 //
@@ -87,29 +99,39 @@ func noBatchHandler(h BatchHandler) bool {
 }
 
 // dispatchGroups submits the first got deliveries to their lanes in groups:
-// maximal runs of deliveries that route the same way.
+// maximal runs of deliveries that route the same way. all reports that the fetch had
+// room for more.
 //
 // The group's LEADER is its first item and is what the lane pool carries; the
 // rest hang off it. A group the submission could not place goes back to the
 // broker with every delivery fetched after it, for the reason dispatch gives.
-func (r *runner) dispatchGroups(got int) error {
+//
+// While batches are kept small, a run of messages that any worker may have can be more
+// than one group (laneGuard.share).
+func (r *runner) dispatchGroups(got int, all bool) error {
+	if r.guard != nil && int64(got) > r.guard.largest.Load() {
+		r.guard.largest.Store(int64(got))
+	}
 	for i := 0; i < got; {
 		lead := r.held[i]
 		route := r.lanes.route(&lead.d)
+		to, end := route, got
+		if r.guard != nil && !route.Keyed {
+			to, end = r.guard.share(got-i, all)
+			end += i
+		}
 		lead.group = lead.group[:0]
 		j := i
-		for ; j < got; j++ {
+		for ; j < end; j++ {
 			if j > i && r.lanes.route(&r.held[j].d) != route {
 				break
 			}
 			lead.group = append(lead.group, r.take(j))
 		}
-		if err := r.submit(lead, route); err != nil {
+		if err := r.submitGroup(lead, to); err != nil {
 			for _, it := range lead.group {
-				r.endLease(it)
-				r.requeueNow(&it.d)
+				r.giveBack(it)
 			}
-			r.recycleGroup(lead)
 			for k := j; k < got; k++ {
 				r.giveBack(r.take(k))
 			}
@@ -120,59 +142,140 @@ func (r *runner) dispatchGroups(got int) error {
 	return nil
 }
 
-// recycleGroup returns every slot of a group, the leader last.
-//
-// The leader goes last because the group slice belongs to it: a leader back
-// on the free list may be taken by the fetch loop at once, and the fetch loop
-// rewrites that slice.
-func (r *runner) recycleGroup(lead *runItem) {
-	items := lead.group
-	for _, it := range items {
-		if it != lead {
-			r.recycle(it)
-		}
+// submitGroup is submit for the group that lead leads. It counts the group's messages
+// once they are on their lane (guardedLane.has).
+func (r *runner) submitGroup(lead *runItem, route dispatch.Route) error {
+	n := len(lead.group)
+	if err := r.submit(lead, route); err != nil || r.guard == nil {
+		return err
 	}
-	lead.group = lead.group[:0]
-	r.recycle(lead)
+	r.guard.held[r.lanes.pool.Route(route)].has.Add(int64(n))
+	return nil
 }
 
-// leaveGroup is leave for every slot of a group, the leader last, for the
-// reason recycleGroup gives.
-func (r *runner) leaveGroup(lead *runItem) {
+// handleGroup runs one group on a worker goroutine. It is one batch, or while the run
+// keeps those small as many as it takes. What does not fill the last of them goes with
+// the next group, if that is on the lane by then and routed the same way.
+func (r *runner) handleGroup(lead *runItem) {
+	// The slice is the worker's from here on. The leader's slot may be back before the
+	// rest of the group is handled, and lead another one.
 	items := lead.group
-	for _, it := range items {
-		if it != lead {
+	lead.group = nil
+	if r.guard == nil {
+		r.putBack(r.handleBatch(items, nil), nil)
+		return
+	}
+	lane := r.guard.cameTo(lead)
+	if len(lane.inHand) > 0 && r.lanes.route(&lane.inHand[0].d) != r.lanes.route(&lead.d) {
+		r.handleInHand(lane, false)
+	}
+	if len(lane.inHand) == 0 {
+		lane.inHand = items
+	} else {
+		lane.inHand = append(lane.inHand, items...)
+		lead.group = items[:0]
+	}
+	r.handleInHand(lane, true)
+}
+
+// handleInHand makes batches of what the worker of lane has in hand. With wait, it
+// leaves what does not fill one for the next group on the lane.
+//
+// How many messages a batch gets is decided as the worker comes to it, by how long the
+// ones before it took (laneGuard.fits).
+func (r *runner) handleInHand(lane *guardedLane, wait bool) {
+	for len(lane.inHand) > 0 {
+		items := lane.inHand
+		n, full := r.guard.fits(len(items))
+		if !full && wait && lane.queued() > 0 {
+			return
+		}
+		lane.inHand = items[n:]
+		free := r.handleBatch(items[:n:n], lane)
+		lane.free = append(lane.free, free...)
+		if r.guard.fewLeft(lane, n) {
+			r.guard.forget(free)
+			continue
+		}
+		r.putBack(lane.free, lane)
+		lane.free = lane.free[:0]
+	}
+}
+
+// leaveBatch is leave for every slot of a batch. It returns those that are to go back
+// in one step (putBack).
+//
+// One by one, the next fetch finds only the first few of them free, and so batches come
+// apart. That suits several workers, because one batch with all of the slots leaves the
+// others nothing to do. It does not suit one worker, or several whose batches are kept
+// small.
+//
+// The slice goes with the slot that is given back last, or with the first of those that
+// go together. The fetch loop may fill that one at once, and have it lead a group.
+func (r *runner) leaveBatch(items []*runItem, lane *guardedLane) (free []*runItem) {
+	if r.cfg.concurrency > 1 && (r.guard == nil || r.guard.most.Load() == 0) {
+		lane.leaves(len(items))
+		for _, it := range items[1:] {
 			r.leave(it)
 		}
+		items[0].group = items[:0]
+		r.leave(items[0])
+		return nil
 	}
-	lead.group = lead.group[:0]
-	r.leave(lead)
+	free = items[:0]
+	for _, it := range items {
+		if it.parkFor > 0 {
+			lane.leaves(1)
+			r.leave(it)
+			continue
+		}
+		if r.guard != nil {
+			r.guard.finished(it)
+			r.guard.letGo(it, it.watch.h)
+		}
+		r.unhold(&it.d)
+		it.clear()
+		free = append(free, it)
+	}
+	if len(free) > 0 {
+		free[0].group = free[:0]
+	}
+	return free
 }
 
-// handleGroup runs one batch on a worker goroutine: the handler, then the
-// settlement its result asks for, then the slots back.
-func (r *runner) handleGroup(lead *runItem) {
-	if r.guard != nil {
-		r.guard.cameTo(lead)
+// putBack is recycle for slots of a lane that are clear already, in one step.
+func (r *runner) putBack(its []*runItem, lane *guardedLane) {
+	if len(its) == 0 {
+		return
 	}
+	lane.leaves(len(its))
+	for _, it := range r.free.putAll(its) {
+		r.endLease(it)
+		r.recycle(it)
+	}
+}
+
+// handleBatch runs one batch on a worker goroutine: the handler, then the
+// settlement its result asks for, then the slots back, or those that it returns to its
+// caller for that (leaveBatch). lane is nil in a run with no guard.
+func (r *runner) handleBatch(items []*runItem, lane *guardedLane) (free []*runItem) {
 	if r.stopped() {
 		// Every delivery of the batch goes back to the broker, in every
 		// settlement mode.
-		for _, it := range lead.group {
+		for _, it := range items {
 			if !it.d.Settled() {
 				r.endLease(it)
 				r.requeue(&it.d)
 			}
+			it.clear()
 		}
-		r.recycleGroup(lead)
-		return
+		return items
 	}
 	if r.guard != nil {
-		if lead = r.beginGroup(lead); lead == nil {
-			return
+		if items = r.beginBatch(items, lane); len(items) == 0 {
+			return nil
 		}
 	}
-	items := lead.group
 	for _, it := range items {
 		r.hold(&it.d)
 	}
@@ -181,24 +284,28 @@ func (r *runner) handleGroup(lead *runItem) {
 	// released ticket is the promise that nothing is still extending the
 	// delivery a slot held, and recycling the slot before that promise is
 	// the race FuzzDispatcher found (release).
-	defer r.leaveGroup(lead)
-	ds := r.batchOf(lead, items)
+	defer func() { free = r.leaveBatch(items, lane) }()
+	ds := r.batchOf(items)
 	// A handler that is given a batch is given one context for it, which ends
 	// with the first lease of the batch to run out. They were granted together
 	// mostly, and may have been extended one by one since.
 	ctx, release := r.handlerCtx(items...)
 	err := r.invokeBatch(ctx, ds)
+	cut := err != nil && ctx.Err() != nil
 	release()
 	r.settleGroup(items, err)
+	if r.guard != nil {
+		r.guard.batchEnded(items, cut)
+	}
+	return nil // leaveBatch says which
 }
 
-// beginGroup ends the wait of a batch's deliveries for their worker, and gives
-// back those whose leases are gone (laneGuard.begin). It returns the leader of
-// the others, and nil when there are none.
+// beginBatch ends the wait of a batch's deliveries for their worker, and gives
+// back those whose leases are gone (laneGuard.begin). It returns the others.
 //
 // The extensions a batch needs before it starts are asked for side by side.
-func (r *runner) beginGroup(lead *runItem) *runItem {
-	g, items := r.guard, lead.group
+func (r *runner) beginBatch(items []*runItem, lane *guardedLane) []*runItem {
+	g := r.guard
 	var late []*runItem
 	for _, it := range items {
 		if !g.fresh(it) {
@@ -206,7 +313,7 @@ func (r *runner) beginGroup(lead *runItem) *runItem {
 		}
 	}
 	if len(late) == 0 {
-		return lead
+		return items
 	}
 	sideBySide(len(late), func(i int) bool {
 		late[i].watch.lost = !g.begin(late[i])
@@ -219,47 +326,37 @@ func (r *runner) beginGroup(lead *runItem) *runItem {
 		}
 	}
 	if len(lost) == 0 {
-		return lead
+		return items
 	}
-	var next *runItem
-	var group []*runItem
+	kept := items[:0]
 	for _, it := range items {
-		if it.watch.lost {
-			continue
+		if !it.watch.lost {
+			kept = append(kept, it)
 		}
-		if next == nil {
-			next, group = it, it.group[:0]
-		}
-		group = append(group, it)
 	}
-	if next != nil {
-		next.group = group
-	}
-	// The leader goes last, for the reason recycleGroup gives.
 	for _, it := range lost {
-		if it != lead {
-			r.passOver(it)
-		}
+		r.endLease(it)
+		r.requeue(&it.d)
+		it.clear()
 	}
-	if lead.watch.lost {
-		r.passOver(lead)
-	}
-	return next
+	r.putBack(lost, lane)
+	return kept
 }
 
-// batchOf is the slice a batch handler is given: the leader's own, which it
-// reuses for every batch it leads, holding the deliveries where they lie in
-// their slots, or under SettlementManual a batch the handler owns
+// batchOf is the slice a batch handler is given: that of the batch's first slot,
+// which it reuses for every batch it is the first of, holding the deliveries where
+// they lie in their slots, or under SettlementManual a batch the handler owns
 // (ownedBatch).
-func (r *runner) batchOf(lead *runItem, items []*runItem) []*Delivery {
+func (r *runner) batchOf(items []*runItem) []*Delivery {
 	if r.cfg.settlement == SettlementManual {
 		return ownedBatch(items, r.c.settler != nil)
 	}
-	ds := lead.ds[:0]
+	first := items[0]
+	ds := first.ds[:0]
 	for _, it := range items {
 		ds = append(ds, &it.d)
 	}
-	lead.ds = ds
+	first.ds = ds
 	return ds
 }
 

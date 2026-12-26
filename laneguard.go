@@ -103,6 +103,16 @@ type laneGuard struct {
 	waited, took recent
 	refused      int64
 	from         int
+	// The rest is for RunBatch (batchEnded). most is how many messages it puts in a
+	// batch at the most, and zero while that is as many as a fetch brings. largest is
+	// how many one fetch has brought at the most so far, and no batch gets more. each is
+	// how long the handler took for each message of a full batch lately. fit is how many
+	// messages such a batch had that was in time, and late when one with more than that
+	// last took too long.
+	most, largest atomic.Int64
+	each          recent
+	fit           int
+	late          int64
 }
 
 // guardMode is what a lane guard is to do for its run.
@@ -133,6 +143,13 @@ type guardedLane struct {
 	came  atomic.Uint64
 	waits atomic.Bool
 	room  chan struct{}
+	// has is how many messages RunBatch has on the lane, from when it puts them there
+	// until their slots go back. inHand is those that the lane's worker has come to but
+	// not put in a batch, because the next ones may go with them, and free the slots of
+	// the batch before, when they are to go back with those of the next one
+	// (handleInHand).
+	has          atomic.Int64
+	inHand, free []*runItem
 	// back is the messages the lane gave back while later ones of their keys
 	// may still come down it ahead of them, those of one key in the order of
 	// that key, and gave counts what it ever gave back. place is where in back
@@ -208,7 +225,7 @@ type laneWatch struct {
 	// where is where the delivery is: onLane, inPark or wentBack.
 	where uint8
 	// lost reports that the delivery is to go back while the rest of its batch
-	// is handled (runner.beginGroup).
+	// is handled (runner.beginBatch).
 	lost bool
 	// ordered reports that the delivery is ordered against the others whose
 	// route has the same key: it has a key of its own, or a partition under
@@ -398,9 +415,12 @@ func (g *laneGuard) note(slots []*runItem) {
 // The lane's worker makes room as it comes to a message (cameTo), or to where
 // one was that has gone back since (gone). It comes to all that was put on the
 // lane, so the loop does not wait for ever.
+//
+// A message with no lease needs no room. Every batch takes some, for its worker to
+// know the lane (handleGroup).
 func (g *laneGuard) takeRoom(ctx context.Context, it *runItem, route dispatch.Route) (dispatch.Route, error) {
 	w := &it.watch
-	if w.h == nil {
+	if w.h == nil && it.group == nil {
 		return route, nil
 	}
 	if !route.Keyed {
@@ -427,11 +447,11 @@ func (g *laneGuard) takeRoom(ctx context.Context, it *runItem, route dispatch.Ro
 
 // cameTo has the lane's worker count the delivery in slot it, or the batch that
 // one leads, as one the lane holds no more, and wake the fetch loop if that waits
-// for it (takeRoom).
-func (g *laneGuard) cameTo(it *runItem) {
+// for it (takeRoom). It returns the lane, or nil for a message with no lease.
+func (g *laneGuard) cameTo(it *runItem) *guardedLane {
 	lane := it.watch.lane
 	if lane == nil {
-		return
+		return nil
 	}
 	it.watch.lane = nil
 	lane.came.Add(1)
@@ -441,6 +461,7 @@ func (g *laneGuard) cameTo(it *runItem) {
 		default:
 		}
 	}
+	return lane
 }
 
 // turn is when the guard's turn at a delivery comes: a lead before its lease,

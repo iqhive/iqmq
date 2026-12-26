@@ -30,6 +30,8 @@ type queueBroker struct {
 	// lease is how long a message stays with the consumer, and zero for a
 	// broker that never takes one back.
 	lease time.Duration
+	// free, when set, says which messages have no lease all the same.
+	free func(body string) bool
 	// late is how much longer than the driver says the broker keeps one with it, as
 	// a server does that counts from when it got the driver's last word.
 	late time.Duration
@@ -69,6 +71,8 @@ type queueBroker struct {
 	forgets bool
 	// withdraws is what the source says of its requeues (settlement.Withdrawer).
 	withdraws bool
+	// answers, when set, is how many messages a fetch brings at the most.
+	answers int
 
 	mu       sync.Mutex
 	prefetch int
@@ -107,6 +111,8 @@ type queued struct {
 	tag         uint64
 	since, ends time.Time
 	extending   int
+	// free reports that it has no lease (queueBroker.free).
+	free bool
 }
 
 // newQueueRig opens a client over b, in a bubble. Every test of b checks at its
@@ -200,7 +206,7 @@ func (b *queueBroker) send() {
 		if b.counts != nil {
 			info.Attempt = b.counts(m)
 		}
-		if b.lease > 0 {
+		if m.free = b.free != nil && b.free(m.body); b.lease > 0 && !m.free {
 			info.LeaseExpires = info.ReceivedAt.Add(b.lease)
 			b.runsOut(m, now.Add(b.lease+b.late))
 		}
@@ -236,7 +242,7 @@ func (b *queueBroker) runsOut(m *queued, ends time.Time) {
 func (b *queueBroker) takeBack() {
 	now, some := time.Now(), false
 	for _, m := range b.queue {
-		if m.tag != 0 && b.lease > 0 && !now.Before(m.ends) {
+		if m.tag != 0 && b.lease > 0 && !m.free && !now.Before(m.ends) {
 			m.tag, some = 0, true
 			b.lapsed = append(b.lapsed, queueEvent{m.body, now})
 		}
@@ -267,6 +273,9 @@ type queueSource struct{ b *queueBroker }
 func (s queueSource) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, error) {
 	for {
 		s.b.mu.Lock()
+		if s.b.answers > 0 {
+			dst = dst[:min(len(dst), s.b.answers)]
+		}
 		n := copy(dst, s.b.received)
 		s.b.received = slices.Delete(s.b.received, 0, n)
 		if s.b.ahead {

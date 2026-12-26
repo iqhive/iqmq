@@ -618,11 +618,13 @@ func TestRetryStopsAtALeaseTheRunnerNoLongerKeeps(t *testing.T) {
 func TestRunStopsTellingAKeptDeliveryItsLeaseIsKept(t *testing.T) {
 	const lease = time.Minute
 	for _, tc := range []struct {
-		name string
-		keep mq.RunOption
+		name  string
+		batch bool
+		keep  mq.RunOption
 	}{
-		{"under WithLeaseExtension", mq.WithLeaseExtension(lease / 4)},
-		{"in an ordered run", mq.WithOrderingByKey()},
+		{"under WithLeaseExtension", false, mq.WithLeaseExtension(lease / 4)},
+		{"in a batch", true, mq.WithLeaseExtension(lease / 4)},
+		{"in an ordered run", false, mq.WithOrderingByKey()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -635,14 +637,21 @@ func TestRunStopsTellingAKeptDeliveryItsLeaseIsKept(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				done := make(chan error, 1)
+				h := mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+					if !d.LeaseKept() {
+						t.Error("LeaseKept = false while the handler holds the delivery, want true")
+					}
+					kept <- d
+					return nil
+				})
 				go func() {
-					done <- c.Run(ctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
-						if !d.LeaseKept() {
-							t.Error("LeaseKept = false while the handler holds the delivery, want true")
-						}
-						kept <- d
-						return nil
-					}), mq.WithSettlement(mq.SettlementManual), tc.keep)
+					if tc.batch {
+						done <- c.RunBatch(ctx, mq.BatchHandlerFunc(func(ctx context.Context, ds []*mq.Delivery) error {
+							return h(ctx, ds[0])
+						}), mq.WithSettlement(mq.SettlementManual), tc.keep)
+						return
+					}
+					done <- c.Run(ctx, h, mq.WithSettlement(mq.SettlementManual), tc.keep)
 				}()
 				d := <-kept
 				time.Sleep(2 * lease)

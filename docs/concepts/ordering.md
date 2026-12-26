@@ -203,4 +203,16 @@ and each driver page says how. Three worth naming:
 ordering mode: under `mq.OrderingByKey` a batch holds the deliveries of one key
 hash, and under an unordered mode a whole fetch is one batch. So a batch
 handler under ordering sees fewer, smaller batches — the grouping is a
-correctness constraint, not a tuning knob.
+correctness constraint, not a tuning knob. With one worker, on a driver that can
+extend a lease, a batch also has what arrives while your handler is busy with the
+one before it, up to the size of the largest fetch so far.
+
+The run settles the messages of a batch together when your handler returns, so
+their leases have to last for all of it. On a driver that can extend a lease, a
+batch that takes longer and loses messages makes the next ones smaller: your
+handler gets as many at a time as it gets through in three quarters of a lease, and
+each of several workers no more than an even part of `Prefetch`. They grow again as
+they take less time. About one full batch in 40 is larger in any case, to find out
+whether your handler takes any longer for more messages, and comes again if it takes
+too long. With `mq.WithLeaseExtension` the run keeps the leases for as long as your
+handler takes, and the batches stay as large as they come.

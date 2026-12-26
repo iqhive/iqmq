@@ -39,9 +39,34 @@ func newRunFree(n int) *runFree {
 // given up is seen here, and it takes none once the slot is back.
 func (f *runFree) put(it *runItem) bool {
 	f.mu.Lock()
+	ok := f.add(it)
+	first := ok && f.count == 1
+	f.mu.Unlock()
+	if first {
+		f.wake()
+	}
+	return ok
+}
+
+// putAll is put for several slots, which the fetch loop then finds on the list
+// together. It takes what is free as soon as there is anything. putAll returns the slots
+// that the list did not take.
+func (f *runFree) putAll(its []*runItem) (refused []*runItem) {
+	f.mu.Lock()
+	for _, it := range its {
+		if !f.add(it) {
+			refused = append(refused, it)
+		}
+	}
+	f.mu.Unlock()
+	f.wake()
+	return refused
+}
+
+// add is put for a caller that holds the lock and wakes the fetch loop itself.
+func (f *runFree) add(it *runItem) bool {
 	if it.watch.h != nil {
 		if it.watch.turn.Load() == turnTaken {
-			f.mu.Unlock()
 			return false
 		}
 		it.watch.h = nil
@@ -52,15 +77,15 @@ func (f *runFree) put(it *runItem) bool {
 	}
 	f.ring[tail] = it
 	f.count++
-	wasEmpty := f.count == 1
-	f.mu.Unlock()
-	if wasEmpty {
-		select {
-		case f.avail <- struct{}{}:
-		default:
-		}
-	}
 	return true
+}
+
+// wake has the fetch loop look at the list again.
+func (f *runFree) wake() {
+	select {
+	case f.avail <- struct{}{}:
+	default:
+	}
 }
 
 // take fills dst with as many free slots as there are, up to len(dst),

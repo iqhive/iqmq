@@ -250,3 +250,360 @@ func TestALookThatComesLateDoesNotAskAsWell(t *testing.T) {
 		}
 	})
 }
+
+// settledLog is an extensionLog that has been settled, and lostLog one whose
+// settlement came too late.
+type (
+	settledLog struct{ *extensionLog }
+	lostLog    struct{ *extensionLog }
+)
+
+func (settledLog) settled(uint32) bool { return true }
+func (lostLog) lost(uint32) bool       { return true }
+
+// TestTheSlotsOfABatchGoBackTogether: the fetch loop finds them free all at once,
+// except for one that the guard has its turn at. That one is still known when the
+// loop has filled the slice again that they were in.
+func TestTheSlotsOfABatchGoBackTogether(t *testing.T) {
+	f := newRunFree(4)
+	batch, free := make([]*runItem, 4), make([]*runItem, 4)
+	if n, err := f.take(t.Context(), batch); n != 4 || err != nil {
+		t.Fatalf("take = %d, %v, want the four slots of the list", n, err)
+	}
+	kept := batch[1]
+	kept.watch.h = newExtensionLog(time.Minute)
+	kept.watch.turn.Store(turnTaken)
+	refused := f.putAll(batch)
+	if n, err := f.take(t.Context(), free); n != 3 || err != nil {
+		t.Fatalf("take = %d, %v, want three slots at once", n, err)
+	}
+	clear(batch)
+	if len(refused) != 1 || refused[0] != kept {
+		t.Errorf("putAll gave back %v, want the slot that the guard has its turn at", refused)
+	}
+}
+
+// TestTheSlotsOfABatchGoBackEmpty: they hold on to nothing of the messages that they had,
+// as in Run (recycle). A look has taken its turn at one of them just before, in a run
+// that keeps the leases of all, and that one goes back as well.
+func TestTheSlotsOfABatchGoBackEmpty(t *testing.T) {
+	const slots = 3
+	g := guardFor(t, 1, slots, guardMode{extends: true, whole: true})
+	r := &runner{c: &ConsumerHandle{reuse: true}, cfg: runConfig{concurrency: 1}, guard: g, free: g.free, leases: g.leases}
+	items := make([]*runItem, slots)
+	if n, err := g.free.take(t.Context(), items); n != slots || err != nil {
+		t.Fatalf("take = %d, %v, want all %d slots", n, err, slots)
+	}
+	var pins int
+	for _, it := range items {
+		it.d = Delivery{handle: pinnedLog{newExtensionLog(time.Minute), &pins}, gen: 1}
+		it.received = Message{Body: []byte("body")}
+		it.attempts = 1
+		r.hold(&it.d)
+	}
+	g.admit(items)
+	lane := &g.held[0]
+	lane.has.Store(slots)
+	free := r.leaveBatch(items, lane)
+	if pins != 0 {
+		t.Errorf("%d records are held still, want none", pins)
+	}
+	g.mu.Lock()
+	taken := g.takeTurn(free[1])
+	g.mu.Unlock()
+	if !taken {
+		t.Fatal("the look took no turn at a slot that is on its way back")
+	}
+	r.putBack(free, lane)
+	again := make([]*runItem, slots)
+	if n, err := g.free.take(t.Context(), again); n != slots || err != nil {
+		t.Fatalf("take = %d, %v, want all %d slots again", n, err, slots)
+	}
+	for i, it := range again {
+		if it.d.handle != nil || it.received.Body != nil || it.attempts != 0 {
+			t.Errorf("slot %d holds a message still", i)
+		}
+	}
+}
+
+// pinnedLog counts the records that a run holds on to.
+type pinnedLog struct {
+	*extensionLog
+	pins *int
+}
+
+func (h pinnedLog) pin()   { *h.pins++ }
+func (h pinnedLog) unpin() { *h.pins-- }
+
+// TestAFetchGoesWhereTheFewestMessagesAre: while batches are small a fetch goes to the
+// lane that has the fewest messages, and to the one whose turn it is of several. It gets as
+// many as are missing from its even part, and no more than a batch of them when there is no
+// more than the fetch has brought. Otherwise the whole fetch goes to the lane whose turn
+// it is.
+func TestAFetchGoesWhereTheFewestMessagesAre(t *testing.T) {
+	g := guardFor(t, 3, 11, guardMode{extends: true})
+	for _, tc := range []struct {
+		most int64
+		has  [3]int64
+		n    int
+		all  bool
+		// lanes and shares are what the next three groups get.
+		lanes, shares [3]int
+	}{
+		{most: 0, n: 11, lanes: [3]int{1, 2, 0}, shares: [3]int{11, 11, 11}},
+		{most: 0, has: [3]int64{0, 5, 5}, n: 2, lanes: [3]int{1, 2, 0}, shares: [3]int{2, 2, 2}},
+		{most: 2, n: 11, lanes: [3]int{1, 2, 0}, shares: [3]int{4, 4, 4}},
+		{most: 2, n: 3, lanes: [3]int{1, 2, 0}, shares: [3]int{3, 3, 3}},
+		{most: 2, has: [3]int64{4, 4, 1}, n: 3, lanes: [3]int{2, 2, 2}, shares: [3]int{3, 3, 3}},
+		{most: 2, has: [3]int64{4, 0, 1}, n: 7, lanes: [3]int{1, 1, 1}, shares: [3]int{4, 4, 4}},
+		{most: 2, has: [3]int64{5, 5, 6}, n: 2, lanes: [3]int{1, 0, 0}, shares: [3]int{1, 1, 1}},
+		{most: 2, n: 1, all: true, lanes: [3]int{1, 2, 0}, shares: [3]int{1, 1, 1}},
+		{most: 2, has: [3]int64{0, 1, 1}, n: 7, all: true, lanes: [3]int{0, 0, 0}, shares: [3]int{2, 2, 2}},
+		{most: 8, has: [3]int64{3, 1, 1}, n: 9, all: true, lanes: [3]int{1, 2, 1}, shares: [3]int{3, 3, 3}},
+	} {
+		g.lanes.turn = 0
+		g.most.Store(tc.most)
+		for i, has := range tc.has {
+			g.held[i].has.Store(has)
+		}
+		var lanes, shares [3]int
+		for i := range lanes {
+			to, n := g.share(tc.n, tc.all)
+			lanes[i], shares[i] = g.lanes.pool.Route(to), n
+		}
+		if lanes != tc.lanes || shares != tc.shares {
+			t.Errorf("%d messages, all %t, batches of %d, lanes with %v: %v go to the lanes %v, want %v to %v",
+				tc.n, tc.all, tc.most, tc.has, shares, lanes, tc.shares, tc.lanes)
+		}
+	}
+}
+
+// TestAGroupThatIsRefusedIsNotCounted: the run ends as the fetch loop brings a group to a
+// lane. Its worker would wait for that one with what it has in hand, and nobody would
+// settle those messages.
+func TestAGroupThatIsRefusedIsNotCounted(t *testing.T) {
+	g := guardFor(t, 1, 4, guardMode{extends: true})
+	if err := g.lanes.close(); err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{guard: g, lanes: g.lanes, free: g.free, fetchCtx: t.Context()}
+	lead := g.slots[0]
+	lead.group = g.slots[:2]
+	if err := r.submitGroup(lead, g.lanes.inTurn[0]); err == nil {
+		t.Fatal("a closed pool took a group")
+	}
+	if n := g.held[0].queued(); n != 0 {
+		t.Errorf("%d messages are queued, want none", n)
+	}
+}
+
+// TestABatchFitsIntoAFetch: the next batch gets no more messages than one fetch has
+// brought so far, also when more of them are in the worker's hand. One that is not full
+// waits for those of the next fetch.
+func TestABatchFitsIntoAFetch(t *testing.T) {
+	for _, tc := range []struct {
+		workers, n int
+		most       int64
+		want       int
+		full       bool
+	}{
+		{workers: 1, n: 4, want: 4},
+		{workers: 1, n: 10, want: 10, full: true},
+		{workers: 1, n: 14, want: 10, full: true},
+		{workers: 1, n: 4, most: 5, want: 4},
+		{workers: 1, n: 14, most: 5, want: 5, full: true},
+		{workers: 2, n: 4, want: 4, full: true},
+		{workers: 2, n: 14, want: 10, full: true},
+		{workers: 2, n: 4, most: 5, want: 4},
+		{workers: 2, n: 14, most: 5, want: 5, full: true},
+	} {
+		g := guardFor(t, tc.workers, 100, guardMode{extends: true})
+		g.largest.Store(10)
+		g.most.Store(tc.most)
+		if n, full := g.fits(tc.n); n != tc.want || full != tc.full {
+			t.Errorf("%d workers, %d messages in hand, at most %d: a batch of %d, full %t, want %d, %t",
+				tc.workers, tc.n, tc.most, n, full, tc.want, tc.full)
+		}
+	}
+}
+
+// TestTheSlotsOfTwoBatchesGoBackTogether: when what is left on a lane is no more than the
+// batch that has ended had, and less than the next one may have. That is the largest fetch
+// for one worker, and what comes together for several, as long as no batch has taken too
+// long.
+func TestTheSlotsOfTwoBatchesGoBackTogether(t *testing.T) {
+	for _, tc := range []struct {
+		workers, n, inHand, queued int
+		most                       int64
+		want                       bool
+	}{
+		{workers: 1, n: 50, inHand: 50, most: 60, want: true},
+		{workers: 1, n: 50, inHand: 20, queued: 30, most: 60, want: true},
+		{workers: 1, n: 50, most: 60},
+		{workers: 1, n: 40, inHand: 20, queued: 30, most: 60},
+		{workers: 1, n: 50, inHand: 50, most: 50},
+		{workers: 1, n: 50, inHand: 50, most: 0, want: true},
+		{workers: 2, n: 50, inHand: 50, most: 60, want: true},
+		{workers: 2, n: 50, inHand: 50, most: 0},
+	} {
+		g := guardFor(t, tc.workers, 100, guardMode{extends: true})
+		g.largest.Store(100)
+		lane := &g.held[0]
+		lane.inHand, lane.free = g.slots[:tc.inHand], g.slots[tc.inHand:][:tc.n]
+		lane.has.Store(int64(tc.inHand + tc.queued + tc.n))
+		g.most.Store(tc.most)
+		if got := g.fewLeft(lane, tc.n); got != tc.want {
+			t.Errorf("%d workers, after a batch of %d with %d in hand and %d queued, at most %d: %t, want %t",
+				tc.workers, tc.n, tc.inHand, tc.queued, tc.most, got, tc.want)
+		}
+		if got := lane.queued(); got != tc.queued {
+			t.Errorf("%d are queued, want %d", got, tc.queued)
+		}
+	}
+}
+
+// TestABatchGetsWhatItsHandlerGetsThrough: once a batch has taken longer than its
+// leases and lost its messages, the next ones get as many as its handler would have
+// got through in three quarters of one. They get more again as full ones take less, up to
+// what the largest fetch has brought, and at once any number when the driver has settled
+// one that took longer than its leases.
+func TestABatchGetsWhatItsHandlerGetsThrough(t *testing.T) {
+	const lease = 80 * time.Second
+	type step struct {
+		messages int
+		// after is how long the run has no batch before this one, and waits how long
+		// this one waits for its worker then. The looks extend its leases once three
+		// eighths of them are left.
+		after, waits, takes time.Duration
+		// what is what became of the last message of the batch. The others were
+		// settled.
+		what string
+		cut  bool
+		most int64 // what the next batch gets at the most, and zero for any number
+	}
+	for _, tc := range []struct {
+		name   string
+		manual bool
+		steps  []step
+	}{
+		{name: "in any mode", steps: []step{
+			{messages: 128, takes: lease * 9 / 10, what: "settled", most: 0},
+			{messages: 128, takes: lease * 9 / 10, what: "lost", most: 106},
+			{messages: 128, takes: lease * 7 / 10, what: "settled", most: 128},
+			{messages: 128, takes: lease * 2, what: "settled", most: 0},
+			{messages: 128, takes: lease * 2, what: "lost", most: 48},
+			{messages: 40, takes: lease / 8, what: "settled", most: 48},
+			{messages: 48, takes: lease * 3 / 2, what: "lost", most: 24},
+			// Another worker had begun it before that.
+			{messages: 48, takes: lease * 9 / 10, what: "settled", most: 48},
+			{messages: 5, takes: lease * 2, what: "lost", most: 1},
+			{messages: 1, takes: lease * 3, what: "lost", most: 1},
+			{messages: 1, takes: lease * 2, what: "settled", most: 0},
+		}},
+		// They get no more than twice as many, and go by the slowest of late.
+		{name: "one that was held up", steps: []step{
+			{messages: 128, takes: lease * 4, what: "lost", most: 24},
+			{messages: 24, takes: lease / 8, what: "settled", most: 25},
+			{messages: 25, after: lease * 2, takes: lease / 8, what: "settled", most: 50},
+			{messages: 50, takes: lease / 8, what: "settled", most: 100},
+			{messages: 100, takes: lease / 8, what: "settled", most: 128},
+			{messages: 100, takes: lease / 8, what: "settled", most: 128},
+			{messages: 128, takes: lease / 8, what: "settled", most: 128},
+		}},
+		// One more fits. A quarter more does not for long, so that is tried once no batch
+		// has taken too long for thirty-two leases.
+		{name: "one that takes as long for each message", steps: []step{
+			{messages: 128, takes: lease * 2, what: "lost", most: 48},
+			{messages: 48, takes: lease * 48 / 64, what: "settled", most: 49},
+			{messages: 49, takes: lease * 49 / 64, what: "settled", most: 49},
+			{messages: 49, after: lease * 29, takes: lease * 49 / 64, what: "settled", most: 49},
+			{messages: 49, takes: lease * 49 / 64, what: "settled", most: 61},
+			{messages: 61, takes: lease * 61 / 64, what: "settled", most: 76},
+			{messages: 76, takes: lease * 76 / 64, what: "lost", most: 48},
+			{messages: 48, takes: lease * 48 / 64, what: "settled", most: 49},
+			{messages: 49, takes: lease * 49 / 64, what: "settled", most: 49},
+		}},
+		{name: "one that takes as long for any number", steps: []step{
+			{messages: 128, takes: lease * 40, what: "lost", most: 2},
+			{messages: 2, takes: lease * 4 / 5, what: "settled", most: 2},
+			{messages: 2, after: lease * 32, takes: lease * 4 / 5, what: "settled", most: 3},
+			{messages: 3, takes: lease * 4 / 5, what: "settled", most: 4},
+			{messages: 4, takes: lease * 4 / 5, what: "settled", most: 5},
+			{messages: 9, takes: lease * 4 / 5, what: "settled", most: 11},
+			{messages: 40, takes: lease * 4 / 5, what: "settled", most: 50},
+		}},
+		// One that has as many messages as another that was in time puts off no try of
+		// a larger one.
+		{name: "one that is held up now and then", steps: []step{
+			{messages: 2, takes: lease * 3, what: "lost", most: 1},
+			{messages: 1, takes: lease / 2, what: "settled", most: 1},
+			{messages: 1, takes: lease * 3, what: "lost", most: 1},
+			{messages: 1, after: lease * 111 / 4, takes: lease / 2, what: "settled", most: 1},
+			{messages: 1, takes: lease / 2, what: "settled", most: 2},
+			{messages: 2, takes: lease * 4 / 5, what: "settled", most: 3},
+			{messages: 2, takes: lease * 3, what: "lost", most: 1},
+			{messages: 1, takes: lease / 2, what: "settled", most: 2},
+			{messages: 2, takes: lease * 3, what: "lost", most: 1},
+			{messages: 1, takes: lease / 2, what: "settled", most: 1},
+		}},
+		// It waits for its next attempt, or nobody knows what became of it.
+		{name: "one that is not settled", steps: []step{
+			{messages: 100, takes: lease * 9 / 10, what: "open", most: 0},
+			{messages: 100, waits: lease * 3 / 4, takes: lease * 4 / 5, what: "open", most: 0},
+			{messages: 100, takes: lease * 3 / 2, what: "open", most: 50},
+			{messages: 50, takes: lease * 9 / 10, what: "open", most: 50},
+			{messages: 50, after: lease * 2, takes: lease / 5, what: "open", most: 100},
+		}},
+		{name: "one that was cut", steps: []step{
+			{messages: 100, takes: lease, what: "open", cut: true, most: 37},
+			{messages: 37, takes: lease, what: "lost", cut: true, most: 13},
+			{messages: 13, takes: lease, what: "settled", cut: true, most: 4},
+			{messages: 4, takes: lease / 5, what: "settled", cut: true, most: 4},
+			{messages: 2, takes: lease * 3 / 2, what: "open", cut: true, most: 1},
+		}},
+		// It may be the handler's still, and extended.
+		{name: "one that is not settled, under SettlementManual", manual: true, steps: []step{
+			{messages: 100, takes: lease * 3 / 2, what: "open", most: 0},
+			{messages: 100, takes: lease * 3 / 2, what: "lost", most: 50},
+			{messages: 50, after: lease * 32, takes: lease * 3 / 2, what: "open", most: 50},
+			{messages: 50, takes: lease * 3 / 2, what: "settled", most: 0},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				g := guardFor(t, 1, 128, guardMode{extends: true, manual: tc.manual})
+				g.largest.Store(128)
+				for i, step := range tc.steps {
+					items := g.slots[:step.messages]
+					for _, it := range items {
+						it.d = Delivery{handle: settledLog{newExtensionLog(lease)}, gen: 1}
+					}
+					switch last := items[len(items)-1]; step.what {
+					case "lost":
+						last.d.handle = lostLog{newExtensionLog(lease)}
+					case "open":
+						last.d.handle = newExtensionLog(lease)
+					}
+					time.Sleep(step.after)
+					g.admit(items)
+					time.Sleep(step.waits)
+					synctest.Wait()
+					for _, it := range items {
+						if !g.fresh(it) && !g.begin(it) {
+							t.Fatalf("batch %d is not to be handled, want it to be", i)
+						}
+					}
+					time.Sleep(step.takes)
+					g.batchEnded(items, step.cut)
+					if most := g.most.Load(); most != step.most {
+						t.Errorf("batch %d: the next gets %d messages at the most, want %d", i, most, step.most)
+					}
+					for _, it := range items {
+						g.finished(it)
+						g.drop(it)
+					}
+				}
+			})
+		})
+	}
+}
