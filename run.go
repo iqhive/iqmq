@@ -1331,6 +1331,9 @@ func (r *runner) handle(it *runItem) {
 	defer r.leave(it)
 	for r.dispatchOne(it, r.given(it)) {
 	}
+	if r.ordered() {
+		r.guard.keepPlace(it)
+	}
 }
 
 // given is the delivery one handler call is given: the slot's own, or under
@@ -1914,8 +1917,10 @@ func (r *runner) sendBack(it *runItem) {
 //
 // When the driver refuses to give one back, or cannot say whether it did, the
 // broker hands that message on once its lease has run out. The worker waits for
-// that before it gives back the next, which would overtake it otherwise. A run
-// that is stopping does not wait.
+// that before it gives back the next, which would overtake it otherwise. The broker
+// may count the lease from a little later than the driver does, so it waits for as
+// long after that as a message may be on its way (onItsWay). A run that is stopping
+// does not wait.
 func (r *runner) giveLaneBack(it *runItem, later bool) {
 	g := r.guard
 	for i, off := range g.takeOff(it, later) {
@@ -1924,9 +1929,9 @@ func (r *runner) giveLaneBack(it *runItem, later bool) {
 		g.letGo(o, o.watch.h)
 		back := r.requeue(&o.d)
 		at := g.now()
-		if !back && ends > at {
-			_, _ = r.waitOr(it, time.Duration(ends-at), nil)
-			at = ends
+		if sure := ends + int64(onItsWay); !back && ends < math.MaxInt64 && sure > at {
+			_, _ = r.waitOr(it, time.Duration(sure-at), nil)
+			at = max(at, ends)
 		}
 		went.at, went.over = at, min(ends, at)
 		g.remember(o, went, later && i == 0)

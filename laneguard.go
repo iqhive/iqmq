@@ -123,7 +123,7 @@ type guardMode struct {
 }
 
 // guardedLane is what the guard keeps for one lane. put is for the fetch loop
-// alone, and back and gave are for the worker of an ordered run's lane.
+// alone, and back, gave and place are for the worker of an ordered run's lane.
 type guardedLane struct {
 	// put is how many deliveries the fetch loop has brought to the lane, a batch
 	// counting as one, and came how many of them the lane's worker has come to.
@@ -135,12 +135,15 @@ type guardedLane struct {
 	room  chan struct{}
 	// back is the messages the lane gave back while later ones of their keys
 	// may still come down it ahead of them, those of one key in the order of
-	// that key, and gave counts what it ever gave back.
-	back []sentBack
-	gave uint64
+	// that key, and gave counts what it ever gave back. place is where in back
+	// the message that the worker came to last belongs, should it go back.
+	back  []sentBack
+	gave  uint64
+	place int
 }
 
-// sentBack is a message its lane gave back.
+// sentBack is a message its lane gave back, or one that the broker will send again
+// although its handler is through with it (laneGuard.keepPlace).
 type sentBack struct {
 	// order is the key or partition the message is ordered by, as the hash the
 	// lane is chosen by, and msg tells it from the others of that key
@@ -149,11 +152,27 @@ type sentBack struct {
 	// try is which delivery of the message went back, as the broker counts
 	// them, and zero when it does not count.
 	try uint32
+	// handled reports that the message has been handled. It is here for its place
+	// in the order alone, and no later one waits for it.
+	handled bool
 	// nth is which one it was of all the lane gave back, and at when it was
 	// with the broker again. over is when its lease was over, which is earlier
 	// where the broker had handed the message on before the lane gave it back.
 	nth      uint64
 	at, over int64
+	// last is when the lane last heard of the message: when it went back, or a
+	// later one of its key behind it. The lane forgets it a lease after that. A
+	// FIFO queue sends none of a group before it has all of them again, and the
+	// last may take a lease longer than the first. By then the lane had forgotten
+	// the first and remembered the last, so it turned the first away as if it were
+	// behind that one, and handled the last ahead of it.
+	//
+	// passed reports that the broker has sent a later message of the key when it
+	// had this one back, which is then with another consumer, or gone. That is the
+	// last the lane heard of it, whatever goes back after that. So the list stays
+	// short where another consumer takes all that goes back.
+	last   int64
+	passed bool
 }
 
 // laneWatch is what the guard notes in the slot of a delivery with a lease
@@ -691,6 +710,9 @@ func (g *laneGuard) adopt(it *runItem) {
 	w.route = g.lanes.route(&it.d)
 	w.ordered = w.route.Keyed
 	w.by, w.received, w.until = 0, math.MinInt64, 0
+	if w.ordered {
+		g.held[g.lanes.pool.Route(w.route)].place = 0
+	}
 }
 
 // gone reports that the delivery in slot it has been given back already, by the
@@ -712,10 +734,11 @@ func (g *laneGuard) identify(it *runItem) uint64 {
 }
 
 // remember notes that the message in slot it went back as went says. One that is
-// first, which is one the lane had come to and could have handled, goes before
-// all the others of its key: the lane has forgotten what it knew of it
-// (overtakes). One the lane gave back before keeps its place in the order of the
-// key, and any other goes behind them all.
+// first, which is one the lane had come to and could have handled, goes before all
+// the others of its key, but for those that have been handled and may come again
+// before it: the lane has forgotten what it knew of it (overtakes). One the lane
+// gave back before keeps its place in the order of the key, and any other goes
+// behind them all.
 func (g *laneGuard) remember(it *runItem, went sentBack, first bool) {
 	w := &it.watch
 	if !w.ordered {
@@ -723,19 +746,50 @@ func (g *laneGuard) remember(it *runItem, went sentBack, first bool) {
 	}
 	l := &g.held[g.lanes.pool.Route(w.route)]
 	l.gave++
-	went.order, went.nth = w.route.Key, l.gave
+	went.order, went.nth, went.last = w.route.Key, l.gave, went.at
+	at := -1
 	if !first {
-		if i, _ := g.find(l, w, went.msg, went.try); i >= 0 {
-			l.back[i] = went
-			return
+		at, _ = g.find(l, w, went.msg, went.try)
+	}
+	if at >= 0 {
+		went.handled = l.back[at].handled
+		l.back[at] = went
+	} else {
+		if at = len(l.back); first {
+			at = min(at, l.place)
+		}
+		l.back = slices.Insert(l.back, at, went)
+		g.back.Add(1)
+	}
+	for i := range l.back[:at] {
+		if b := &l.back[i]; w.follows(*b) && !b.passed {
+			b.last = max(b.last, went.at)
 		}
 	}
-	g.back.Add(1)
-	if first {
-		l.back = slices.Insert(l.back, 0, went)
+}
+
+// keepPlace notes the message in slot it, which its handler is through with, if
+// nobody could settle it: its lease was over, say, or the broker did not answer
+// the acknowledgement. It comes again then, once its lease is over at the latest.
+//
+// The lane used to know nothing of it. When the later ones of its key had gone
+// back meanwhile, because their leases were over as well, it came as one that the
+// lane did not know, and was turned away as if it were behind them. The lane had
+// their order wrong from then on. Now it has the place of the message, and turns
+// nobody away for it: later ones whose leases still run are handled meanwhile, as
+// this one has been.
+//
+// The delivery is not settled, so its message is still the run's to read.
+func (g *laneGuard) keepPlace(it *runItem) {
+	w := &it.watch
+	if w.h == nil || w.where == wentBack || w.h.settled(w.gen) || w.h.active(w.gen) {
 		return
 	}
-	l.back = append(l.back, went)
+	at := g.until(it)
+	if w.h.lost(w.gen) {
+		at = min(at, g.now())
+	}
+	g.remember(it, sentBack{msg: g.identify(it), try: it.d.Info().Attempt, handled: true, at: at, over: at}, true)
 }
 
 // find is where in the back of l the message msg is whose try-th delivery w
@@ -825,13 +879,14 @@ func (g *laneGuard) early(it *runItem) bool {
 // lane gave back and that may still come.
 //
 // Of those that went back only the ones ahead of it in the order of its key
-// matter, which is all of them for a message that has not gone back itself. One
-// of them may still come if the broker sent this delivery without knowing that
-// it had that one back. It did know when this message went back after that one
-// and has come again since. A broker that keeps an order sends the earlier one
-// first, so that one has gone to another consumer, or was dropped, and the lane
-// goes on without it. The broker is taken to have known, too, when that one
-// went back more than onItsWay before this delivery was received.
+// matter, which is all of them for a message that has not gone back itself. None
+// that has been handled does (keepPlace). One of them may still come if the broker
+// sent this delivery without knowing that it had that one back. It did know when
+// this message went back after that one and has come again since. A broker that
+// keeps an order sends the earlier one first, so that one has gone to another
+// consumer, or was dropped, and the lane goes on without it. The broker is taken to
+// have known, too, when that one went back more than onItsWay before this delivery
+// was received.
 //
 // One gap is left. When the lease of this message ran out at the broker before
 // it went back, its next delivery may have been on its way by then. Received
@@ -852,9 +907,8 @@ func (g *laneGuard) early(it *runItem) bool {
 // them in the order it received them, and after a lost connection the broker
 // sends the earlier ones again, behind later ones that the run still has.
 //
-// It forgets in any case what went back more than a lease before this delivery
-// was received and is ahead of it or of another key: nothing that was received
-// before then can still be on the lane.
+// It forgets in any case what it has not heard of for a lease (sentBack.last):
+// nothing that was received before then can still be on the lane.
 func (l *guardedLane) overtakes(w *laneWatch, own int) bool {
 	known := uint64(0)
 	if own < 0 {
@@ -862,28 +916,38 @@ func (l *guardedLane) overtakes(w *laneWatch, own int) bool {
 	} else if b := l.back[own]; w.received >= b.at {
 		known = b.nth
 	}
+	old := func(b sentBack) bool { return w.received > later(b.last, max(w.by, onItsWay)) }
+	ahead := false  // whether one that is ahead of it may still come
 	behind := false // whether the broker may not have had back one that is behind it
-	for i, b := range l.back {
-		if !w.follows(b) || b.nth <= known {
-			continue
+	for i := range l.back {
+		b := &l.back[i]
+		switch {
+		case i == own || !w.follows(*b) || old(*b):
+		case i > own:
+			behind = behind || b.nth > known
+		case b.nth > known && w.received <= later(b.at, onItsWay):
+			ahead = ahead || !b.handled
+		case !b.passed:
+			b.passed, b.last = true, max(b.last, w.received)
 		}
-		if i < own && w.received <= later(b.at, onItsWay) {
-			return true
-		}
-		behind = i > own
 	}
 	left := l.back[:0]
+	l.place = 0
 	for i, b := range l.back {
-		forget := w.received > later(b.at, w.by)
-		if w.follows(b) {
-			forget = i == own || !behind || i < own && forget
+		forget := old(b)
+		if w.follows(b) && !ahead {
+			forget = forget || i == own || !behind && (i > own || b.passed)
 		}
-		if !forget {
-			left = append(left, b)
+		if forget {
+			continue
+		}
+		left = append(left, b)
+		if w.follows(b) && i < own && !b.passed {
+			l.place = len(left)
 		}
 	}
 	l.back = left
-	return false
+	return ahead
 }
 
 // follows reports whether the delivery is ordered by the same key as b.

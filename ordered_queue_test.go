@@ -30,6 +30,9 @@ type queueBroker struct {
 	// lease is how long a message stays with the consumer, and zero for a
 	// broker that never takes one back.
 	lease time.Duration
+	// late is how much longer than the driver says the broker keeps one with it, as
+	// a server does that counts from when it got the driver's last word.
+	late time.Duration
 	// extend is asked before each extension, with the body of the message, and
 	// refuses the ones it fails. With none the driver cannot extend a lease.
 	extend func(ctx context.Context, body string) error
@@ -45,6 +48,12 @@ type queueBroker struct {
 	limit uint32
 	// keeps reports that the driver's settler has a Keep as well.
 	keeps bool
+	// groups reports that the broker sends nothing of a key while a message of it
+	// is out, as an SQS FIFO queue does. Several of one key may go out together.
+	groups bool
+	// ack, when set, is asked before a message is acknowledged. One that it fails
+	// stays with the consumer until its lease has run out.
+	ack func(body string) error
 	// ahead reports that the driver receives as many messages as its prefetch
 	// beyond what the run has fetched, as the SQS one does, and not beyond what
 	// it has settled.
@@ -163,10 +172,11 @@ func (b *queueBroker) send() {
 		}
 		return over
 	})
-	out := 0
+	out, held := 0, map[string]bool{}
 	for _, m := range b.queue {
 		if m.tag != 0 {
 			out++
+			held[m.key] = b.groups
 		}
 	}
 	if b.ahead {
@@ -176,7 +186,7 @@ func (b *queueBroker) send() {
 		if out >= b.prefetch {
 			break
 		}
-		if m.tag != 0 {
+		if m.tag != 0 || held[m.key] {
 			continue
 		}
 		out++
@@ -192,7 +202,7 @@ func (b *queueBroker) send() {
 		}
 		if b.lease > 0 {
 			info.LeaseExpires = info.ReceivedAt.Add(b.lease)
-			b.runsOut(m, now.Add(b.lease))
+			b.runsOut(m, now.Add(b.lease+b.late))
 		}
 		b.received = append(b.received, mq.DriverDelivery{
 			Message: &mq.Message{ID: m.id, Key: []byte(m.key), Body: []byte(m.body)},
@@ -294,6 +304,11 @@ func (s queueSource) Settler() mq.Settler {
 type queueSettler struct{ b *queueBroker }
 
 func (s queueSettler) Ack(_ context.Context, d *mq.DriverDelivery) error {
+	if s.b.ack != nil {
+		if err := s.b.ack(string(d.Message.Body)); err != nil {
+			return err
+		}
+	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
 	m, err := s.b.with(d, "acknowledged")
@@ -357,7 +372,7 @@ func (s extendingQueueSettler) move(ctx context.Context, d *mq.DriverDelivery, b
 	defer s.b.mu.Unlock()
 	m.extending--
 	if err == nil && m.tag == d.Token {
-		s.b.runsOut(m, time.Now().Add(by))
+		s.b.runsOut(m, time.Now().Add(by+s.b.late))
 	}
 	return err
 }
@@ -1374,14 +1389,16 @@ func TestALaneWaitsForAMessageItCannotGiveBack(t *testing.T) {
 		// behind is when the later messages come. The give-back of the first
 		// fails once half of its lease has passed.
 		behind time.Duration
+		late   time.Duration
 	}{
-		{"the broker refuses", refused, heldLease / 5},
-		{"the broker does not answer", mq.ErrSettlementUnknown, heldLease / 5},
-		{"the later ones come while the lane waits", refused, heldLease * 4 / 5},
+		{"the broker refuses", refused, heldLease / 5, 0},
+		{"the broker does not answer", mq.ErrSettlementUnknown, heldLease / 5, 0},
+		{"the later ones come while the lane waits", refused, heldLease * 4 / 5, 0},
+		{"the broker keeps it a little longer than the driver says", refused, heldLease / 5, heldLease / 50},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				b := &queueBroker{lease: heldLease, giveBack: func(body string) error {
+				b := &queueBroker{lease: heldLease, late: tc.late, giveBack: func(body string) error {
 					if body == "m1" {
 						return tc.err
 					}
@@ -1452,6 +1469,269 @@ func TestALaneGoesOnWithoutAMessageThatDoesNotComeBack(t *testing.T) {
 				}
 				r.wantHandled("A m2", "A m3", "A m4")
 				b.check(t)
+			})
+		})
+	}
+}
+
+// TestALaneRemembersTheFirstAsLongAsTheLast: a broker that keeps the order of a
+// key sends none of it before it has all of them again, and the last of a lane may
+// go back more than a lease after the first. The lane had forgotten the first by
+// then, as it came to a message of another key, and remembered the last. The first
+// was turned away as if it were behind that one, at an attempt, and the last was
+// handled ahead of it.
+func TestALaneRemembersTheFirstAsLongAsTheLast(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &queueBroker{lease: heldLease, groups: true, extend: refuses("k-1")}
+		b.giveBack = func(body string) error {
+			switch body {
+			case "k-2":
+				// The broker takes its time, and extends the lease of k-3 once more.
+				time.Sleep(heldLease * 3 / 4)
+			case "k-3":
+				return errors.New("not now")
+			}
+			return nil
+		}
+		r := newQueueRig(t, b)
+		defer r.close()
+		r.publish("k/k-1", "k/k-2", "k/k-3")
+		a := r.consumer("A", 8)
+		a.run(func(_ context.Context, d *mq.Delivery) error {
+			if string(d.Body) == "k-1" && d.Attempt == 1 {
+				return mq.RetryAfter(errors.New("not yet"), 10*heldLease)
+			}
+			return nil
+		}, mq.WithOrderingByKey(), mq.WithRetryBackoff(mq.ConstantBackoff(heldLease/20)))
+		// The lane is held until k-1 has an eighth of its lease left.
+		time.Sleep(heldLease * 39 / 20)
+		r.publish("o/o-1")
+		time.Sleep(2 * heldLease)
+		a.end()
+		if ran, back := b.ranOut(), b.gaveBack(); !slices.Equal(ran, []string{"k-3"}) || !slices.Equal(back, []string{"k-1", "k-2"}) {
+			t.Errorf("the leases of %q ran out and %q went back, want k-3's and the two messages ahead of it, once each", ran, back)
+		}
+		r.wantHandled("A o-1", "A k-1", "A k-2", "A k-3")
+		b.check(t)
+	})
+}
+
+// TestALaneKeepsThePlaceOfWhatItCouldNotAcknowledge: a message whose lease runs out
+// under its handler comes again, and so does the one behind it, which goes back
+// when the lane comes to it. The lane knew only that one. It turned the first away
+// as if it were behind it, at an attempt, and had the two of them the wrong way
+// round from then on.
+func TestALaneKeepsThePlaceOfWhatItCouldNotAcknowledge(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// ack is what the first acknowledgement of k-1 fails with, and nil where the
+		// broker says that the lease is over.
+		ack        error
+		settlement mq.SettlementMode
+	}{
+		{"its lease was over", nil, mq.SettlementAuto},
+		{"its lease was over, under SettlementManual", nil, mq.SettlementManual},
+		{"the broker does not answer", mq.ErrSettlementUnknown, mq.SettlementAuto},
+		{"the broker does not answer, under SettlementManual", mq.ErrSettlementUnknown, mq.SettlementManual},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &queueBroker{lease: heldLease, groups: true}
+				b.extend = func(ctx context.Context, _ string) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				failed := false
+				b.ack = func(string) error {
+					if failed || tc.ack == nil {
+						return nil
+					}
+					failed = true
+					return tc.ack
+				}
+				r := newQueueRig(t, b)
+				defer r.close()
+				r.publish("k/k-1", "k/k-2")
+				a := r.consumer("A", 8)
+				a.run(func(_ context.Context, d *mq.Delivery) error {
+					if d.Attempt == 1 {
+						time.Sleep(heldLease * 6 / 5)
+					}
+					if tc.settlement == mq.SettlementManual {
+						_ = d.Ack()
+					}
+					return nil
+				}, mq.WithOrderingByKey(), mq.WithSettlement(tc.settlement))
+				time.Sleep(3 * heldLease)
+				a.end()
+				r.wantHandled("A k-1", "A k-1", "A k-2")
+				// Each came again as its lease ran out, and once more after the lane
+				// had gone back.
+				if n := b.sent(); n != 6 {
+					t.Errorf("the broker sent %d messages, want both of them three times", n)
+				}
+			})
+		})
+	}
+}
+
+// TestALaneDoesNotWaitForWhatItHandled: when the broker does not say what became of
+// an acknowledgement, the message may come again once its lease has run out. The
+// ones behind it, whose leases still run, are handled meanwhile.
+func TestALaneDoesNotWaitForWhatItHandled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &queueBroker{lease: heldLease, groups: true, extend: extendsEvery}
+		failed := false
+		b.ack = func(string) error {
+			if failed {
+				return nil
+			}
+			failed = true
+			return mq.ErrSettlementUnknown
+		}
+		r := newQueueRig(t, b)
+		defer r.close()
+		r.publish("k/k-1", "k/k-2", "k/k-3")
+		a := r.consumer("A", 8)
+		a.run(func(context.Context, *mq.Delivery) error {
+			time.Sleep(heldLease / 10)
+			return nil
+		}, mq.WithOrderingByKey())
+		time.Sleep(heldLease / 2)
+		r.wantHandled("A k-1", "A k-2", "A k-3")
+		r.publish("k/k-4")
+		time.Sleep(heldLease)
+		a.end()
+		r.wantHandled("A k-1", "A k-2", "A k-3", "A k-1", "A k-4")
+		if back := b.gaveBack(); len(back) != 0 {
+			t.Errorf("%q went back, want nothing to", back)
+		}
+		b.check(t)
+	})
+}
+
+// TestAnOutageDoesNotCostAnOrderedRunItsOrder: a broker that keeps the order of a
+// key answers nothing for some seconds, again and again. Leases run out on the
+// lanes, acknowledgements fail and messages go back late. No message is handled
+// for the first time after a later one of its key.
+func TestAnOutageDoesNotCostAnOrderedRunItsOrder(t *testing.T) {
+	for _, tc := range []struct {
+		// The broker does not answer for the last outage of every period, with ahead
+		// the driver receives ahead of the run, and with acks acknowledgements go
+		// unanswered as well.
+		period, outage             time.Duration
+		keys, n, workers, prefetch int
+		ahead, acks                bool
+	}{
+		{period: 34 * time.Second, outage: 7 * time.Second, keys: 3, n: 21, workers: 1, prefetch: 8, ahead: true, acks: true},
+		{period: 40 * time.Second, outage: 16 * time.Second, keys: 2, n: 20, workers: 3, prefetch: 16, acks: true},
+		{period: 47 * time.Second, outage: 5 * time.Second, keys: 4, n: 32, workers: 3, prefetch: 16},
+		{period: 32 * time.Second, outage: 6 * time.Second, keys: 4, n: 32, workers: 2, prefetch: 16},
+	} {
+		t.Run(fmt.Sprintf("%v of every %v", tc.outage, tc.period), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := &queueBroker{lease: heldLease, groups: true, ahead: tc.ahead}
+				start := time.Now()
+				// answers has a change wait as long as the driver waits for the answer.
+				answers := func(patience time.Duration) error {
+					if time.Since(start)%tc.period < tc.period-tc.outage {
+						return nil
+					}
+					time.Sleep(patience)
+					return mq.ErrSettlementUnknown
+				}
+				b.extend = func(ctx context.Context, _ string) error {
+					end, _ := ctx.Deadline()
+					return answers(time.Until(end))
+				}
+				b.giveBack = func(string) error { return answers(heldLease) }
+				if tc.acks {
+					b.ack = func(string) error { return answers(heldLease / 2) }
+				}
+				r := newQueueRig(t, b)
+				defer r.close()
+				messages := interleaved(tc.keys, tc.n)
+				r.publish(messages...)
+				a := r.consumer("A", tc.prefetch)
+				a.run(func(context.Context, *mq.Delivery) error {
+					time.Sleep(heldLease / 2)
+					return nil
+				}, mq.WithOrderingByKey(), mq.WithConcurrency(tc.workers), mq.WithRetryBackoff(mq.ConstantBackoff(heldLease/20)))
+				time.Sleep(20 * time.Minute)
+				a.end()
+				r.mu.Lock()
+				first := slices.Clone(r.handled)
+				r.mu.Unlock()
+				seen := map[string]bool{}
+				first = slices.DeleteFunc(first, func(h string) bool {
+					again := seen[h]
+					seen[h] = true
+					return again
+				})
+				if len(first) != tc.n {
+					t.Errorf("%d messages were handled, want all %d", len(first), tc.n)
+				}
+				if len(b.ranOut()) == 0 {
+					t.Error("no lease ran out, want the outages to cost some")
+				}
+				last := map[string]string{}
+				for _, h := range first {
+					key, _, _ := strings.Cut(h, "-")
+					if h < last[key] {
+						t.Errorf("%s was handled after %s", h, last[key])
+					}
+					last[key] = max(last[key], h)
+				}
+			})
+		})
+	}
+}
+
+// TestALaneForgetsWhatAnotherConsumerTakes: no lease is extended for an hour. Most
+// of what a slow run holds goes back, and here another consumer takes all of that.
+// The lane remembers what went back for a few leases, and not for as long as the
+// trouble lasts.
+func TestALaneForgetsWhatAnotherConsumerTakes(t *testing.T) {
+	for _, tc := range []struct {
+		keys, atOnce int
+		every        time.Duration
+	}{
+		// So soon after one another that a message that went back always may have
+		// been on its way as the next one is received.
+		{keys: 1, atOnce: 1, every: heldLease / 20},
+		{keys: 4, atOnce: 10, every: heldLease * 3 / 10},
+	} {
+		t.Run(fmt.Sprintf("%d every %v", tc.atOnce, tc.every), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// The broker hands a message that comes back to another consumer.
+				b := &queueBroker{lease: heldLease, limit: 1, extend: func(ctx context.Context, _ string) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}}
+				r := newQueueRig(t, b)
+				defer r.close()
+				a := r.consumer("A", 32)
+				a.run(func(context.Context, *mq.Delivery) error {
+					time.Sleep(heldLease * 3 / 5)
+					return nil
+				}, mq.WithOrderingByKey())
+				limit := int64(4*heldLease/tc.every) * int64(tc.atOnce)
+				most := int64(0)
+				for n := 0; time.Since(r.start) < time.Hour; {
+					for range tc.atOnce {
+						r.publish(fmt.Sprintf("k%d/m%d", n%tc.keys, n))
+						n++
+					}
+					time.Sleep(tc.every)
+					most = max(most, mq.GaveBackForTest(a.c))
+				}
+				a.end()
+				if back := len(b.gaveBack()); back < 20*int(limit) {
+					t.Errorf("%d messages went back in the hour, want many times %d", back, limit)
+				}
+				if most > limit {
+					t.Errorf("the lane remembers %d messages, want no more than came in four leases, %d", most, limit)
+				}
 			})
 		})
 	}

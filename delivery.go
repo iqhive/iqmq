@@ -335,6 +335,9 @@ type settlementHandle interface {
 	settle(gen uint32, op settleOp, o NackOptions) error
 	// settled reports a successful terminal settlement of generation gen.
 	settled(gen uint32) bool
+	// lost reports that generation gen can no longer be settled, because its
+	// lease was gone or the runner gave it up.
+	lost(gen uint32) bool
 	// info is the delivery's metadata, as the driver handed it over.
 	info() DeliveryInfo
 	// lease is info's ReceivedAt and LeaseExpires alone, for the runner's lane
@@ -773,6 +776,9 @@ func (r *settlementRecord) settled(gen uint32) bool {
 	}
 	return st == settlement.Settled
 }
+
+// lost reports that the record has been released as lost by generation gen.
+func (r *settlementRecord) lost(gen uint32) bool { return r.slotOf(gen) == releaseLost }
 
 // info is the metadata the driver handed the delivery over with.
 //

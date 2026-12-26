@@ -557,9 +557,15 @@ func (s *leaseScheduler) extend(t *leaseTicket, again bool) (asked bool, err err
 		becomes := leaseEnds
 		switch {
 		case errors.Is(err, ErrLeaseLost):
-			// It is over already, whatever end the driver gave it.
+			// It is over already, whatever end the driver gave it, and may have been
+			// for long.
 			becomes = leaseLost
-			t.until.Store(max(when, 1))
+			known := t.until.Load()
+			if known == 0 {
+				_, expires := h.lease()
+				known = s.sinceNow(now, expires)
+			}
+			t.until.Store(max(min(when, known), 1))
 			s.foundLost(when)
 		case inTime:
 			s.refusedWith(err, when, by)

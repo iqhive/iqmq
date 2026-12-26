@@ -147,8 +147,8 @@ func TestASlotGoesBackWithoutItsOldLease(t *testing.T) {
 // later one of their key goes back behind them for as long as the broker may
 // have sent it before it had them again. The lane goes on with the key at a
 // message that the broker sent when it knew of every one ahead of it, whether
-// those come to this run or go to another consumer, and it remembers none for
-// longer than a lease.
+// those come to this run or go to another consumer. A lease after the last of them
+// went back it remembers none.
 func TestALaneRemembersWhatItGaveBack(t *testing.T) {
 	const (
 		key    = uint64(7)
@@ -159,6 +159,7 @@ func TestALaneRemembersWhatItGaveBack(t *testing.T) {
 	m := func(msg, nth uint64, at int64) sentBack { return sentBack{order: key, msg: msg, nth: nth, at: at} }
 	// The lane held m1, m2 and m3, and gave them back one after another.
 	three := []sentBack{m(1, 1, at), m(2, 2, at+1), m(3, 3, at+2)}
+	handled := func(b sentBack) sentBack { b.handled = true; return b }
 	for _, tc := range []struct {
 		name string
 		back []sentBack
@@ -201,7 +202,7 @@ func TestALaneRemembersWhatItGaveBack(t *testing.T) {
 		},
 		{
 			name: "one that went back after the one ahead of it, a lease later",
-			back: three, msg: 2, received: at + 2 + lease + 1, left: []uint64{3},
+			back: three, msg: 2, received: at + 2 + lease + 1, left: []uint64{},
 		},
 		{
 			// The lane got m2 again behind m3, and gave them back like that.
@@ -210,7 +211,21 @@ func TestALaneRemembersWhatItGaveBack(t *testing.T) {
 		},
 		{name: "one of another key", back: three, msg: 9, key: key + 1, received: at - 1, left: []uint64{1, 2, 3}},
 		{name: "one of another key within a lease", back: three, msg: 9, key: key + 1, received: at + lease, left: []uint64{1, 2, 3}},
-		{name: "one of another key a lease later", back: three, msg: 9, key: key + 1, received: at + lease + 2, left: []uint64{3}},
+		{name: "one of another key a lease after the first of them", back: three, msg: 9, key: key + 1, received: at + lease + 1, left: []uint64{1, 2, 3}},
+		{name: "one of another key a lease after the last of them", back: three, msg: 9, key: key + 1, received: at + lease + 3, left: []uint64{}},
+		{
+			// m1 has been handled and could not be acknowledged.
+			name: "one behind another that has been handled",
+			back: []sentBack{handled(m(1, 1, at)), m(3, 2, at+1)}, msg: 3, received: at, left: []uint64{1},
+		},
+		{
+			name: "one behind another that was handled long ago",
+			back: []sentBack{handled(m(1, 1, at)), m(3, 2, at+1)}, msg: 3, received: at + second + 1, left: []uint64{},
+		},
+		{
+			name: "one behind two others of which one has been handled",
+			back: []sentBack{handled(m(1, 1, at)), m(2, 2, at+1), m(3, 3, at+2)}, msg: 3, received: at, overtakes: true,
+		},
 		{
 			// Its route is a lane's name and says nothing of its order.
 			name: "one with no key", back: three, msg: 1, keyless: true, received: at - 1, left: []uint64{1, 2, 3},
@@ -222,6 +237,12 @@ func TestALaneRemembersWhatItGaveBack(t *testing.T) {
 			}
 			w := &laneWatch{route: dispatch.Keyed(tc.key), ordered: !tc.keyless, by: time.Duration(lease), received: tc.received}
 			l := guardedLane{back: slices.Clone(tc.back)}
+			for i := range l.back {
+				// As remember has it.
+				for _, b := range l.back[i:] {
+					l.back[i].last = max(l.back[i].last, b.at)
+				}
+			}
 			if got := l.overtakes(w, slices.IndexFunc(l.back, func(b sentBack) bool { return b.msg == tc.msg })); got != tc.overtakes {
 				t.Errorf("overtakes = %v, want %v", got, tc.overtakes)
 			}
@@ -343,8 +364,8 @@ func TestALaneLearnsNothingFromADeliveryItTurnsAway(t *testing.T) {
 	it.watch = laneWatch{h: h, gen: 1, route: dispatch.Keyed(7), ordered: true, by: time.Minute, received: at + 1}
 	l := &g.held[0]
 	l.back = []sentBack{
-		{order: 7, msg: g.identify(it) + 1, try: 1, nth: 2, at: at, over: at},
-		{order: 7, msg: g.identify(it), try: 2, nth: 1, at: at, over: at},
+		{order: 7, msg: g.identify(it) + 1, try: 1, nth: 2, at: at, over: at, last: at},
+		{order: 7, msg: g.identify(it), try: 2, nth: 1, at: at, over: at, last: at},
 	}
 	if !g.early(it) {
 		t.Error("the delivery is let through ahead of a message that went back after it")
@@ -358,6 +379,37 @@ func TestALaneLearnsNothingFromADeliveryItTurnsAway(t *testing.T) {
 	}
 	if n := g.trust.Load(); n != 8 {
 		t.Errorf("the lane trusts the count of %d more deliveries by one it let through, want twice its 4 slots", n)
+	}
+}
+
+// TestAHandledMessageHoldsNobodyUpAfterItWentBackAgain: a message that was handled
+// and could not be settled comes again, and goes back because an earlier one of its
+// key may still come. Once that one is there, the later ones have nobody to wait
+// for: the handled one keeps its place, and no more than that.
+func TestAHandledMessageHoldsNobodyUpAfterItWentBackAgain(t *testing.T) {
+	const at = int64(time.Hour)
+	g := guardOver(t, 4, false)
+	sent := func(body string, received int64) *runItem {
+		h := newExtensionLog(time.Minute)
+		it := &runItem{d: Delivery{handle: h, gen: 1}, received: Message{Body: []byte(body)}}
+		it.watch = laneWatch{h: h, gen: 1, route: dispatch.Keyed(7), ordered: true, by: time.Minute, received: received}
+		return it
+	}
+	first, handled, later := sent("first", at+3), sent("handled", at+1), sent("later", at+4)
+	went := func(it *runItem, at int64) sentBack { return sentBack{msg: g.identify(it), at: at, over: at} }
+	kept := went(handled, at)
+	kept.handled = true
+	g.remember(handled, kept, true)
+	g.remember(first, went(first, at), true)
+	if !g.early(handled) {
+		t.Fatal("the handled message is let through ahead of the first, which may still come")
+	}
+	g.remember(handled, went(handled, at+2), false)
+	if g.early(first) {
+		t.Error("the first message is turned away, want nothing ahead of it")
+	}
+	if g.early(later) {
+		t.Error("a later message is turned away for one that has been handled")
 	}
 }
 

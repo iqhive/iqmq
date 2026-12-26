@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -236,6 +237,7 @@ func (h *extensionLog) first() (time.Time, bool) {
 func (h *extensionLog) settle(uint32, settleOp, NackOptions) error { return nil }
 func (h *extensionLog) extend(uint32, time.Duration) error         { return nil }
 func (h *extensionLog) settled(uint32) bool                        { return false }
+func (h *extensionLog) lost(uint32) bool                           { return false }
 func (h *extensionLog) info() DeliveryInfo                         { return h.inf }
 func (h *extensionLog) native() any                                { return nil }
 func (h *extensionLog) active(uint32) bool                         { return !h.settling.Load() }
@@ -526,7 +528,7 @@ func TestLeaseSchedulerCloseWaitsForTheExtensionsInFlight(t *testing.T) {
 type busyExtensionLog struct {
 	*extensionLog
 	rtt      time.Duration
-	lost     bool
+	gone     bool
 	inflight *atomic.Int32
 	peak     *atomic.Int32
 }
@@ -538,10 +540,40 @@ func (h *busyExtensionLog) keep(ctx context.Context, gen uint32, by time.Duratio
 	time.Sleep(h.rtt)
 	h.inflight.Add(-1)
 	err := h.extensionLog.keep(ctx, gen, by)
-	if h.lost {
+	if h.gone {
 		return ErrLeaseLost
 	}
 	return err
+}
+
+// TestALeaseFoundLostEndsNoLaterThanWasKnown: the run asks for more of a lease that
+// ran out long ago, and learns that it is lost. A lane looks from the end of the
+// lease whether the message has come back (guardedLane.overtakes), so the time of
+// the question must not take the place of an earlier end.
+func TestALeaseFoundLostEndsNoLaterThanWasKnown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := newLeaseScheduler(t.Context(), clock.Real{}, true, time.Second, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.close()
+		var inflight, peak atomic.Int32
+		now := time.Now()
+		var tk leaseTicket
+		tk.mu.Lock()
+		tk.fill(&busyExtensionLog{
+			extensionLog: &extensionLog{inf: DeliveryInfo{ReceivedAt: now, LeaseExpires: now.Add(time.Second)}},
+			gone:         true, inflight: &inflight, peak: &peak,
+		}, 1, time.Second, s.at(now.Add(time.Second)))
+		tk.mu.Unlock()
+		time.Sleep(10 * time.Second)
+		if _, err := s.extend(&tk, false); !errors.Is(err, ErrLeaseLost) {
+			t.Fatalf("extend = %v, want the lease lost", err)
+		}
+		if ended, _ := s.release(&tk); ended != s.at(now.Add(time.Second)) {
+			t.Errorf("the lease ended %v after its delivery came, want 1s", time.Duration(ended-s.at(now)))
+		}
+	})
 }
 
 // TestLeaseSchedulerWakeSurvivesSlotsReusedWhileItExtends is a busy consumer
@@ -561,11 +593,11 @@ func TestLeaseSchedulerWakeSurvivesSlotsReusedWhileItExtends(t *testing.T) {
 		t.Fatal(err)
 	}
 	var inflight, peak atomic.Int32
-	lease := func(d time.Duration, lost bool) *Delivery {
+	lease := func(d time.Duration, gone bool) *Delivery {
 		now := time.Now()
 		return &Delivery{gen: 1, handle: &busyExtensionLog{
 			extensionLog: &extensionLog{inf: DeliveryInfo{ReceivedAt: now, LeaseExpires: now.Add(d)}},
-			rtt:          10 * time.Millisecond, lost: lost, inflight: &inflight, peak: &peak,
+			rtt:          10 * time.Millisecond, gone: gone, inflight: &inflight, peak: &peak,
 		}}
 	}
 	tks := make([]leaseTicket, n)

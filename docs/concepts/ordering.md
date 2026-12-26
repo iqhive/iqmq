@@ -65,7 +65,10 @@ later messages of its key. Messages of other keys on the lane stay and are
 handled. From there the order is the broker's to keep: RabbitMQ puts a message
 that comes back in its old place in the queue, as long as the consumer stays
 open. A later message of the key that the broker had already sent goes back too
-when it arrives, rather than being handled first.
+when it arrives, rather than being handled first. If the broker refuses to take a
+message back, or does not answer, the runner waits until that lease is over before it
+gives back the next. A broker that keeps the message longer than its lease can then
+send a later one first.
 
 **A message that waits holds up its lane first, and in the end the run.** The
 other lanes go on. But the messages that arrive behind it stay with the runner:
