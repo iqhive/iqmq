@@ -486,10 +486,12 @@ nats.go still reconnects meanwhile, because those closes need the connection,
 so a publication made during a reconnection still waits for its PubAck up to
 `Config.PublishTimeout`, as before. `Client.Shutdown` drains its consumers
 side by side, and calls `BeginClose` once every handle's own shutdown has
-returned and the publishers have shut down, right before `Backend.Close`;
-behind a consumer still draining under a longer bound another caller gave
-it, the publishers stay open until that drain has ended, is stuck or has been
-cut short by a `Close`, and `BeginClose` comes only then.
+returned and the publishers have shut down. A shutdown can return at its bound
+with the driver still closing that handle's source or sink; `Backend.Close`
+then follows once those closes have ended. Behind a consumer still draining
+under a longer bound another caller gave it, the publishers stay open until
+that drain has ended, is stuck or has been cut short by a `Close`, and
+`BeginClose` comes only then.
 
 **One window a `Close` cannot reach.** A pull consumer's request is outstanding
 for a whole batch, and `nats.go` drops what arrives after it unsubscribes, so

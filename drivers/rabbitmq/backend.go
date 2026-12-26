@@ -821,7 +821,8 @@ var _ mq.ClosingBackend = (*Backend)(nil)
 // shuts them down once the drain has ended, is stuck or has been cut short by
 // a Close, and calls BeginClose only then. A handle whose close another caller
 // began, a prompt Close or a publisher's Shutdown under a longer bound, may
-// still reach its source or sink after it.
+// still reach its source or sink after it. So may a handle whose driver was
+// still closing its source or sink when its shutdown's bound passed.
 //
 // An iqmq root older than v1.1.2 never calls it. It may run while handles are
 // still publishing and settling, and nothing reconnects after it.

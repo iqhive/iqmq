@@ -548,10 +548,12 @@ consumers on the default 10s took 200s. `Backend.Close` now begins every stop
 before it waits for any. The backend implements `mq.ClosingBackend`.
 `Client.Close` calls `Backend.BeginClose` before it closes any consumer or
 publisher. `Client.Shutdown` calls it once every handle's own shutdown has
-returned and the publishers have shut down, right before `Backend.Close`;
-behind a consumer still draining under a longer bound another caller gave
-it, the publishers stay open until that drain has ended, is stuck or has been
-cut short by a `Close`, and `BeginClose` comes only then. `BeginClose` sets
+returned and the publishers have shut down. A shutdown can return at its bound
+with the driver still closing that handle's source or sink; `Backend.Close`
+then follows once those closes have ended. Behind a consumer still draining
+under a longer bound another caller gave it, the publishers stay open until
+that drain has ended, is stuck or has been cut short by a `Close`, and
+`BeginClose` comes only then. `BeginClose` sets
 one deadline, `APITimeout` from then, that each consumer's close waits
 against, and sets every consumer's in-flight limit to zero, so nsqd sends
 nothing more. It stops no consumer, so what a consumer's handlers hold can

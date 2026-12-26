@@ -772,7 +772,8 @@ func (b *Backend) forget(src *source, s *sink) {
 // shuts them down once the drain has ended, is stuck or has been cut short by
 // a Close, and calls BeginClose only then. A handle whose close another caller
 // began, a prompt Close or a publisher's Shutdown under a longer bound, may
-// still reach its source or sink after it.
+// still reach its source or sink after it. So may a handle whose driver was
+// still closing its source or sink when its shutdown's bound passed.
 //
 // It starts one bound, closeTimeout from now, for the tidy-ups of the sources
 // that close after it: the round trips that look for entries the consumer
