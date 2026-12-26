@@ -238,6 +238,14 @@ func (p ContentTypePolicy) Valid() bool { return p < contentTypePolicyCount }
 //
 // A DecodeErrorFunc may settle the delivery itself; the runner does not
 // overrule a delivery that is already settled.
+//
+// Under mq.SettlementManual the runner acts on the error as well, because the
+// typed handler never saw the delivery and nobody else would settle it. A handler
+// of yours that calls a typed one and returns its error gives the delivery away
+// with it. The runner acks nothing in that mode, so a function that returns nil
+// there keeps the delivery and settles it, before it returns or later. On a source
+// that settles nothing (NATS Core) the runner does nothing in that mode, and the
+// message is lost.
 type DecodeErrorFunc func(ctx context.Context, d *mq.Delivery, err error) error
 
 // DeadLetter is the default DecodeErrorFunc: the delivery is dead-lettered
@@ -333,14 +341,26 @@ func noHandler[T any](h Handler[T]) bool {
 // Handle decodes the delivery and calls the typed handler.
 func (t *typedHandler[T]) Handle(ctx context.Context, d *mq.Delivery) error {
 	if err := t.checkContentType(d); err != nil {
-		return t.onFail(ctx, d, err)
+		return t.undecodable(ctx, d, err)
 	}
 	v, err := t.codec.Decode(d.Body)
 	if err != nil {
-		return t.onFail(ctx, d, err)
+		return t.undecodable(ctx, d, err)
 	}
 	td := Delivery[T]{Delivery: d, Value: v}
 	return t.h.Handle(ctx, &td)
+}
+
+// undecodable asks the policy what becomes of a delivery that did not decode, and
+// tells the runner that the typed handler was not given it. Under
+// mq.SettlementManual the runner leaves a handler's failures to the handler, and
+// such a delivery came back each time its lease ran out, for ever.
+func (t *typedHandler[T]) undecodable(ctx context.Context, d *mq.Delivery, err error) error {
+	err = t.onFail(ctx, d, err)
+	if err != nil && d.HandlerSettles() {
+		err = errcode.Unhandled(err)
+	}
+	return err
 }
 
 // checkContentType applies the policy to the delivery's declared content

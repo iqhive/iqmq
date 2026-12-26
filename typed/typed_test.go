@@ -573,6 +573,116 @@ func TestAnUndecodableMessageHaltsARunWithNoDeadLetterRoute(t *testing.T) {
 	}
 }
 
+// TestAnUndecodableBodyTakesTheFailurePolicyUnderManualSettlement: under
+// SettlementManual the runner leaves a handler's failures to the handler, and it
+// took a body that did not decode for one of them. The typed handler never saw
+// that delivery, so nobody settled it. It came back each time its lease ran out,
+// for ever: no attempt bound, no dead-letter topic and no halt ever reached it.
+func TestAnUndecodableBodyTakesTheFailurePolicyUnderManualSettlement(t *testing.T) {
+	type result struct {
+		c     *mq.ConsumerHandle
+		calls atomic.Int64 // of OnDecodeError
+		stop  func() error
+		ended <-chan error
+	}
+	start := func(t *testing.T, policy typed.DecodeErrorFunc, opts ...mq.RunOption) *result {
+		t.Helper()
+		cl, _ := memory.NewForTest(t, memory.TestTopics("orders", "orders.dlq"))
+		c, err := cl.Consumer(context.Background(), mq.ConsumerConfig{Topic: "orders", Subscription: "billing"})
+		if err != nil {
+			t.Fatalf("opening the consumer: %v", err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		r := &result{c: c}
+		h, err := typed.NewHandler(codec.JSON[Order](), typed.HandlerFunc[Order](func(context.Context, *typed.Delivery[Order]) error {
+			t.Error("the typed handler saw a message that did not decode")
+			return nil
+		}), typed.HandlerConfig{OnDecodeError: func(ctx context.Context, d *mq.Delivery, err error) error {
+			r.calls.Add(1)
+			return policy(ctx, d, err)
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		ended := make(chan error, 1)
+		go func() { ended <- c.Run(ctx, h, append(opts, mq.WithSettlement(mq.SettlementManual))...) }()
+		r.ended = ended
+		r.stop = func() error { cancel(); return <-ended }
+		t.Cleanup(cancel)
+		if err := cl.Publish(context.Background(), "orders", &mq.Message{ID: "bad", Body: []byte("not json at all")}); err != nil {
+			t.Fatalf("publishing: %v", err)
+		}
+		return r
+	}
+
+	t.Run("dead-lettered", func(t *testing.T) {
+		r := start(t, typed.DeadLetter, mq.WithDeadLetter("orders.dlq"))
+		waitFor(t, "the message to be dead-lettered", func() bool { return r.c.Stats().DeadLetterPublished == 1 })
+		if err := r.stop(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if st := r.c.Stats(); st.InFlight != 0 || r.calls.Load() != 1 {
+			t.Fatalf("%d in flight after %d attempts, want none after one", st.InFlight, r.calls.Load())
+		}
+	})
+
+	t.Run("halts without a route", func(t *testing.T) {
+		r := start(t, typed.DeadLetter)
+		select {
+		case err := <-r.ended:
+			var de *codec.DecodeError
+			if !errors.Is(err, mq.ErrPoisonMessage) || !errors.As(err, &de) {
+				t.Fatalf("Run = %v, want ErrPoisonMessage with the codec's own error", err)
+			}
+			var pe *mq.PoisonError
+			if !errors.As(err, &pe) {
+				t.Fatalf("Run = %v, want a *PoisonError", err)
+			}
+			if _, ok := pe.Err.(*mq.ControlError); !ok { //nolint:errorlint // its own type is the question
+				t.Errorf("PoisonError.Err is a %T, want the error that the policy returned", pe.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the run goes on, and nobody settles the message")
+		}
+	})
+
+	t.Run("discarded", func(t *testing.T) {
+		r := start(t, typed.Discard)
+		waitFor(t, "the message to be acked", func() bool { return r.c.Stats().Acked == 1 })
+		if err := r.stop(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("retried until the attempts are gone", func(t *testing.T) {
+		r := start(t, typed.Fail, mq.WithDeadLetter("orders.dlq"), mq.WithMaxAttempts(3),
+			mq.WithRetryBackoff(mq.ConstantBackoff(0)))
+		waitFor(t, "the message to be dead-lettered", func() bool { return r.c.Stats().DeadLetterPublished == 1 })
+		if err := r.stop(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if n := r.calls.Load(); n != 3 {
+			t.Fatalf("dead-lettered after %d attempts, want 3", n)
+		}
+	})
+
+	t.Run("left to a function that returns nil", func(t *testing.T) {
+		kept := make(chan *mq.Delivery, 1)
+		r := start(t, func(_ context.Context, d *mq.Delivery, _ error) error {
+			kept <- d
+			return nil
+		}, mq.WithDeadLetter("orders.dlq"))
+		d := <-kept
+		if err := r.stop(); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if err := d.Ack(); err != nil {
+			t.Fatalf("Ack of the delivery the function kept: %v", err)
+		}
+	})
+}
+
 // TestANilHandlerFuncIsRefusedAtConstruction is the nil handler that is not
 // a nil interface. A nil HandlerFunc converted to Handler, and the nil fn
 // typed.Run converts, passed NewHandler's h == nil check, so the first

@@ -92,7 +92,9 @@ const (
 	// and failure policies, as it does under SettlementAuto; a failure the
 	// handler returned stays the handler's, whatever directive it carries. A
 	// chain the caller composed into the handler itself is the handler to
-	// the runner, and its failures are the handler's. A
+	// the runner, and its failures are the handler's. A body that did not
+	// decode for a handler of package typed is not: that handler never saw
+	// it, so it takes the policies as well. A
 	// handler that panics before it settles its delivery leaves no one to
 	// settle it, so the delivery takes the failure policy, as a recovered
 	// panic does under SettlementAuto. Halt, and a failure (a panic
@@ -1532,7 +1534,8 @@ func (r *runner) settle(it *runItem, d *Delivery, err error) bool {
 //     SettlementAuto. Read as the handler's, a body the middleware could not
 //     decrypt, decompress or check out stayed in flight until its lease ran
 //     out, came back and failed again, for ever: no attempt bound, no
-//     dead-letter route and no halt ever reached it;
+//     dead-letter route and no halt ever reached it. A body that did not
+//     decode for a typed handler is the same;
 //   - a recovered panic ended the handler that owned the delivery, so one it
 //     left unsettled takes the failure policy, as a panic does under
 //     SettlementAuto, rather than staying in flight with nobody to settle it;
@@ -1553,8 +1556,10 @@ func (r *runner) settleManual(it *runItem, given *Delivery, err error) bool {
 	if err == nil {
 		return false
 	}
+	handled := r.handlerGiven(given, err)
+	err = errcode.Unmarked(err)
 	directive, delay := DirectiveOf(err)
-	return r.settleManualAs(it, err, directive, delay, r.handlerGiven(given))
+	return r.settleManualAs(it, err, directive, delay, handled)
 }
 
 // settleManualAs is settleManual with the directive already read from err,
@@ -1573,9 +1578,11 @@ func (r *runner) settleManualAs(it *runItem, err error, directive Directive, del
 }
 
 // handlerGiven reports whether the chain gave the handler the delivery
-// given: always with no middleware, and otherwise when reaching marked it.
-func (r *runner) handlerGiven(given *Delivery) bool {
-	return len(r.cfg.mw) == 0 || given.handlerReached
+// given: always with no middleware, and otherwise when reaching marked it. A
+// typed handler gives the application's nothing that does not decode, and says
+// so in err, which the chain failed the delivery with (errcode.Unhandled).
+func (r *runner) handlerGiven(given *Delivery, err error) bool {
+	return (len(r.cfg.mw) == 0 || given.handlerReached) && !errcode.IsUnhandled(err)
 }
 
 // reaching is the handler under SettlementManual with middleware: it marks
