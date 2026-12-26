@@ -43,7 +43,9 @@ The middleware acks a `StatusDuplicate` delivery itself, so it is settled under
 `mq.SettlementManual` too. It commits the claim only when the handler returned
 nil and either acked the delivery or left it to the runner. A handler that
 nacks or rejects its own delivery and returns nil has asked for the message
-again, so its claim is aborted and the redelivery is processed.
+again, so its claim is aborted and the redelivery is processed. Return the error
+if that call fails: nothing was settled then, and a handler that drops the error
+and returns nil counts as done.
 
 The middleware decides as your handler returns and cannot see a settlement
 made after that. Under `mq.SettlementManual` your handler may keep the

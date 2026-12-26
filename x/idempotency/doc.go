@@ -54,7 +54,9 @@
 // ([mq.Delivery.Acked]). A handler that nacks or rejects its own delivery and
 // returns nil has asked for the message again, so its claim is aborted, as
 // for a failure, and the redelivery is processed rather than skipped as a
-// duplicate.
+// duplicate. It has to return the error of a Nack that fails: nothing was settled
+// then, and with the error dropped and nil returned the delivery looks like one
+// that is done.
 //
 // [Middleware] decides as the handler returns, and cannot see a settlement
 // made after that. Under mq.SettlementManual a handler may keep its delivery

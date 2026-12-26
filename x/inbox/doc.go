@@ -48,7 +48,8 @@
 // for the message again, so its transaction is rolled back -- the record and
 // whatever the handler wrote with it -- and the redelivery runs the handler
 // again. One that acks its own delivery, or leaves the settlement to the
-// runner, commits.
+// runner, commits. So does one that drops the error of a Nack that failed and
+// returns nil: nothing was settled, and the delivery looks like one that is done.
 //
 // An Ack from inside the handler reaches the broker before the transaction
 // commits, and nothing can take it back. If the commit then fails (a

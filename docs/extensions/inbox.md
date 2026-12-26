@@ -57,7 +57,8 @@ never finished.
 
 A handler that nacks or rejects its own delivery and returns nil is rolled
 back the same way, record and writes together, so the redelivery it asked for
-runs it again. A duplicate is acked by the middleware itself, so it is settled
+runs it again. Return the error if that call fails: nothing was settled then, and
+a handler that drops the error and returns nil is recorded as done. A duplicate is acked by the middleware itself, so it is settled
 under `mq.SettlementManual` too.
 
 Do not ack from inside the handler. The Ack reaches the broker before the

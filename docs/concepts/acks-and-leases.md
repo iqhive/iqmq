@@ -163,12 +163,14 @@ handler, so the runner holds it or gives it back exactly as it does under
 `x/encrypt` could not open or a payload `x/claimcheck` found gone: unless the
 middleware settled it, it takes the retry and failure policies as under
 `SettlementAuto`, so it is retried, dead-lettered or halted on instead of
-coming back each time its lease runs out. A failure your handler returned
-stays yours, whatever directive it carries, and so does every failure of a
-chain you composed into the handler yourself (`mq.Chain(...)(h)`): to the
-runner that chain is the handler. A handler that panics before it settles its delivery leaves
-nobody to settle it, so the delivery takes the failure policy, as a panic
-does under `SettlementAuto`. `mq.Halt` and a failure under
+coming back each time its lease runs out. A body that did not decode for a
+handler of package `typed` takes the policies too, because your function never
+saw it. Only on NATS Core, which settles nothing, is such a message lost in this
+mode. Any other failure your handler returned stays yours, whatever directive it
+carries, and so does every other failure of a chain you composed into the handler
+yourself (`mq.Chain(...)(h)`): to the runner that chain is the handler. A handler
+that panics before it settles its delivery leaves nobody to settle it, so the
+delivery takes the failure policy, as a panic does under `SettlementAuto`. `mq.Halt` and a failure under
 `mq.OrderingStopOnFailure` (a panic included) stop the runner, whether or not
 your handler settled the delivery first, and the delivery stays yours.
 
@@ -184,7 +186,11 @@ Middleware wrapped around your handler can see what the handler did.
 `d.Settled()` is true after any successful settlement, and `d.Acked()` only
 after an Ack. A handler that nacks or rejects its own delivery and returns nil
 has asked for the message again, so a middleware that records the work as done
-(an idempotency key, an inbox entry) checks `Acked`, not `Settled`. Under
+(an idempotency key, an inbox entry) checks `Acked`, not `Settled`. If you nack
+or reject in your handler, return the error that call gives you. A Nack that
+failed has settled nothing, and if you drop its error and return nil, the message
+counts as done: the middleware keeps its record, and a redelivery is acked as a
+duplicate. Under
 `BufferReuse` both answer for your delivery for as long as the runner holds
 it, which covers the handler, its middleware and the runner's own settlement.
 

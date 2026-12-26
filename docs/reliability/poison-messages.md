@@ -244,8 +244,10 @@ lease ran out, or for ever on a driver with no lease. A delivery a middleware
 given to `mq.WithMiddleware` failed before your handler was given it is not
 your handler's either, so an unsettled one takes the retry and failure
 policies: a payload `x/claimcheck` found gone is dead-lettered on its first
-attempt, or halts the run, in both modes. A chain you compose into the
-handler yourself is the handler to the runner, and its failures stay yours.
+attempt, or halts the run, in both modes. So is a body that did not decode for
+a handler of package `typed`, except on NATS Core. That settles nothing, and such
+a message is lost there under `mq.SettlementManual`. A chain you compose into the
+handler yourself is the handler to the runner, and its other failures stay yours.
 A handler that panics
 under `mq.SettlementManual` has left nobody to settle its delivery, so an
 unsettled one takes the failure policy, as it does under `mq.SettlementAuto`.

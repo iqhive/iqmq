@@ -77,7 +77,9 @@ type DedupConfig struct {
 	// ForgetOnFailure removes the key again when the handler fails, so that
 	// the broker's redelivery is processed rather than suppressed. A handler
 	// that settles its own delivery with a Nack or a Reject and returns nil
-	// has failed it too; one that acks it has not. One that keeps its
+	// has failed it too; one that acks it has not. If the Nack itself fails, the
+	// handler has to return the error: nothing was settled, and with nil the
+	// delivery looks like one that is done. One that keeps its
 	// delivery under mq.SettlementManual and returns before settling it is
 	// treated as one that failed, since a later Nack is its to make.
 	//
