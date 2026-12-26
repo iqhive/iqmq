@@ -520,7 +520,8 @@ func (s *Server) violate(err error) {
 // isGone reports whether err is a connection ending rather than a fault.
 func isGone(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "connection reset by peer")
+		errors.Is(err, net.ErrClosed) || strings.Contains(err.Error(), "connection reset by peer") ||
+		strings.Contains(err.Error(), "broken pipe")
 }
 
 // MaxDeclaredBody is the largest body a client may DECLARE in a

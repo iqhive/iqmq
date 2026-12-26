@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -495,5 +496,46 @@ func TestStopReadingHoldsEveryFrameUntilResumed(t *testing.T) {
 	}
 	if got := srv.Violations(); len(got) != 0 {
 		t.Errorf("the server recorded %v", got)
+	}
+}
+
+// TestAClientThatClosesUnderADeliveryIsNoViolation is a client that closes its
+// socket while the server still has messages for it. That ends a connection and
+// breaks no rule of the protocol, so [Server.Violations] leaves it out. The
+// first write after the close succeeds and a later one fails with "broken pipe",
+// where isGone knew only "connection reset by peer". The server delivers from
+// the connection's own reader here, which cannot read the close meanwhile.
+func TestAClientThatClosesUnderADeliveryIsNoViolation(t *testing.T) {
+	t.Parallel()
+	srv := serve(t, Options{})
+	closed, ended := make(chan struct{}), make(chan error, 1)
+	release := sync.OnceFunc(func() { close(closed) })
+	defer release()
+	srv.OnSubscribe("orders", func() {
+		<-closed
+		for deadline := time.Now().Add(testBudget); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			if _, err := srv.Deliver("orders", Message{Body: []byte("backlog")}); err != nil {
+				ended <- err
+				return
+			}
+		}
+		ended <- nil
+	})
+	c := connected(t, srv)
+	if _, err := c.Subscribe("orders", gostomp.AckAuto); err != nil {
+		t.Fatalf("subscribing: %v", err)
+	}
+	if err := srv.WaitSubscribed("orders", 1, testBudget); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.MustDisconnect(); err != nil {
+		t.Fatalf("closing the client's socket: %v", err)
+	}
+	release()
+	if err := <-ended; err == nil {
+		t.Fatalf("the server could still write to the client's socket %v after it closed", testBudget)
+	}
+	if got := srv.Violations(); len(got) != 0 {
+		t.Errorf("the server recorded %v for a client that closed its socket", got)
 	}
 }
