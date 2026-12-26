@@ -9,6 +9,7 @@ import (
 
 	mq "github.com/iqhive/iqmq"
 	"github.com/iqhive/iqmq/internal/engine"
+	"github.com/iqhive/iqmq/internal/settlement"
 )
 
 // The source implements the mandatory consumption surface and the optional
@@ -20,6 +21,7 @@ var (
 	_ mq.Source           = (*source)(nil)
 	_ mq.DeadlineExtender = (*settler)(nil)
 	_ mq.Settler          = (*settler)(nil)
+	_ settlement.Dropper  = (*source)(nil)
 )
 
 // source is one open subscription: the engine consumer, the claim buffer a
@@ -201,6 +203,10 @@ func (src *source) refuse(cl *engine.Claim[*mq.Message]) {
 	}
 	_ = src.cons.Nack(cl.Env, cl.Gen, delay)
 }
+
+// DropsAfter is the topic's MaxAttempts where a record that has used them up is
+// discarded, and zero where it goes to a dead-letter topic (settlement.Dropper).
+func (src *source) DropsAfter() int { return src.sub.DropsAfter() }
 
 // Settler settles this source's deliveries. There is one per source
 // and it may be called concurrently with a fetch.

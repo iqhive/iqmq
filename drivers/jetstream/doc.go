@@ -83,6 +83,10 @@
 // CodeNotFound and settles nothing until a consumer of the dead-letter topic
 // exists.
 //
+// After the last delivery that the durable's MaxDeliver allows, the server sends
+// the message to nobody again. So a Reject of that delivery makes the copy
+// however late it is, and sends no Term once the lease is over.
+//
 // # Maturity and tier
 //
 // Tier 1 (core, tested against a pinned container in `make integration`). The

@@ -135,6 +135,15 @@ func handle(t *testing.T, cons *mq.ConsumerHandle, d time.Duration, opts ...mq.R
 	}
 }
 
+// needsLeasesOfWhatWaits skips a test whose messages wait for a worker for most of
+// their lease, in a build with a root module whose runs let those leases end.
+func needsLeasesOfWhatWaits(t *testing.T) {
+	t.Helper()
+	if v, old := RootModuleBeforeForTest(t, "v1.1.7"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	}
+}
+
 // loopOf is the consume loop a source pulls with.
 func loopOf(src *source) js.ConsumeContext {
 	src.loopMu.Lock()
@@ -145,7 +154,8 @@ func loopOf(src *source) js.ConsumeContext {
 // TestReconnectionsCostABusyConsumerNothing has the connection come back ten
 // times while a backlog drains, on a durable whose MaxAckPending is above the
 // prefetch. With a MaxDeliver of 1, a message whose lease ends before the
-// handler has it is gone, and so is one sent to a loop that has gone.
+// handler has it can no longer be acknowledged, and one sent to a loop that has
+// gone is lost. So the acknowledgements are counted, and not the handler's runs.
 func TestReconnectionsCostABusyConsumerNothing(t *testing.T) {
 	const (
 		backlog  = 3000
@@ -168,8 +178,9 @@ func TestReconnectionsCostABusyConsumerNothing(t *testing.T) {
 		}
 		time.Sleep(backlog*handling + 45*time.Second)
 		stop()
-		if n := handled.Load(); n != backlog {
-			t.Errorf("with %d reconnections while they were handled, %d of %d messages reached the handler", events, n, backlog)
+		if n := cons.Stats().Acked; n != backlog {
+			t.Errorf("with %d reconnections while they were handled, %d of %d messages are acknowledged, and %d reached the handler",
+				events, n, backlog, handled.Load())
 		}
 		if err := cons.Close(); err != nil {
 			t.Errorf("Close: %v", err)
@@ -182,8 +193,10 @@ func TestReconnectionsCostABusyConsumerNothing(t *testing.T) {
 // backlog come. The library holds no more than it always does, but the driver
 // cannot tell, and counts on ten prefetches in front of a message. So the loop
 // has to go while the driver can still believe that what it holds is in time.
-// With a MaxDeliver of 1, a message the driver takes to be late is gone.
+// With a MaxDeliver of 1, a message the driver takes to be late can no longer be
+// acknowledged.
 func TestABacklogIsInTimeAfterHeartbeatsMissedInAnOutage(t *testing.T) {
+	needsLeasesOfWhatWaits(t)
 	const (
 		backlog  = 1500
 		handling = 50 * time.Millisecond
@@ -205,8 +218,9 @@ func TestABacklogIsInTimeAfterHeartbeatsMissedInAnOutage(t *testing.T) {
 		handled, stop := handle(t, cons, handling)
 		time.Sleep(backlog*handling + 45*time.Second)
 		stop()
-		if n := handled.Load(); n != backlog {
-			t.Errorf("after %d missed heartbeats, %d of %d messages reached the handler", missed, n, backlog)
+		if n := cons.Stats().Acked; n != backlog {
+			t.Errorf("after %d missed heartbeats, %d of %d messages are acknowledged, and %d reached the handler",
+				missed, n, backlog, handled.Load())
 		}
 		if err := cons.Close(); err != nil {
 			t.Errorf("Close: %v", err)
@@ -413,15 +427,21 @@ func TestAReconnectionLosesNothingToAListenerOnEveryInbox(t *testing.T) {
 		consumers     int
 		handling      time.Duration
 		atOnce, after int
+		// slow says that the messages are in time only because the run keeps the
+		// leases of what waits.
+		slow bool
 	}{
-		{"a reconnection", reconnects, mq.DefaultPrefetch, 1, 50 * time.Millisecond, 400, 1200},
-		{"a missed heartbeat", func(t *testing.T, w *bubble) { w.missHeartbeat(t) }, mq.DefaultPrefetch, 1, 50 * time.Millisecond, 400, 1200},
-		{"a MaxAckPending above the prefetch", reconnects, 1000, 1, 50 * time.Millisecond, 400, 1200},
-		{"handlers that need most of the lease", reconnects, 1000, 1, 65 * time.Millisecond, 400, 600},
-		{"a MaxAckPending of three prefetches", reconnects, 3 * mq.DefaultPrefetch, 1, 40 * time.Millisecond, 900, 0},
-		{"three consumers that share the durable", reconnects, 1000, 3, 45 * time.Millisecond, 3000, 0},
+		{"a reconnection", reconnects, mq.DefaultPrefetch, 1, 50 * time.Millisecond, 400, 1200, false},
+		{"a missed heartbeat", func(t *testing.T, w *bubble) { w.missHeartbeat(t) }, mq.DefaultPrefetch, 1, 50 * time.Millisecond, 400, 1200, false},
+		{"a MaxAckPending above the prefetch", reconnects, 1000, 1, 50 * time.Millisecond, 400, 1200, false},
+		{"handlers that need most of the lease", reconnects, 1000, 1, 65 * time.Millisecond, 400, 600, true},
+		{"a MaxAckPending of three prefetches", reconnects, 3 * mq.DefaultPrefetch, 1, 40 * time.Millisecond, 900, 0, false},
+		{"three consumers that share the durable", reconnects, 1000, 3, 45 * time.Millisecond, 3000, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.slow {
+				needsLeasesOfWhatWaits(t)
+			}
 			inBubble(t, func(t *testing.T, w *bubble) {
 				cfg := mq.ConsumerConfig{Topic: "t", Subscription: "w"}
 				w.durable(t, cfg, tc.maxPending)
@@ -436,11 +456,10 @@ func TestAReconnectionLosesNothingToAListenerOnEveryInbox(t *testing.T) {
 					consumers = append(consumers, cons)
 				}
 				tc.event(t, w)
-				handled := make([]*atomic.Int64, 0, len(consumers))
 				stops := make([]func(), 0, len(consumers))
 				for _, cons := range consumers {
-					runs, stop := handle(t, cons, tc.handling)
-					handled, stops = append(handled, runs), append(stops, stop)
+					_, stop := handle(t, cons, tc.handling)
+					stops = append(stops, stop)
 				}
 				// More than the handlers can take at once, and then fewer.
 				w.publish(t, tc.atOnce)
@@ -449,18 +468,83 @@ func TestAReconnectionLosesNothingToAListenerOnEveryInbox(t *testing.T) {
 					w.publish(t, 1)
 				}
 				time.Sleep(time.Duration(tc.atOnce)*tc.handling + time.Minute)
-				total := int64(0)
+				acked := int64(0)
 				for i, stop := range stops {
 					stop()
-					total += handled[i].Load()
+					acked += consumers[i].Stats().Acked
 				}
-				if sent := int64(tc.atOnce + tc.after); total != sent {
-					t.Errorf("the handlers ran for %d of %d messages", total, sent)
+				if sent := int64(tc.atOnce + tc.after); acked != sent {
+					t.Errorf("%d of %d messages are acknowledged", acked, sent)
 				}
 				for _, cons := range consumers {
 					if err := cons.Close(); err != nil {
 						t.Errorf("Close: %v", err)
 					}
+				}
+			})
+		})
+	}
+}
+
+// TestALastDeliveryReachesItsHandlerHoweverLongItWaited has messages wait in the
+// client library and the ring until the lease of their last delivery is over: behind
+// a handler that is slow for the durable's MaxAckPending, and behind what the library
+// asked for after reconnections. The server sends such a message to nobody again. So
+// the handler gets it late, and its ack is refused, but no message goes unseen.
+//
+// A new consume loop can cost a message all the same, because what the server sends as
+// the old one ends reaches nobody ([source.replaceLoop]). So the scenes with
+// reconnections have a few to spare.
+func TestALastDeliveryReachesItsHandlerHoweverLongItWaited(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		maxDeliver int
+		maxPending int
+		reconnects int
+		backlog    int
+		handling   time.Duration
+		spare      int
+	}{
+		{"a slow handler", 5, 1000, 0, 600, time.Second, 0},
+		{"reconnections", 1, 1000, 8, 3000, 50 * time.Millisecond, 5},
+		{"reconnections with no MaxAckPending", 1, -1, 20, 3000, 50 * time.Millisecond, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.handling == time.Second {
+				needsLeasesOfWhatWaits(t)
+			}
+			inBubble(t, func(t *testing.T, w *bubble) {
+				cfg := mq.ConsumerConfig{Topic: "t", Subscription: "w"}
+				w.durable(t, cfg, tc.maxPending)
+				w.update(t, func(c *js.ConsumerConfig) { c.MaxDeliver = tc.maxDeliver })
+				cons, err := w.client.Consumer(t.Context(), cfg)
+				if err != nil {
+					t.Fatalf("Consumer: %v", err)
+				}
+				for range tc.reconnects {
+					w.reconnect(t)
+				}
+				w.publish(t, tc.backlog)
+				seen := map[string]bool{}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Duration(tc.backlog)*tc.handling+time.Minute)
+				defer cancel()
+				if err := cons.Run(ctx, mq.HandlerFunc(func(_ context.Context, d *mq.Delivery) error {
+					seen[string(d.Body)] = true
+					time.Sleep(tc.handling)
+					return nil
+				})); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("Run: %v", err)
+				}
+				acked := cons.Stats().Acked
+				if len(seen) < tc.backlog-tc.spare {
+					t.Errorf("%d of %d messages reached the handler, and %d are acknowledged", len(seen), tc.backlog, acked)
+				}
+				// After reconnections they can all be in time, if the loop goes early.
+				if tc.reconnects == 0 && acked == int64(tc.backlog) {
+					t.Error("every message came in time, so this test shows nothing")
+				}
+				if err := cons.Close(); err != nil {
+					t.Errorf("Close: %v", err)
 				}
 			})
 		})

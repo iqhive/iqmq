@@ -480,6 +480,10 @@ func (s *envelopeSource) Settler() mq.Settler { return s.src.Settler() }
 // envelope changes nothing about what a requeue takes back.
 func (s *envelopeSource) RequeueWithdraws() bool { return settlement.Withdraws(s.src) }
 
+// DropsAfter is the wrapped source's answer (settlement.Dropper), which the
+// envelope has no part in either.
+func (s *envelopeSource) DropsAfter() int { return settlement.DropsAfter(s.src) }
+
 // Close closes the wrapped source.
 func (s *envelopeSource) Close() error { return s.src.Close() }
 

@@ -48,6 +48,8 @@ type queueBroker struct {
 	// most. It drops one that comes back from the last, or that is not
 	// acknowledged within its lease then.
 	limit uint32
+	// tells reports that the source says what the limit is (settlement.Dropper).
+	tells bool
 	// keeps reports that the driver's settler has a Keep as well.
 	keeps bool
 	// groups reports that the broker sends nothing of a key while a message of it
@@ -296,6 +298,13 @@ func (s queueSource) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, e
 func (s queueSource) Close() error { return nil }
 
 func (s queueSource) RequeueWithdraws() bool { return s.b.withdraws }
+
+func (s queueSource) DropsAfter() int {
+	if !s.b.tells {
+		return 0
+	}
+	return int(s.b.limit)
+}
 
 func (s queueSource) Settler() mq.Settler {
 	switch extending := (extendingQueueSettler{queueSettler(s)}); {

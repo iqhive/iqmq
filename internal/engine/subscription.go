@@ -1023,6 +1023,16 @@ func (s *Subscription[P]) exhausted(e *Envelope[P]) bool {
 	return s.maxAttempts > 0 && e.attempts >= s.maxAttempts
 }
 
+// DropsAfter is how many deliveries a record has before it is discarded, and zero
+// when nothing limits them or the record goes to a dead-letter topic then
+// (lane.deadLetter).
+func (s *Subscription[P]) DropsAfter() int {
+	if _, err := s.dlqTopic(); err == nil {
+		return 0
+	}
+	return int(min(s.maxAttempts, math.MaxInt32))
+}
+
 // retained returns the number of records the topic keeps for replay.
 func (s *Subscription[P]) retained() int {
 	n, _ := s.topic.Retained()

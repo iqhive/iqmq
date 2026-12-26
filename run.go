@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/iqhive/iqmq/internal/errcode"
 	"github.com/iqhive/iqmq/internal/leasectx"
 	"github.com/iqhive/iqmq/internal/lifecycle"
+	"github.com/iqhive/iqmq/internal/settlement"
 )
 
 // DefaultDrainTimeout is how long a shutting-down runner waits for the
@@ -1106,6 +1108,7 @@ func newRunner(ctx context.Context, c *ConsumerHandle, h Handler, bh BatchHandle
 			whole:   ordered || cfg.leaseLead > 0,
 			extends: r.extends,
 			manual:  cfg.settlement == SettlementManual,
+			dropsAt: settlement.DropsAfter(c.src),
 		})
 	}
 	return r, nil
@@ -1317,7 +1320,7 @@ func (r *runner) handle(it *runItem) {
 			return
 		}
 	}
-	if r.stopped() {
+	if r.stopped(it) {
 		r.passOver(it)
 		return
 	}
@@ -1379,8 +1382,8 @@ func owned(d *Delivery, settleable bool) *Delivery {
 	return c
 }
 
-// stopped reports that the runner has halted, and that a delivery its worker
-// has come to since goes back unhandled (passOver).
+// stopped reports that the runner has halted, and that what its worker has come
+// to since, a delivery or a batch, goes back unhandled (passOver).
 //
 // A halted runner does not start handling another delivery: the halt is the
 // runner saying it has stopped, and a message it has not looked at is the
@@ -1395,15 +1398,20 @@ func owned(d *Delivery, settleable bool) *Delivery {
 // So it is in a run that keeps an order, or the leases of what waits, once its
 // handlers have been cut (cutHandlers). One lane may hold everything the run
 // has, and each of those would be given a context that has ended, one after
-// another, by a handler that may not look at it.
-func (r *runner) stopped() bool {
+// another, by a handler that may not look at it. That is still better for a last
+// delivery than to have the broker drop the message (drops).
+func (r *runner) stopped(items ...*runItem) bool {
 	select {
 	case <-r.halted:
 		return true
 	default:
-		return r.cutEnds && r.cut()
+		return r.cutEnds && r.cut() && !slices.ContainsFunc(items, r.drops)
 	}
 }
+
+// drops reports whether the broker drops the message if the delivery in slot it goes
+// back, which its worker has come to and no handler has been given (laneGuard.drops).
+func (r *runner) drops(it *runItem) bool { return r.guard != nil && r.guard.drops(&it.d) }
 
 // ordered reports that the run keeps an order on its lanes, for deliveries that
 // can be given back.

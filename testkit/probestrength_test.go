@@ -132,8 +132,10 @@ func (s *rewiredSource) Settler() mq.Settler {
 	return s.settler(inner)
 }
 
-// RequeueWithdraws passes the source's own answer on.
+// RequeueWithdraws and DropsAfter pass the source's own answers on.
 func (s *rewiredSource) RequeueWithdraws() bool { return settlement.Withdraws(s.Source) }
+
+func (s *rewiredSource) DropsAfter() int { return settlement.DropsAfter(s.Source) }
 
 // ignoredExtend is a settler that accepts every lease extension and moves
 // nothing: the defect a lease probe that only reads Extend's answer cannot see.

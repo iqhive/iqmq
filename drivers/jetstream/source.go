@@ -52,6 +52,10 @@ type source struct {
 	meta         metadataMode
 	ackWait      time.Duration
 
+	// dropsAt is after how many deliveries the server drops a message, and
+	// zero when it does not ([source.DropsAfter]).
+	dropsAt int
+
 	// backoff is the durable's BackOff, which the server uses in place of
 	// AckWait when it has one (see [source.leaseOf]). It is empty for a
 	// durable without one, which is every durable this driver creates.
@@ -68,7 +72,8 @@ type source struct {
 	// allowed is how many messages the durable lets go unacknowledged: its
 	// MaxAckPending, or math.MaxInt without one. Where that is no more than
 	// batch, what the client library asks for past its count brings no more
-	// messages, so its consume loop stays ([source.late]).
+	// messages, so its consume loop stays ([source.late]), unless a handler
+	// hangs while the durable has a MaxDeliver ([source.askedAgain]).
 	allowed int
 
 	// loopMu guards consume, the consume loop the source pulls with, and
@@ -98,6 +103,11 @@ type source struct {
 	// allows ([source.pulledAgain]).
 	reconnected uint64
 	repulls     atomic.Uint64
+
+	// callbacks counts the starts and the ends of the consume callback. It is odd
+	// while the callback has a message, and stands still while it waits with one
+	// ([source.askedAgain]).
+	callbacks atomic.Uint64
 
 	// undecoded counts the messages this source can neither decode nor
 	// settle, and stuck is set while they hold the durable's whole window
@@ -161,6 +171,10 @@ type held struct {
 	// lease scheduler's goroutine while a settlement reads it from the
 	// handler's.
 	expires atomic.Int64
+
+	// out reports that Fetch has handed the delivery out ([source.freeSpent]), and
+	// spent that it was the last of its record and has lost its slot there.
+	out, spent atomic.Bool
 }
 
 // newSource creates or binds the durable pull consumer and wires its callback
@@ -171,7 +185,8 @@ type held struct {
 // what makes the prefetch a real bound rather than a client-side buffer. The
 // server will not deliver an unacked message past it, the ring holds at most the
 // prefetch, and blocking in the callback therefore stops the server rather than
-// filling memory.
+// filling memory. With a MaxDeliver the server no longer counts a message once the lease
+// of its last delivery is over, and [source.askedAgain] is the bound.
 func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, filter string, meta metadataMode) (*source, error) {
 	policy, seq, at, err := deliverPolicy(cfg.Start)
 	if err != nil {
@@ -232,6 +247,7 @@ func (b *Backend) newSource(ctx context.Context, cfg mq.SourceConfig, filter str
 		_ = src.push.Close()
 		return nil, b.errs.Map(mq.OpOpen, cfg.Topic, cfg.Subscription, err)
 	}
+	src.dropsAt = dropsAfter(consumer.CachedInfo())
 	src.consumer = consumer
 	// The counts first, then the last error. A refusal heard between the two
 	// reads then shows in both or in the last error alone, never in the
@@ -557,8 +573,8 @@ func (b *Backend) createOrBindConsumer(ctx context.Context, cfg js.ConsumerConfi
 // An unlimited MaxAckPending bounds nothing on the server, so the table keeps
 // the prefetch's size and is the bound itself: a delivery that finds it full
 // holds up the consume callback until a slot is free ([source.claimSlot]).
-// The durable's MaxDeliver needs nothing here, because only the server counts
-// deliveries against it.
+// The durable's MaxDeliver tells this source which delivery of a message is its
+// last ([source.last]).
 //
 // The server refuses a pull that asks for more messages than the durable's
 // MaxRequestBatch, or that waits longer than its MaxRequestExpires, and the
@@ -667,7 +683,9 @@ func (s *source) leaseOf(delivered uint64) time.Duration {
 // the leases of the messages that waited behind it.
 func (s *source) onMessage(m js.Msg) {
 	start := s.b.now()
+	s.callbacks.Add(1)
 	s.handle(m, earliestArrival(&s.arrivals, start))
+	s.callbacks.Add(1)
 	pulled := s.pulledAgain()
 	countCallback(&s.arrivals, pulled, start, s.b.now())
 	if s.late(m, pulled) {
@@ -731,7 +749,7 @@ func (s *source) startConsume() error {
 //
 // Taking a loop down can cost messages as well ([source.replaceLoop]), so how
 // long m may have waited in the library depends on the loop. The losses below
-// are with a MaxDeliver of 1.
+// are with a MaxDeliver of 1, and count what a handler gets too late to settle.
 //
 // Where it costs nothing ([source.answered]), a quarter of a lease is enough, so
 // that the next reconnection finds little there. A backlog of 3,000 at 45ms
@@ -818,6 +836,37 @@ func (s *source) renew(wait time.Duration) <-chan struct{} {
 		s.renewing = nil
 	})
 	return drains
+}
+
+// askedAgain is told that the client library has asked for a whole prefetch again. If the
+// callback has a message in hand, and still has the same one when that request is about to
+// end, the consume loop is replaced.
+//
+// The library asks at every reconnection. One that comes while the callback waits arms its
+// heartbeat monitor too, and from then on it asks every two heartbeats for as long as the
+// callback waits. The server has an answer each time, whatever the MaxAckPending: the same
+// messages again once their leases are over or, after their last delivery, others. Behind a
+// handler that hung for two hours the library held about 29,800 at a prefetch of 128. A
+// loop that drains asks for nothing, and the new one starts when the callback has taken
+// what the old one held.
+//
+// With no MaxDeliver and no more messages allowed than the ring holds, the callback does
+// not wait like that: a message that comes again takes its own place there.
+//
+// A request lasts for two heartbeats, so by then the library has the answers to this one
+// and has not asked for more, unless the connection has come back again. What the server
+// sends to a loop that has gone can be lost ([source.replaceLoop]).
+func (s *source) askedAgain() {
+	at := s.callbacks.Load()
+	if at%2 == 0 || s.dropsAt == 0 && s.allowed <= s.batch {
+		return
+	}
+	lasts := cmp.Or(s.expiry, js.DefaultExpires)
+	time.AfterFunc(lasts-leaseGuard(lasts), func() {
+		if s.callbacks.Load() == at {
+			s.renew(0)
+		}
+	})
 }
 
 // replaceLoop waits, drains the consume loop and starts another once the old
@@ -1005,7 +1054,7 @@ func (s *source) handle(m js.Msg, since time.Time) {
 		s.b.superseded.Add(1)
 		return
 	}
-	if h := d.Ref.(*held); s.pastGuard(h, s.b.now()) {
+	if h := d.Ref.(*held); s.pastGuard(h, s.b.now()) && !s.last(h) {
 		// It waited out its lease in the client library. It is not naked
 		// for [source.live]'s reason: the server may already have handed
 		// the record to another consumer.
@@ -1081,6 +1130,10 @@ func (s *source) evict() bool {
 		if ok, _ := s.push.TryPush(*d); !ok {
 			h := d.Ref.(*held)
 			s.release(d.Token, h.seq)
+			if s.pastGuard(h, now) {
+				s.b.superseded.Add(1)
+				return
+			}
 			s.nak(h.msg)
 		}
 	})
@@ -1212,6 +1265,11 @@ func (s *source) claim(h *held) (uint64, error) {
 // messages queued behind it include the redeliveries that free slots held by
 // deliveries whose leases ran out. The time left is read on the driver's clock
 // and waited out on the wall clock, which outside a test is the same one.
+//
+// A last delivery ([source.last]) waits on past the guard. While it waits it looks
+// twice a second for slots that nothing else would free ([source.freeSpent]). It looked
+// once in each guard of its own lease, which is no time at all where its step of the
+// BackOff is zero.
 func (s *source) claimSlot(h *held) (uint64, error) {
 	token, err := s.claim(h)
 	if !errors.Is(err, errTableFull) {
@@ -1221,14 +1279,18 @@ func (s *source) claimSlot(h *held) (uint64, error) {
 		// The lease first, so that a message Close finds past its guard is
 		// not naked.
 		now := s.b.now()
-		if s.pastGuard(h, now) {
+		wait := leaseEnds(h).Add(-leaseGuard(h.lease)).Sub(now)
+		if s.pastGuard(h, now) && (!s.last(h) || s.isClosing()) {
 			return 0, mq.ErrLeaseLost
 		}
 		if s.isClosing() {
 			return 0, mq.ErrClosed
 		}
-		ctx, cancel := context.WithTimeout(s.closing, leaseEnds(h).Add(-leaseGuard(h.lease)).Sub(now))
-		token, ok, _ := s.table.ClaimOrWait(ctx, h)
+		if s.last(h) {
+			wait = maxLeaseGuard
+		}
+		ctx, cancel := context.WithTimeout(s.closing, wait)
+		token, ok, err := s.table.ClaimOrWait(ctx, h)
 		cancel()
 		if ok {
 			s.smu.Lock()
@@ -1239,6 +1301,9 @@ func (s *source) claimSlot(h *held) (uint64, error) {
 		}
 		// A release woke it, which is not a claim, or the wait's context
 		// ended: the loop says which.
+		if err != nil && s.last(h) {
+			s.freeSpent(s.b.now())
+		}
 	}
 }
 
@@ -1477,7 +1542,8 @@ func (s *source) undecodable(m js.Msg, meta *js.MsgMetadata, cause error, since 
 		// It waited out its lease in the client library, or behind the
 		// failed copy. The nak would land on whichever delivery owns the
 		// record now, so it is not written, as a late settlement is not,
-		// and the message comes back when the server's lease ends.
+		// and the message comes back when the server's lease ends, unless
+		// this was its last delivery.
 		s.b.stale.Add(1)
 	} else {
 		s.nakLater(m, s.leaseOf(meta.NumDelivered))
@@ -1535,6 +1601,13 @@ func (s *source) undecodable(m js.Msg, meta *js.MsgMetadata, cause error, since 
 // the original is copied again when it comes back. sent is
 // [Backend.publishCopy]'s: whether the stream may hold a copy that failed.
 //
+// After its last delivery ([source.last]) the original does not come back. So that one is
+// copied however late it is, with no Term, and the wait for its PubAck is a whole lease, or
+// the PublishTimeout where that is shorter. While the stream does not answer, each late one
+// holds the callback for that long, 128 of them for 21 minutes at the defaults. A short wait
+// would lose them instead: with half a second for each, an outage of two minutes took all
+// 128, and with this one it took 14. One that no stream takes is lost at once.
+//
 // nats.go tries a publication no stream takes twice more, a quarter of a
 // second apart. This copy goes without: its message comes back after its lease
 // and is copied again, and half a second for each held the callback for longer
@@ -1542,8 +1615,8 @@ func (s *source) undecodable(m js.Msg, meta *js.MsgMetadata, cause error, since 
 func (s *source) deadLetterUndecodable(m js.Msg, meta *js.MsgMetadata, cause error, since time.Time) (sent bool, err error) {
 	h := &held{msg: m, seq: meta.Sequence.Stream, delivered: meta.NumDelivered, lease: s.leaseOf(meta.NumDelivered)}
 	h.expires.Store(since.Add(h.lease).UnixNano())
-	now := s.b.now()
-	if s.pastGuard(h, now) {
+	now, last := s.b.now(), s.last(h)
+	if s.pastGuard(h, now) && !last {
 		return false, errTooLateToCopy
 	}
 	o := mq.NackOptions{Action: mq.NackActionDeadLetter, Reason: "undecodable: " + cause.Error()}
@@ -1551,6 +1624,11 @@ func (s *source) deadLetterUndecodable(m js.Msg, meta *js.MsgMetadata, cause err
 	// guard is read on the driver's clock and waited out on the wall clock,
 	// as claimSlot's is.
 	wait := leaseEnds(h).Add(-leaseGuard(h.lease)).Sub(now)
+	if last {
+		// The message does not come back for another copy. Its step of the BackOff
+		// can be zero.
+		wait = max(h.lease, maxLeaseGuard)
+	}
 	if pt := s.b.cfg.PublishTimeout; pt > 0 && pt < wait {
 		wait = pt
 	}
@@ -1559,7 +1637,8 @@ func (s *source) deadLetterUndecodable(m js.Msg, meta *js.MsgMetadata, cause err
 	if sent, err := s.b.publishCopy(ctx, s.set.deadLetterMessage(h, o), js.WithRetryAttempts(0)); err != nil {
 		return sent, err
 	}
-	if s.pastGuard(h, s.b.now()) {
+	late := s.pastGuard(h, s.b.now())
+	if late && !last {
 		s.b.stale.Add(1)
 		return true, nil
 	}
@@ -1567,7 +1646,9 @@ func (s *source) deadLetterUndecodable(m js.Msg, meta *js.MsgMetadata, cause err
 	// back after its lease, to be copied again: the duplicate the
 	// specification prefers to a loss. The failure is the link's, so it is
 	// reported the way a failed nak is.
-	err = m.Term()
+	if !late {
+		err = m.Term()
+	}
 	s.b.deadLettered.Add(1)
 	if err != nil && !isGone(err) {
 		s.b.onConsumeError(s, err)
@@ -1626,7 +1707,8 @@ func (s *source) awayFor(lease time.Duration) time.Duration {
 //
 // So a delivery whose token went stale while it waited in the ring is dropped
 // here rather than handed out, and the caller sees the delivery that really owns
-// the record. So is one whose lease ran out while it waited, which the settler
+// the record. So is one whose lease ran out while it waited, unless it is the last
+// that the record has ([source.last]): its settlement is one that the settler
 // would refuse for the same reason. It allocates nothing per fetch.
 //
 // It does not wait while the whole window is held by messages this source can
@@ -1668,6 +1750,7 @@ func (s *source) compact(ds []mq.DriverDelivery) int {
 			ds[i] = mq.DriverDelivery{}
 			continue
 		}
+		ds[i].Ref.(*held).out.Store(true)
 		if out != i {
 			ds[out] = ds[i]
 			ds[i] = mq.DriverDelivery{}
@@ -1683,13 +1766,14 @@ func (s *source) compact(ds []mq.DriverDelivery) int {
 // One whose lease ran out while it waited has its slot released, so the token
 // is stale for every later call, and it is not naked: the server may already
 // have handed the record to another consumer, and it redelivers it anyway once
-// its own AckWait ends.
+// its own AckWait ends. A last delivery is worth handing out all the same,
+// because nobody gets the record after it ([source.last]).
 func (s *source) live(token uint64, now time.Time) bool {
 	ref, err := s.table.Resolve(token)
 	if err != nil {
 		return false
 	}
-	if h, ok := ref.(*held); ok && s.pastGuard(h, now) {
+	if h, ok := ref.(*held); ok && s.pastGuard(h, now) && !s.last(h) {
 		s.release(h.token, h.seq)
 		return false
 	}

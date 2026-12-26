@@ -52,7 +52,7 @@ func (s *settler) Ack(ctx context.Context, d *mq.DriverDelivery) error {
 			return err
 		}
 	}
-	h, err := s.begin(d, mq.OpAck)
+	h, err := s.begin(d, false)
 	if err != nil {
 		return err
 	}
@@ -92,7 +92,7 @@ func (s *settler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptio
 			return err
 		}
 	}
-	h, err := s.begin(d, mq.OpNack)
+	h, err := s.begin(d, o.Action == mq.NackActionDeadLetter)
 	if err != nil {
 		return err
 	}
@@ -141,6 +141,10 @@ func (s *settler) Nack(ctx context.Context, d *mq.DriverDelivery, o mq.NackOptio
 // outlasted the delivery's lease ends the same way, with no Term written and
 // ErrLeaseLost reported.
 //
+// The original of a last delivery ([source.last]) does not come back. So the copy
+// is made after its lease as well ([settler.begin]), and a copy that outlasted the
+// lease is a success, with nothing left to terminate.
+//
 // A copy the server refuses for permissions is a definite CodeForbidden,
 // reported when the refusal arrives, and the delivery stays settleable: the
 // server discards the copy and sends no PubAck, so the wait used to run to
@@ -175,7 +179,8 @@ func (s *settler) deadLetter(ctx context.Context, d *mq.DriverDelivery, h *held,
 		}
 		return mapped
 	}
-	if s.src.pastGuard(h, s.src.b.now()) {
+	late := s.src.pastGuard(h, s.src.b.now())
+	if late && !s.src.last(h) {
 		// The publication outlasted the lease, so the Term would land on
 		// whichever delivery owns the record now. The copy stays and the
 		// original comes back, which is the duplicate the specification
@@ -183,7 +188,10 @@ func (s *settler) deadLetter(ctx context.Context, d *mq.DriverDelivery, h *held,
 		s.leaseLost(h)
 		return mq.ErrLeaseLost
 	}
-	err := h.msg.Term()
+	var err error
+	if !late {
+		err = h.msg.Term()
+	}
 	s.src.b.deadLettered.Add(1)
 	return s.finish(d, h, err, mq.OpNack)
 }
@@ -301,9 +309,17 @@ func (s *settler) Extend(ctx context.Context, d *mq.DriverDelivery, by time.Dura
 // Everything a stale, duplicate or racing settlement has to be told happens
 // here, before any I/O: the answers come from the table and the local lease
 // and not from the broker, because the broker would take the stale ack.
-func (s *settler) begin(d *mq.DriverDelivery, op string) (*held, error) {
+//
+// copies says that the settlement is a dead-letter copy. A last delivery
+// ([source.last]) gets one after its lease too, even when its slot has gone to
+// another ([source.freeSpent]). Nobody gets the message again, so without the copy
+// it would be lost.
+func (s *settler) begin(d *mq.DriverDelivery, copies bool) (*held, error) {
 	ref, err := s.src.table.Settle(d.Token)
 	if err != nil {
+		if h, ok := d.Ref.(*held); ok && copies && h.spent.Load() {
+			return h, nil
+		}
 		s.countStale(err)
 		return nil, err
 	}
@@ -312,11 +328,10 @@ func (s *settler) begin(d *mq.DriverDelivery, op string) (*held, error) {
 		_ = s.src.table.Complete(d.Token, mq.ErrLeaseLost)
 		return nil, mq.ErrLeaseLost
 	}
-	if s.src.pastGuard(h, s.src.b.now()) {
+	if s.src.pastGuard(h, s.src.b.now()) && (!copies || !s.src.last(h)) {
 		s.leaseLost(h)
 		return nil, mq.ErrLeaseLost
 	}
-	_ = op
 	return h, nil
 }
 

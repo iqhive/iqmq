@@ -165,6 +165,30 @@ func TestWrapForwardsRequeueWithdraws(t *testing.T) {
 	}
 }
 
+// TestWrapForwardsDropsAfter: so does after how many deliveries it says that the
+// broker drops a message. The run of a harness would give the last one back, and no
+// handler would see the message.
+func TestWrapForwardsDropsAfter(t *testing.T) {
+	for _, limit := range []uint32{0, 3} {
+		t.Run(strconv.FormatUint(uint64(limit), 10), func(t *testing.T) {
+			br, err := memory.NewBroker(memory.Config{AutoCreate: true, DefaultTopology: memory.TopologyConfig{MaxAttempts: limit}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = br.Close() }()
+			src, err := testkit.Wrap(&rewired{Backend: br}, testkit.Faults{}).OpenSource(t.Context(),
+				mq.SourceConfig{Topic: "orders", Subscription: "billing", Prefetch: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = src.Close() }()
+			if got := settlement.DropsAfter(src); got != int(limit) {
+				t.Errorf("the broker drops a message after %d deliveries by the wrapped source's word, want %d", got, limit)
+			}
+		})
+	}
+}
+
 // TestWrapOverABackendWithoutBeginClose: the forwarding step is a no-op for a
 // backend that has none, so wrapping one changes nothing about its close.
 func TestWrapOverABackendWithoutBeginClose(t *testing.T) {

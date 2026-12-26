@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -12,7 +13,9 @@ import (
 	"time"
 
 	mq "github.com/iqhive/iqmq"
+	"github.com/iqhive/iqmq/internal/settlement"
 	"github.com/iqhive/iqmq/memory"
+	"github.com/iqhive/iqmq/testkit"
 )
 
 // ---------------------------------------------------------------------------
@@ -1400,6 +1403,85 @@ func TestADeadLetterTopicThatNamesItselfDiscards(t *testing.T) {
 	}
 	if snap.Dropped != 1 || snap.DeadLettered != 0 || snap.Published != 1 || snap.Ready != 0 || snap.InFlight != 0 {
 		t.Fatalf("snapshot %+v, want the record dropped once and nothing dead-lettered or republished", snap)
+	}
+}
+
+// TestASourceSaysWhenARecordIsDiscarded: a run keeps the last delivery of a message for
+// its handler where the broker discards the message afterwards, so the source has to say
+// after how many that is. A record that goes to a dead-letter topic is not lost.
+func TestASourceSaysWhenARecordIsDiscarded(t *testing.T) {
+	limited := memory.TopologyConfig{MaxAttempts: 3}
+	routed := memory.TopologyConfig{MaxAttempts: 3, DeadLetterTopic: "dlq"}
+	missing := memory.TopologyConfig{MaxAttempts: 3, DeadLetterTopic: "missing"}
+	for _, tc := range []struct {
+		name  string
+		topo  memory.TopologyConfig
+		topic string
+		want  int
+	}{
+		{"no limit", memory.TopologyConfig{}, "orders", 0},
+		{"a limit", limited, "orders", 3},
+		{"a limit and a dead-letter topic", routed, "orders", 0},
+		{"the dead-letter topic itself", routed, "dlq", 3},
+		{"a dead-letter topic that does not exist", missing, "orders", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, b := memory.NewForTest(t, memory.TestTopology(tc.topo), memory.TestTopics("orders", "dlq"))
+			src, err := b.OpenSource(t.Context(), mq.SourceConfig{Topic: tc.topic, Subscription: "billing", Prefetch: 1})
+			if err != nil {
+				t.Fatalf("OpenSource: %v", err)
+			}
+			defer func() { _ = src.Close() }()
+			if got := settlement.DropsAfter(src); got != tc.want {
+				t.Errorf("a record is discarded after %d deliveries, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestNoRecordIsDiscardedThatNoHandlerHasSeen: a burst of five on a topic with a
+// MaxAttempts of 1, and a handler that takes two leases. The four that waited for it were
+// discarded once their leases ran out, and no handler had seen them.
+func TestNoRecordIsDiscardedThatNoHandlerHasSeen(t *testing.T) {
+	for _, wrapped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wrapped %v", wrapped), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const lease, messages = 10 * time.Second, 5
+				br, err := memory.NewBroker(memory.Config{
+					AutoCreate:      true,
+					DefaultTopology: memory.TopologyConfig{MaxAttempts: 1, AckDeadline: lease},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var b mq.Backend = br
+				if wrapped {
+					b = testkit.Wrap(br, testkit.Faults{})
+				}
+				client := mq.NewClient(b)
+				defer func() { _ = client.Close() }()
+				c, err := client.Consumer(t.Context(), mq.ConsumerConfig{Topic: "orders", Subscription: "billing"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range messages {
+					if err := client.Publish(t.Context(), "orders", &mq.Message{Body: []byte{byte(i)}}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				seen := 0
+				ctx, cancel := context.WithTimeout(t.Context(), 2*messages*lease+lease)
+				defer cancel()
+				_ = c.Run(ctx, mq.HandlerFunc(func(context.Context, *mq.Delivery) error {
+					seen++
+					time.Sleep(2 * lease)
+					return nil
+				}))
+				if seen != messages {
+					t.Errorf("a handler has seen %d of the %d messages, want each of them once", seen, messages)
+				}
+			})
+		})
 	}
 }
 

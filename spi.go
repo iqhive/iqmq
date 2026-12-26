@@ -452,6 +452,10 @@ type DeliveryInfo struct {
 	// when the broker grants no lease. A run that extended the lease while the
 	// delivery waited for its handler moves it, so it can lie further from
 	// ReceivedAt than one lease (WithLeaseExtension).
+	//
+	// It lies in the past when a message whose lease has run out is handed out all
+	// the same, by Run or by Receive, because the broker would drop it instead of
+	// delivering it again. Settling it fails with ErrLeaseLost.
 	LeaseExpires time.Time
 	// Attempt is the delivery attempt, 1 on the first delivery. Zero means
 	// the broker does not count attempts.

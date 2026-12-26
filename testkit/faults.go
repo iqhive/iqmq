@@ -271,6 +271,9 @@ func (s *faultSource) Fetch(ctx context.Context, dst []mq.DriverDelivery) (int, 
 // RequeueWithdraws is the wrapped source's answer (settlement.Withdrawer).
 func (s *faultSource) RequeueWithdraws() bool { return settlement.Withdraws(s.src) }
 
+// DropsAfter is the wrapped source's answer (settlement.Dropper).
+func (s *faultSource) DropsAfter() int { return settlement.DropsAfter(s.src) }
+
 // Close delegates.
 func (s *faultSource) Close() error { return s.src.Close() }
 

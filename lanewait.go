@@ -21,6 +21,14 @@ import (
 // A delivery is kept for one lease longer than the others had to wait lately,
 // and no more. What is stuck behind a handler that hangs then goes to the other
 // consumers, whether the rest of the run moves on or not.
+//
+// The last delivery of a message at a broker that drops it afterwards is nobody
+// else's (laneWatch.last). It never goes back, and the handler gets it even if its
+// lease is over. That handler may be the only one ever to see the message, though
+// nobody can acknowledge it any more. Its lease is kept for no longer than any other:
+// it takes up room in what the broker lends all consumers together, as with
+// JetStream's MaxAckPending, and behind a handler that hangs the others would get
+// nothing.
 
 // lookEvery is how often the guard looks through the slots while something
 // waits, for leases granted for by. The floor is for a driver that reports a
@@ -121,10 +129,10 @@ type round struct {
 	from    int
 }
 
-// waits reports whether the delivery in slot it waits for a worker and is to be
-// kept for it: not once the driver extends it no further, nor once it has waited
-// for a lease longer than the others had to lately (waited). The caller holds mu
-// and the free list's.
+// waits reports whether the delivery in slot it waits for a worker and its lease is
+// to be kept: not once the driver extends it no further, nor once it has waited for a
+// lease longer than the others had to lately (waited). The caller holds mu and the
+// free list's.
 //
 // An extension may fail because the broker is busy for a moment. So the looks ask for
 // that delivery again, an eighth of its lease later (due), and one that begins after
@@ -241,7 +249,7 @@ func (g *laneGuard) fresh(it *runItem) bool {
 	case w.h == nil:
 		return true
 	case g.whole:
-		return it.lease.state.Load() != leaseLost
+		return w.last || it.lease.state.Load() != leaseLost
 	case w.received < g.stale.Load():
 		return false
 	}
@@ -260,7 +268,8 @@ func (g *laneGuard) fresh(it *runItem) bool {
 // would refuse the settlement. So does one that has less left than it needs and
 // that the driver extends no further, NSQ's after a quarter of an hour say. It
 // would lose its lease under its handler, and so would each one behind it: the
-// next to be handled is always the one whose lease ends next.
+// next to be handled is always the one whose lease ends next. The last delivery of a
+// message never goes back.
 //
 // A run that the driver refuses every extension hands its deliveries to the
 // handler as they are, whatever the driver says of the lease: it did so before
@@ -303,7 +312,7 @@ func (g *laneGuard) begin(it *runItem) bool {
 	if ask && !g.leases.stopping() {
 		until, state, refused = g.extendNow(it, until)
 	}
-	if !refused && (state == leaseLost || state == leaseEnds && short()) {
+	if !refused && !w.last && (state == leaseLost || state == leaseEnds && short()) {
 		return false
 	}
 	if until != granted {

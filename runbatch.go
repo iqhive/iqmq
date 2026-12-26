@@ -259,7 +259,7 @@ func (r *runner) putBack(its []*runItem, lane *guardedLane) {
 // settlement its result asks for, then the slots back, or those that it returns to its
 // caller for that (leaveBatch). lane is nil in a run with no guard.
 func (r *runner) handleBatch(items []*runItem, lane *guardedLane) (free []*runItem) {
-	if r.stopped() {
+	if r.stopped(items...) {
 		// Every delivery of the batch goes back to the broker, in every
 		// settlement mode.
 		for _, it := range items {

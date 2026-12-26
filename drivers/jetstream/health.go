@@ -134,6 +134,7 @@ func (b *Backend) onReconnect(nc *natsgo.Conn) {
 		if !src.loopFailure.forGood() {
 			src.loopFailure = sourceFailure{}
 		}
+		src.askedAgain()
 	}
 	b.mu.Unlock()
 	if h := b.cfg.Hooks.OnReconnect; h != nil {
@@ -673,9 +674,10 @@ func (b *Backend) ConsumeErrors() uint64 { return b.consumeErrs.Load() }
 // out and the server may have redelivered it to another consumer.
 //
 // It is the counter the stale-ack guard is read off. A deployment whose handlers
-// routinely take longer than their lease sees it climb, and every increment is a
-// message that would otherwise have been acknowledged out from under the
-// delivery that owned it.
+// routinely take longer than their lease sees it climb. An increment is a message
+// that would otherwise have been acknowledged out from under the delivery that
+// owned it or, on a durable with a MaxDeliver, one that was handled after the lease
+// of its last delivery, which nobody owns any more.
 func (b *Backend) StaleSettlements() uint64 { return b.stale.Load() }
 
 // Redeliveries is how many times this backend has seen a record delivered again.
@@ -704,7 +706,8 @@ func (b *Backend) SupersededDeliveries() uint64 { return b.superseded.Load() }
 func (b *Backend) AsyncBodyCopies() uint64 { return b.bodyCopies.Load() }
 
 // DeadLettered is how many messages this backend has routed to the dead-letter
-// subject and terminated.
+// subject. It terminated each of them, except those that the server had given up by
+// then, after the lease of their last delivery.
 func (b *Backend) DeadLettered() uint64 { return b.deadLettered.Load() }
 
 // now reads the driver's clock, which is the injected one when the caller gave
@@ -762,6 +765,7 @@ func (b *Backend) consumeErrHandler(src *source) js.ConsumeErrHandlerFunc {
 	return func(_ js.ConsumeContext, err error) {
 		if pullsAgain(err) {
 			src.repulls.Add(1)
+			src.askedAgain()
 		}
 		b.onConsumeError(src, err)
 	}

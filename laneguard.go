@@ -130,6 +130,9 @@ type guardMode struct {
 	// manual reports that a handler may keep its delivery once the run has
 	// let it go (SettlementManual).
 	manual bool
+	// dropsAt is after how many deliveries the broker drops a message, and zero
+	// when it does not (settlement.Dropper).
+	dropsAt int
 }
 
 // guardedLane is what the guard keeps for one lane. put is for the fetch loop
@@ -227,6 +230,9 @@ type laneWatch struct {
 	// lost reports that the delivery is to go back while the rest of its batch
 	// is handled (runner.beginBatch).
 	lost bool
+	// last reports that the broker drops the message after this delivery. Nobody
+	// else gets it then, so the run keeps it for its handler.
+	last bool
 	// ordered reports that the delivery is ordered against the others whose
 	// route has the same key: it has a key of its own, or a partition under
 	// OrderingByPartition. It, route and seq are an ordered run's.
@@ -382,6 +388,7 @@ func (g *laneGuard) note(slots []*runItem) {
 		w := &it.watch
 		w.h, w.gen, w.where, w.lost = d.handle, d.gen, onLane, false
 		w.by, w.received, w.until, w.fetched = by, received, until, now
+		w.last = g.drops(d)
 		if g.ordered {
 			g.admitted++
 			w.seq = g.admitted
@@ -398,6 +405,10 @@ func (g *laneGuard) note(slots []*runItem) {
 		g.arm(earliest)
 	}
 }
+
+// drops reports whether the broker drops the message of d, which no handler has been
+// given yet, unless it is settled (guardMode.dropsAt).
+func (g *laneGuard) drops(d *Delivery) bool { return g.dropsAt > 0 && d.Attempt >= g.dropsAt }
 
 // takeRoom has the fetch loop wait, in a run that may not extend its leases,
 // until the lane that route leads to has room for the delivery in slot it, or for
@@ -634,7 +645,8 @@ func (g *laneGuard) holdOn(it *runItem) <-chan struct{} {
 
 // spare is how much longer the lane may be held whose worker has the delivery
 // in slot it, as far as the guard knows now, and math.MaxInt64 when no lease
-// limits it. None does in a run that may not extend its leases.
+// limits it. None does in a run that may not extend its leases, nor for a message
+// that the broker drops if it goes back (laneWatch.last).
 //
 // Where the driver extends no lease, that is half of what is left of the held
 // delivery's own, and the handlers that run afterwards have the other half.
@@ -650,7 +662,7 @@ func (g *laneGuard) holdOn(it *runItem) <-chan struct{} {
 // that ran out behind the held delivery does not count: that message is with
 // the broker, and giving the lane back would not bring it back.
 func (g *laneGuard) spare(it *runItem) time.Duration {
-	if it.watch.h == nil || g.leases.mayNotExtend() {
+	if it.watch.h == nil || it.watch.last || g.leases.mayNotExtend() {
 		return math.MaxInt64
 	}
 	now := g.now()
@@ -665,7 +677,7 @@ func (g *laneGuard) spare(it *runItem) time.Duration {
 	defer g.free.mu.Unlock()
 	for _, o := range g.slots {
 		w := &o.watch
-		if w.h == nil || w.where != onLane || g.lanes.pool.Route(w.route) != lane {
+		if w.h == nil || w.last || w.where != onLane || g.lanes.pool.Route(w.route) != lane {
 			continue
 		}
 		if until := g.until(o); until > now || o == it {
@@ -682,7 +694,8 @@ type takenOff struct{ it, instead *runItem }
 // takeOff takes the delivery in slot it, which its lane's worker has come to,
 // off the lane, for the worker to give back. With later, it takes the later
 // ones of its key that the run has as well, on the lane or in the fetch loop's
-// hands still. It returns them in the order the run admitted them.
+// hands still, but for those the broker would drop (laneWatch.last). It returns
+// them in the order the run admitted them.
 //
 // From then on nobody else handles those deliveries or gives them back. Their
 // leases are kept, where the driver can, until the worker has come to each
@@ -707,7 +720,7 @@ func (g *laneGuard) takeOff(it *runItem, later bool) []takenOff {
 	}
 	for i, o := range g.slots {
 		ow := &o.watch
-		if ow.h == nil || ow.where != onLane || !ow.ordered || ow.route.Key != w.route.Key {
+		if ow.h == nil || ow.last || ow.where != onLane || !ow.ordered || ow.route.Key != w.route.Key {
 			continue
 		}
 		ow.where = wentBack
@@ -730,6 +743,7 @@ func (g *laneGuard) adopt(it *runItem) {
 	w := &it.watch
 	w.route = g.lanes.route(&it.d)
 	w.ordered = w.route.Keyed
+	w.last = g.drops(&it.d)
 	w.by, w.received, w.until = 0, math.MinInt64, 0
 	if w.ordered {
 		g.held[g.lanes.pool.Route(w.route)].place = 0
@@ -863,9 +877,10 @@ func (g *laneGuard) asks(it *runItem) bool {
 
 // overdue reports whether the delivery in slot it is to go back because its
 // lease has run out as far as the run knows. The broker has handed the message
-// on by then. A run that may not extend its leases handles it all the same.
+// on by then. A run that may not extend its leases handles it all the same, and
+// so does any run if the broker has dropped the message instead.
 func (g *laneGuard) overdue(it *runItem) bool {
-	return it.watch.turn.Load() == turnTaken && g.until(it) <= g.now() && !g.leases.mayNotExtend()
+	return it.watch.turn.Load() == turnTaken && g.until(it) <= g.now() && !it.watch.last && !g.leases.mayNotExtend()
 }
 
 // early reports whether the delivery in slot it is to go back unhandled because
@@ -897,7 +912,8 @@ func (g *laneGuard) early(it *runItem) bool {
 
 // overtakes reports whether handling the delivery that w notes, whose message
 // is at own in back (find), would put it ahead of a message of its key that the
-// lane gave back and that may still come.
+// lane gave back and that may still come. The last delivery of a message is handled
+// all the same, because the broker would drop one that went back.
 //
 // Of those that went back only the ones ahead of it in the order of its key
 // matter, which is all of them for a message that has not gone back itself. None
@@ -968,7 +984,7 @@ func (l *guardedLane) overtakes(w *laneWatch, own int) bool {
 		}
 	}
 	l.back = left
-	return ahead
+	return ahead && !w.last
 }
 
 // follows reports whether the delivery is ordered by the same key as b.
