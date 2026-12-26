@@ -938,7 +938,9 @@ func TestCloseCancelsTheHandlersContexts(t *testing.T) {
 				if err := <-done; !errors.Is(err, mq.ErrClosed) {
 					t.Errorf("Run = %v, want ErrClosed", err)
 				}
-				if counts := b.counts("orders", "billing"); counts.ready != 1 || counts.requeued != 1 || !counts.conserved() {
+				// More than once, if the run fetches it again before the source is
+				// closed.
+				if counts := b.counts("orders", "billing"); counts.ready != 1 || counts.requeued == 0 || !counts.conserved() {
 					t.Errorf("counts = %+v, want the message given back", counts)
 				}
 			})

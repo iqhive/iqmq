@@ -458,7 +458,7 @@ func TestALaneCountsWhatItTookBeforeTheRunFoundOut(t *testing.T) {
 				// theirs at once.
 				var lane *guardedLane
 				bring := func() *runItem {
-					for {
+					for range 1000 {
 						it := &runItem{d: Delivery{handle: newExtensionLog(time.Minute), gen: 1}}
 						g.admit([]*runItem{it})
 						route, err := g.takeRoom(t.Context(), it, tc.route)
@@ -476,6 +476,7 @@ func TestALaneCountsWhatItTookBeforeTheRunFoundOut(t *testing.T) {
 						}
 						g.cameTo(it)
 					}
+					panic("none of 1,000 messages came to the lane that got the first")
 				}
 				on := make([]*runItem, before)
 				for i := range on {
