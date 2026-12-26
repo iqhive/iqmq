@@ -247,6 +247,8 @@ func TestAStartPositionTheOpenCouldNotReadIsReported(t *testing.T) {
 			f.Topic = topic
 			fault := cl.Fault(f)
 			defer fault.Remove()
+			// The reader reads the start as well, once it is assigned.
+			release := holdAssignment(t, cl)
 			transitions := b.DegradedTransitions()
 			type open struct {
 				h   *mq.ConsumerHandle
@@ -267,7 +269,10 @@ func TestAStartPositionTheOpenCouldNotReadIsReported(t *testing.T) {
 			if o.err != nil {
 				t.Fatalf("Consumer = %v, want the consumer to open with the failure in health", o.err)
 			}
-			defer func() { _ = o.h.Close() }()
+			defer func() {
+				release()
+				_ = o.h.Close()
+			}()
 			if fault.Hits() == 0 {
 				t.Fatal("the open never met the injected failure, so the test proves nothing")
 			}
