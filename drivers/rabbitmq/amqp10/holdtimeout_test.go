@@ -23,7 +23,7 @@ import (
 // the driver did not issue. The consumer stood still for good, with Health Ready.
 func TestLateNacksDoNotStopTheConsumerOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s issues no credit with a give-back", v)
 	}
 	const timeout = 3 * time.Second

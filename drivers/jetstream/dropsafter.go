@@ -7,7 +7,7 @@ import (
 )
 
 // The root module's name for this, internal/settlement.Dropper, is there from
-// v1.1.7.
+// v1.2.0.
 var _ interface{ DropsAfter() int } = (*source)(nil)
 
 // DropsAfter is the durable's MaxDeliver, after which the server delivers a message

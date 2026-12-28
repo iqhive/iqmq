@@ -31,8 +31,8 @@ func slowTopic(t *testing.T, ackWait time.Duration) (consumer func(prefetch int)
 // acknowledgement was refused, and the run got no further. It tells the server
 // that what waits is in progress now.
 func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
-	if v, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -91,8 +91,8 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 // its message after one AckWait, and the server is not told for much longer that
 // what waits behind it is in progress.
 func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
-	if v, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	t.Parallel()
 	const ackWait = 2 * time.Second

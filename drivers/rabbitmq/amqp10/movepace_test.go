@@ -47,7 +47,7 @@ func pacedConsumer(t *testing.T, addr, prefix string, metadata mq.MetadataMode) 
 // classic one.
 func TestAnUndecodableMessageGoesRoundAtAPaceOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s moves the message again as soon as it is back", v)
 	}
 	for _, qtype := range []string{"quorum", "classic"} {
@@ -113,7 +113,7 @@ func TestAnUndecodableMessageGoesRoundAtAPaceOnABroker(t *testing.T) {
 // rabbitmqadmin publishes and reads over AMQP 0-9-1.
 func TestTheCountOfMovesIsReadAcrossProtocolsOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s counts no moves", v)
 	}
 	const pause = 1600 * time.Millisecond

@@ -56,11 +56,11 @@ var brokerReadHeaders = []struct {
 	{name: "JMSRedelivered", value: "true", did: "Classic delivered it as attempt 2, redelivered, on its first delivery"},
 	{name: "JMSDeliveryMode", value: "1", did: "Classic lost the accepted message when it restarted"},
 	{name: "JMSXGroupSeq", value: "abc", did: "Artemis removed every STOMP consumer the message was delivered to"},
-	{name: "x-opt-ingress-time", value: "1798120449027", since: "v1.1.7", did: "Artemis removed every STOMP and JMS consumer offered the message"},
-	{name: "x-opt-amq-fed-hops", value: "1", since: "v1.1.7", did: "Artemis lost the message on its way to a federated broker"},
-	{name: "x-opt-delivery-repeat", value: "3", since: "v1.1.7", did: "Classic ignored the message's TTL, and no selector matched it"},
-	{name: "x-opt-delivery-period", value: "200", since: "v1.1.7", did: "Classic ignored the message's TTL, and no selector matched it"},
-	{name: "x-opt-delivery-cron", value: "0 0 1 1 *", since: "v1.1.7", did: "Classic held the message until its schedule"},
+	{name: "x-opt-ingress-time", value: "1798120449027", since: "v1.2.0", did: "Artemis removed every STOMP and JMS consumer offered the message"},
+	{name: "x-opt-amq-fed-hops", value: "1", since: "v1.2.0", did: "Artemis lost the message on its way to a federated broker"},
+	{name: "x-opt-delivery-repeat", value: "3", since: "v1.2.0", did: "Classic ignored the message's TTL, and no selector matched it"},
+	{name: "x-opt-delivery-period", value: "200", since: "v1.2.0", did: "Classic ignored the message's TTL, and no selector matched it"},
+	{name: "x-opt-delivery-cron", value: "0 0 1 1 *", since: "v1.2.0", did: "Classic held the message until its schedule"},
 }
 
 // notReservedYet skips a test of a name that the root module this binary was
@@ -374,7 +374,7 @@ func TestABrokersAnnotationIsNotRelayed(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			notReservedYet(t, name, "v1.1.7")
+			notReservedYet(t, name, "v1.2.0")
 			cfg := artemisConfig()
 			b, p := openPeer(t, cfg, artemisProps())
 			_, source := addresses(t, cfg, "orders", "workers")
@@ -428,7 +428,7 @@ func TestARelayedIngressTimeOnABroker(t *testing.T) {
 		t.Skip("set IQMQ_ARTEMIS_ADDR and IQMQ_ARTEMIS_ADDRS=stomp=host:port (and IQMQ_ACTIVEMQ_USER, " +
 			"IQMQ_ACTIVEMQ_PASSWORD) to run this against Artemis")
 	}
-	notReservedYet(t, "x-opt-ingress-time", "v1.1.7")
+	notReservedYet(t, "x-opt-ingress-time", "v1.2.0")
 	cfg := brokerAt(t, "iqmq.ingress.")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()

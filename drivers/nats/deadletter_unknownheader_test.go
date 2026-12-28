@@ -24,7 +24,7 @@ import (
 // without the header.
 func TestTheCoreDeadLetterRouteTakesAnUnknownReservedHeader(t *testing.T) {
 	if v, old := routeKeepsReservedHeaders(t); old {
-		t.Skipf("built with root module %s: a dead-letter copy goes without the reserved headers its driver refuses from v1.1.7", v)
+		t.Skipf("built with root module %s: a dead-letter copy goes without the reserved headers its driver refuses from v1.2.0", v)
 	}
 	const unknown = mq.ReservedHeaderPrefix + "reply-to"
 	addr := serverURL(t)
@@ -102,7 +102,7 @@ func TestTheCoreDeadLetterRouteTakesAnUnknownReservedHeader(t *testing.T) {
 }
 
 // routeKeepsReservedHeaders reports the release of the root module this test
-// binary was built with, and whether it is one before v1.1.7, whose
+// binary was built with, and whether it is one before v1.2.0, whose
 // dead-letter route keeps a reserved header the driver refuses. CI also builds
 // this module with GOWORK=off against the root release its go.mod requires; a
 // workspace build uses the root module in the tree, which is (devel).

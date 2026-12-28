@@ -47,7 +47,7 @@ func unreadable(t *testing.T, mark string) map[string][]byte {
 // message again on the next link, and nothing behind it arrived.
 func TestAMessageGoAMQPCannotDecodeDoesNotStopTheConsumerOnABroker(t *testing.T) {
 	cfg := brokerAt(t, "iqmq.unreadable.")
-	if v, old := coreBefore(t, "v1.1.7"); old {
+	if v, old := coreBefore(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s cannot settle a message go-amqp cannot decode", v)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)

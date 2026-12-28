@@ -46,8 +46,8 @@ func slowTopic(t *testing.T) (consumer func(prefetch int) *mq.ConsumerHandle, pu
 // old copies all the same, their acknowledgement was refused, and the run got no
 // further. It restarts the idle clocks of what waits now.
 func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
-	if v, old := rd.RootModuleBeforeForTest(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := rd.RootModuleBeforeForTest(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -74,8 +74,8 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 // its entry after one acknowledgement deadline, and the idle clocks of what waits
 // behind it are not restarted for much longer.
 func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
-	if v, old := rd.RootModuleBeforeForTest(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := rd.RootModuleBeforeForTest(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		consumer, publish := slowTopic(t)

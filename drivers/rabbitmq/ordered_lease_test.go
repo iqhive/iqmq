@@ -21,8 +21,8 @@ import (
 // message. With other keys in between, the queue sent a later message of a key
 // again before an earlier one had come back to it.
 func TestAnOrderedRunKeepsTheOrderOfEveryKeyOnABroker(t *testing.T) {
-	if v, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: an ordered run gives the messages of a key back together from v1.1.7", v)
+	if v, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: an ordered run gives the messages of a key back together from v1.2.0", v)
 	}
 	cfg := brokerConfig(t)
 	cfg.ConsumerTimeout = 6 * time.Second

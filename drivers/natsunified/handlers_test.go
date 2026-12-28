@@ -263,8 +263,8 @@ func TestClientsOfBothProfilesOpenedAndClosedAtRandomDoNotDeepenTheHandlers(t *t
 // stood Degraded for it until the next reconnection. A refusal of its own
 // publication still degrades it.
 func TestARefusedLookUpDegradesNeitherProfile(t *testing.T) {
-	if have, older := profileDriversBefore(t, "v1.1.7"); older {
-		t.Skipf("built with %s; health hears no refused look-up from v1.1.7", have)
+	if have, older := profileDriversBefore(t, "v1.2.0"); older {
+		t.Skipf("built with %s; health hears no refused look-up from v1.2.0", have)
 	}
 	srv, err := server.NewServer(&server.Options{
 		Host: "127.0.0.1", Port: -1, NoLog: true, NoSigs: true, JetStream: true, StoreDir: t.TempDir(),

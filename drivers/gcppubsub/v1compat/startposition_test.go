@@ -35,9 +35,9 @@ import (
 // the create that was sent again ends in the same conflict, because the first
 // may have made the subscription.
 func TestStartAtThroughTheV1Library(t *testing.T) {
-	if have, before := gcppubsubBefore(t, "v1.1.7"); before {
+	if have, before := gcppubsubBefore(t, "v1.2.0"); before {
 		t.Skipf("drivers/gcppubsub %s seeks at every open with StartAt; that a start position leaves an existing "+
-			"subscription alone is in the tree and ships with v1.1.7", have)
+			"subscription alone is in the tree and ships with v1.2.0", have)
 	}
 	lost := func(ctx context.Context, req any, handler grpc.UnaryHandler) (any, error) {
 		if _, err := handler(ctx, req); err != nil {

@@ -18,7 +18,7 @@ import (
 // most of them.
 func TestAPreSettledMessageOfManyFramesArrivesOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("the go-amqp of drivers/amqp10 %s marks only the last frame as settled", v)
 	}
 	const messages, size = 50, 200_000

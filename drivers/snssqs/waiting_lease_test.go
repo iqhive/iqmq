@@ -53,11 +53,11 @@ func slowTopic(t *testing.T) (consumer func(prefetch int) *mq.ConsumerHandle, pu
 // The handler was called for them all the same, the service refused the delete
 // and handed them out again, and the run got no further.
 func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
-	if v, old := moduleBefore(t, "github.com/iqhive/iqmq", "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := moduleBefore(t, "github.com/iqhive/iqmq", "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
-	if v, old := sqsDriverBefore(t, "v1.1.7"); old {
-		t.Skipf("built with drivers/sqs %s: it keeps the windows of what it holds from v1.1.7", v)
+	if v, old := sqsDriverBefore(t, "v1.2.0"); old {
+		t.Skipf("built with drivers/sqs %s: it keeps the windows of what it holds from v1.2.0", v)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -84,11 +84,11 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 // its message after one visibility timeout. What waits behind it, in the run and
 // in the driver of the queue, goes to the other consumer soon after.
 func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
-	if v, old := moduleBefore(t, "github.com/iqhive/iqmq", "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := moduleBefore(t, "github.com/iqhive/iqmq", "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
-	if v, old := sqsDriverBefore(t, "v1.1.7"); old {
-		t.Skipf("built with drivers/sqs %s: it keeps the windows of what it holds from v1.1.7", v)
+	if v, old := sqsDriverBefore(t, "v1.2.0"); old {
+		t.Skipf("built with drivers/sqs %s: it keeps the windows of what it holds from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		consumer, publish := slowTopic(t)

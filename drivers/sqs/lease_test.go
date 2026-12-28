@@ -192,7 +192,7 @@ func TestExtendInsideTheLeaseGuardKeepsTheDelivery(t *testing.T) {
 // Extend's refusals hold.
 func TestKeepLeavesALongerWindowAlone(t *testing.T) {
 	if v, old := orderedRunsLoseTheirLeases(t); old {
-		t.Skipf("built with root module %s: driverkit passes a settler's Keep on from v1.1.7", v)
+		t.Skipf("built with root module %s: driverkit passes a settler's Keep on from v1.2.0", v)
 	}
 	server := sqsfake.New(sqsfake.Options{StaleHandleDeletes: true})
 	api := &visibilityLog{API: server}
@@ -216,7 +216,7 @@ func TestKeepLeavesALongerWindowAlone(t *testing.T) {
 	st, ok := src.Settler().(interface {
 		mq.Settler
 		mq.DeadlineExtender
-		// The root module names this method from v1.1.7.
+		// The root module names this method from v1.2.0.
 		Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error
 	})
 	if !ok {

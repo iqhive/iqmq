@@ -21,8 +21,8 @@ import (
 // extend it. The server sent all of that again, and keys with nothing wrong
 // with them were handled twice and out of order.
 func TestOneFailingKeyDoesNotHoldUpTheOthers(t *testing.T) {
-	if v, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a waiting lane no longer stops an ordered run's fetch loop from v1.1.7", v)
+	if v, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a waiting lane no longer stops an ordered run's fetch loop from v1.2.0", v)
 	}
 	t.Parallel()
 	const (

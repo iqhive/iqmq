@@ -57,8 +57,8 @@ func slowTopic(t *testing.T, timeout time.Duration) (consumer func(prefetch int)
 // copies all the same, their FIN was refused, and the run got no further. It
 // touches what waits now.
 func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
-	if v, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	for _, tc := range []struct {
 		name    string
@@ -91,8 +91,8 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 // that hangs has: it goes on holding up to its Prefetch, which time out and move
 // on in turn.
 func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
-	if v, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		consumer, publish := slowTopic(t, nq.DefaultAckDeadline)

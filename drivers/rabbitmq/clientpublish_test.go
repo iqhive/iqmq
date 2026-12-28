@@ -63,8 +63,8 @@ func provision(t *testing.T, op operator, exchange string) {
 // operator puts the exchange right. reconnect returns the operator's channel.
 func clientPublishReplaces(t *testing.T, cl *mq.Client, op operator, exchange string, reconnect func() operator) {
 	t.Helper()
-	if _, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skip("Client.Publish replaces a publisher that has finished from iqmq v1.1.7")
+	if _, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skip("Client.Publish replaces a publisher that has finished from iqmq v1.2.0")
 	}
 	publish := func(body string) error {
 		ctx, cancel := contextWithTimeout(t, 10*time.Second)

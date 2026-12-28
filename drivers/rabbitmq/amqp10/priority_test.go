@@ -22,7 +22,7 @@ import (
 // came first.
 func TestAMessageWithoutAPriorityWaitsItsTurnOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s gives a message without a priority the lowest", v)
 	}
 	for _, qtype := range []string{"quorum", "classic"} {

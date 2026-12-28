@@ -115,7 +115,7 @@ func TestACutPublishLeavesTheConnectionOnABroker(t *testing.T) {
 	}{{"cancelled", time.Minute}, {"timed out", 500 * time.Millisecond}} {
 		t.Run(end.name, func(t *testing.T) {
 			cfg := brokerAt(t, "iqmq.cut.")
-			if v, old := coreBefore(t, "v1.1.7"); old {
+			if v, old := coreBefore(t, "v1.2.0"); old {
 				t.Skipf("drivers/amqp10 %s keeps a link whose transfer was cut", v)
 			}
 			ctx, stop := context.WithTimeout(t.Context(), time.Minute)
@@ -188,7 +188,7 @@ func TestACutPublishLeavesTheConnectionOnABroker(t *testing.T) {
 // publisher, hides it.
 func TestACutPublishKeepsTheOrderOfItsKeyOnABroker(t *testing.T) {
 	cfg := brokerAt(t, "iqmq.order.")
-	if v, old := coreBefore(t, "v1.1.7"); old {
+	if v, old := coreBefore(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s keeps a link whose transfer was cut", v)
 	}
 	ctx, stop := context.WithTimeout(t.Context(), time.Minute)
@@ -312,7 +312,7 @@ func TestACutPublishKeepsTheOrderOfItsKeyOnABroker(t *testing.T) {
 // client 51 connections in eight seconds.
 func TestCallersThatGiveUpLeaveTheConnectionOnABroker(t *testing.T) {
 	cfg := brokerAt(t, "iqmq.giveup.")
-	if v, old := coreBefore(t, "v1.1.7"); old {
+	if v, old := coreBefore(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s attaches a link under the context of the call that needs it", v)
 	}
 	if err := amq.Provision(t.Context(), cfg, testkit.Need{Topic: "orders", Subscriptions: []string{"workers"}}); err != nil {

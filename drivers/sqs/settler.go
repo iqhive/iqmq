@@ -29,7 +29,7 @@ var (
 	_ mq.BatchSettler     = (*settler)(nil)
 	_ mq.DeadlineExtender = (*settler)(nil)
 	// The root module's name for this, internal/settlement.Keeper, is there
-	// from v1.1.7.
+	// from v1.2.0.
 	_ interface {
 		Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error
 	} = (*settler)(nil)

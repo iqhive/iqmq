@@ -853,8 +853,8 @@ func retiresATopicToo(t *testing.T, on func(*testing.T) *testBroker) {
 // deletes the exchange while the publisher Client.Publish keeps has finished
 // for another reason, so that the next one is opened on a topic that is gone.
 func TestClientPublishDoesNotDeclareADeletedExchangeWhenItOpensAnotherPublisher(t *testing.T) {
-	if _, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skip("Client.Publish replaces a publisher that has finished from iqmq v1.1.7")
+	if _, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skip("Client.Publish replaces a publisher that has finished from iqmq v1.2.0")
 	}
 	c := openStopped(t)
 	publish := ordersPublishers[1].open(t, c.Client)

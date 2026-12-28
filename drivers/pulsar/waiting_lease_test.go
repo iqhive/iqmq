@@ -58,7 +58,7 @@ func slowTopic(t *testing.T) (consumer func(prefetch int) *mq.ConsumerHandle, pu
 // got no further. It keeps the leases of what waits now.
 func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 	if v, old := routeKeepsReservedHeaders(t); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	for _, tc := range []struct {
 		name  string
@@ -88,7 +88,7 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 // closes: Pulsar has no timeout for those.
 func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
 	if v, old := routeKeepsReservedHeaders(t); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		consumer, publish := slowTopic(t)

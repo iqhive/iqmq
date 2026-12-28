@@ -469,7 +469,7 @@ func TestDoLearnsACommitWhoseAnswerWasLost(t *testing.T) {
 // TestTheNextBeginOnTheDriversProducerEndsWhatDoCouldNot is the same on a
 // producer the Kafka driver opened, whose own ledger remembers the transaction.
 //
-// The driver's ledger has had a place for one since v1.1.7, so the test skips
+// The driver's ledger has had a place for one since v1.2.0, so the test skips
 // against an older release, as [TestTheDriversProducerTracksItsRecords] does.
 func TestTheNextBeginOnTheDriversProducerEndsWhatDoCouldNot(t *testing.T) {
 	if v, old := kafkaDriverForgetsTx(t); old {

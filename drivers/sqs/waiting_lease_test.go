@@ -177,7 +177,7 @@ func longPolls(o *sqsfake.Options) { o.MaxWait = time.Second }
 // the driver keep the windows of what waits open now.
 func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 	if v, old := orderedRunsLoseTheirLeases(t); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -223,7 +223,7 @@ func TestASlowRunHandlesEachMessageOnce(t *testing.T) {
 // two thirds of a window.
 func TestARunKeepsWhatHadWaitedInTheDriver(t *testing.T) {
 	if v, old := orderedRunsLoseTheirLeases(t); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		const messages, takes = 8, 20 * time.Second
@@ -247,7 +247,7 @@ func TestARunKeepsWhatHadWaitedInTheDriver(t *testing.T) {
 // their messages. The driver keeps what waits in it for as long as that goes on.
 func TestASlowRunOfFewGroupsHandlesEachMessageOnce(t *testing.T) {
 	if v, old := orderedRunsLoseTheirLeases(t); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		const messages, groups, takes = 300, 10, 20 * time.Second
@@ -382,7 +382,7 @@ func TestARunThatMayNotExtendGoesOnAsItWas(t *testing.T) {
 // arriving.
 func TestAHungHandlerKeepsNothingFromTheOthersForLong(t *testing.T) {
 	if v, old := orderedRunsLoseTheirLeases(t); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		q := newSlowQueue(t, false, false)

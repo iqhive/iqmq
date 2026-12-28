@@ -174,7 +174,7 @@ error and creates nothing. The consume permission is enough for both.
 
 `Purge` and `DeleteSubscription` ask the same question when the broker answers
 that there is no such subscription, which a broker that runs with
-`lazyCursorRecovery=true` says of every one it has not loaded yet. Before v1.1.7
+`lazyCursorRecovery=true` says of every one it has not loaded yet. Before v1.2.0
 both returned nil there and did nothing. Where a partition has a cursor, the
 driver now sends a create request, which loads the subscription at the end of
 the topic, and then the purge or the delete. A nil error means that it is done,
@@ -1111,9 +1111,9 @@ never asked for it; a library does not own its host's log stream.
   subscription that delivers nothing. With a `Config.Logger` set,
   pulsar-client-go logs each refused question as an error. See
   [Subscriptions that start at a time](#subscriptions-that-start-at-a-time).
-  Before v1.1.7 `StartAt` moved an existing subscription at every open, which
+  Before v1.2.0 `StartAt` moved an existing subscription at every open, which
   discarded its unread messages or delivered old ones again.
-* **Before v1.1.7 `EnsureSubscription` created a subscription at the beginning of
+* **Before v1.2.0 `EnsureSubscription` created a subscription at the beginning of
   the topic**, on every partition, so its first consumer was given everything the
   topic still held. If you want that, leave `EnsureSubscription` out and let the
   first consumer create the subscription with `StartEarliest`, or create it with

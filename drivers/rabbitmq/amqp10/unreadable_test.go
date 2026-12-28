@@ -122,7 +122,7 @@ func encodedIn(t *testing.T, sess *amqp.Session, queue string) [][]byte {
 // message again on the next link, and nothing behind it arrived.
 func TestAMessageGoAMQPCannotDecodeDoesNotStopTheConsumerOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s cannot settle a message go-amqp cannot decode", v)
 	}
 	const consumer = "iqmq-unreadable-consumer"
@@ -193,7 +193,7 @@ func TestAMessageGoAMQPCannotDecodeDoesNotStopTheConsumerOnABroker(t *testing.T)
 // it got, and one message became 512 in 49 seconds.
 func TestAMessageWithAnUnreadableAnnotationDoesNotMultiplyOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s cannot settle a message go-amqp cannot decode", v)
 	}
 	// go-amqp decodes 64 levels, and RabbitMQ takes more from either protocol.

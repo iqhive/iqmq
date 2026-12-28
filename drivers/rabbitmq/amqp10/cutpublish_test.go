@@ -107,7 +107,7 @@ func (p *holdingProxy) hold(n int) (held <-chan struct{}, letGo func()) {
 // it the socket's, and the consumer's Ack failed with a lost lease.
 func TestACutPublishLeavesTheConnectionOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s keeps a link whose transfer was cut", v)
 	}
 	// Under RabbitMQ's max_message_size of 16 MiB, and over what the sockets

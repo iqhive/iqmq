@@ -139,8 +139,8 @@ func handle(t *testing.T, cons *mq.ConsumerHandle, d time.Duration, opts ...mq.R
 // their lease, in a build with a root module whose runs let those leases end.
 func needsLeasesOfWhatWaits(t *testing.T) {
 	t.Helper()
-	if v, old := RootModuleBeforeForTest(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.1.7", v)
+	if v, old := RootModuleBeforeForTest(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a run keeps the leases of what waits from v1.2.0", v)
 	}
 }
 

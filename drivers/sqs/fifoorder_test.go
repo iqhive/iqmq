@@ -462,7 +462,7 @@ func TestTheDriverSaysWhetherARequeueWithdraws(t *testing.T) {
 				t.Fatalf("OpenSource: %v", err)
 			}
 			defer func() { _ = src.Close() }()
-			// The root module names this method from v1.1.7.
+			// The root module names this method from v1.2.0.
 			says, ok := src.(interface{ RequeueWithdraws() bool })
 			if !ok {
 				t.Fatalf("the source (%T) does not say whether a requeue withdraws others", src)

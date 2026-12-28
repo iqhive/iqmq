@@ -47,7 +47,7 @@ func publishOn(t *testing.T, snk mq.Sink) error {
 // to another session was on its way.
 func TestALinkOverTheSessionLimitIsRefusedOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("the go-amqp of drivers/amqp10 %s closes the connection at its session limit", v)
 	}
 	prefix := "iqmq-test-sessions-" + strconv.FormatInt(time.Now().UnixNano(), 36) + "."
@@ -96,7 +96,7 @@ func TestALinkOverTheSessionLimitIsRefusedOnABroker(t *testing.T) {
 // a queue without a dead-letter exchange.
 func TestAMessageWaitsForASessionToBeMovedOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("the go-amqp of drivers/amqp10 %s closes the connection at its session limit", v)
 	}
 	for _, qtype := range []string{"quorum", "classic"} {
@@ -201,7 +201,7 @@ func passOne(t *testing.T, snk mq.Sink, cons *mq.ConsumerHandle) {
 // the queue twice.
 func TestAWaitForASessionEndsBeforeTheConsumerTimeoutOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("the go-amqp of drivers/amqp10 %s closes the connection at its session limit", v)
 	}
 	const timeout = 5 * time.Second
@@ -231,7 +231,7 @@ func TestAWaitForASessionEndsBeforeTheConsumerTimeoutOnABroker(t *testing.T) {
 // more until it closed.
 func TestAWaitThatStartsLateDoesNotStopAnIdleConsumerOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("the go-amqp of drivers/amqp10 %s closes the connection at its session limit", v)
 	}
 	const timeout = 5 * time.Second

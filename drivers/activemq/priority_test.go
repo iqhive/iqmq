@@ -23,7 +23,7 @@ import (
 // The driver gave its own priority zero, so all of the other producer's came first.
 func TestAMessageWithoutAPriorityWaitsItsTurnOnABroker(t *testing.T) {
 	cfg := brokerAt(t, "iqmq.priority.")
-	if v, old := coreBefore(t, "v1.1.7"); old {
+	if v, old := coreBefore(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s gives a message without a priority the lowest", v)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)

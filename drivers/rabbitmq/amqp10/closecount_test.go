@@ -22,7 +22,7 @@ import (
 // attempt, although no handler had seen the message.
 func TestAClosedConsumerCountsOnceOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s releases what it holds while the link has credit left", v)
 	}
 	const consumers = 3

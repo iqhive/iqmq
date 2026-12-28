@@ -18,8 +18,8 @@ import (
 // its handler for ever. The core publishes such a copy once more without the
 // header.
 func TestTheCoreDeadLetterRouteTakesAnUnknownReservedHeader(t *testing.T) {
-	if v, old := rootModuleBefore(t, "v1.1.7"); old {
-		t.Skipf("built with root module %s: a dead-letter copy goes without the reserved headers its driver refuses from v1.1.7", v)
+	if v, old := rootModuleBefore(t, "v1.2.0"); old {
+		t.Skipf("built with root module %s: a dead-letter copy goes without the reserved headers its driver refuses from v1.2.0", v)
 	}
 	const unknown = mq.ReservedHeaderPrefix + "shard"
 	f := open(t, testProfile(), aq.Config{})

@@ -52,7 +52,7 @@ func badTextSession(t *testing.T, addr string) *amqp.Session {
 // those, in a few milliseconds.
 func TestAMessageThatCannotBeCopiedStaysInItsQueueOnABroker(t *testing.T) {
 	addr, container := brokerOrSkip(t)
-	if v, old := driversAMQP10Before(t, "v1.1.7"); old {
+	if v, old := driversAMQP10Before(t, "v1.2.0"); old {
 		t.Skipf("drivers/amqp10 %s gives the message back at once", v)
 	}
 	// RabbitMQ's max_message_size, less the 8 bytes in front of the body.

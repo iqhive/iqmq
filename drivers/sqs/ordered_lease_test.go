@@ -33,7 +33,7 @@ import (
 // is handled.
 func TestAnOrderedRunKeepsAFIFOGroupThroughItsRetries(t *testing.T) {
 	if v, old := orderedRunsLoseTheirLeases(t); old {
-		t.Skipf("built with root module %s: an ordered run keeps the leases of what its lanes hold from v1.1.7", v)
+		t.Skipf("built with root module %s: an ordered run keeps the leases of what its lanes hold from v1.2.0", v)
 	}
 	synctest.Test(t, func(t *testing.T) {
 		const window = 30 * time.Second
@@ -105,7 +105,7 @@ func TestAnOrderedRunKeepsAFIFOGroupThroughItsRetries(t *testing.T) {
 // the rest of its group, was nobody's until it closed.
 func TestAHeldMessagesWindowDoesNotGrow(t *testing.T) {
 	if v, old := orderedRunsLoseTheirLeases(t); old {
-		t.Skipf("built with root module %s: the lease scheduler asks a driver to keep a lease from v1.1.7", v)
+		t.Skipf("built with root module %s: the lease scheduler asks a driver to keep a lease from v1.2.0", v)
 	}
 	// The hold ends between two extensions, so that none crosses the
 	// acknowledgement.
@@ -315,7 +315,7 @@ func TestAnOutageDoesNotCostARunThatLostItsPermission(t *testing.T) {
 		if st.Acked != messages {
 			t.Errorf("%d messages acknowledged, want all %d", st.Acked, messages)
 		}
-		// Before v1.1.7 an ordered run asks for no extension.
+		// Before v1.2.0 an ordered run asks for no extension.
 		if _, old := orderedRunsLoseTheirLeases(t); !old && (st.LeaseExtensions == 0 || st.LeaseExtensionFailures == 0) {
 			t.Errorf("%d extensions granted and %d refused, want some of each", st.LeaseExtensions, st.LeaseExtensionFailures)
 		}
@@ -486,7 +486,7 @@ func (bubbleClock) Now() time.Time { return time.Now() }
 func (bubbleClock) NewTimer(d time.Duration) mq.Timer { return &realTimer{t: time.NewTimer(d)} }
 
 // orderedRunsLoseTheirLeases reports the release of the root module this test
-// binary was built with, and whether it is one before v1.1.7, whose ordered
+// binary was built with, and whether it is one before v1.2.0, whose ordered
 // run holds a lane past the leases of the deliveries on it. CI also builds
 // this module with GOWORK=off against the root release its go.mod requires; a
 // workspace build uses the root module in the tree, which is (devel).

@@ -23,7 +23,7 @@ import (
 var (
 	_ mq.Source = (*source)(nil)
 	// The root module's name for this, internal/settlement.Withdrawer, is there
-	// from v1.1.7.
+	// from v1.2.0.
 	_ interface{ RequeueWithdraws() bool } = (*source)(nil)
 )
 

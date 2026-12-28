@@ -46,7 +46,7 @@ var brokerReadHeaders = []struct {
 	{"JMSReplyTo", "", [2]string{}, "v1.1.4", true, "Classic closed the connection"},
 	{"JMSReplyTo", "queue://a,topic://", [2]string{}, "v1.1.4", true, "Classic closed the connection"},
 	{"JMSDeliveryMode", "true", [2]string{}, "v1.1.4", true, "Classic closed the connection"},
-	{"amq-msg-type", "map", [2]string{}, "v1.1.7", true, "Classic answered with an ERROR frame, and its value reached the errors of others"},
+	{"amq-msg-type", "map", [2]string{}, "v1.2.0", true, "Classic answered with an ERROR frame, and its value reached the errors of others"},
 	{"JMSXDeliveryCount", "5", [2]string{}, "v1.1.4", false, "Classic delivered it as attempt 5, redelivered, on its first delivery"},
 	{"JMSRedelivered", "true", [2]string{}, "v1.1.4", false, "Classic delivered it as attempt 2, redelivered, on its first delivery"},
 	{"JMSXGroupID", "g", [2]string{}, "", false, "both read it as the message group"},

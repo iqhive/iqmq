@@ -527,9 +527,9 @@ func TestHealthReportsTheWorseOfTheTwoHalves(t *testing.T) {
 // of the time. The inner driver keeps each consumer's failure apart now, and
 // this Health is the inner one.
 func TestABusySubscriptionDoesNotHideAFailingOne(t *testing.T) {
-	if have, before := sqsDriverBefore(t, "v1.1.7"); before {
+	if have, before := sqsDriverBefore(t, "v1.2.0"); before {
 		t.Skipf("drivers/sqs %s has one health for every consumer of a client; a health that keeps each consumer's "+
-			"failure is in the tree and ships with v1.1.7", have)
+			"failure is in the tree and ships with v1.2.0", have)
 	}
 	h := open(t)
 	gone, busy := topic(t, "gone"), topic(t, "busy")
@@ -586,8 +586,8 @@ func TestTheCompositionKeepsEveryOptionalSettlementSurface(t *testing.T) {
 	if _, ok := settler.(mq.DeadlineExtender); !ok {
 		t.Errorf("the fan-out source's settler (%T) does not implement mq.DeadlineExtender; Delivery.Extend would report ErrUnsupported", settler)
 	}
-	if v, old := sqsDriverBefore(t, "v1.1.7"); old {
-		t.Logf("built with drivers/sqs %s, whose settler has no Keep before v1.1.7", v)
+	if v, old := sqsDriverBefore(t, "v1.2.0"); old {
+		t.Logf("built with drivers/sqs %s, whose settler has no Keep before v1.2.0", v)
 	} else if _, ok := settler.(interface {
 		Keep(ctx context.Context, d *mq.DriverDelivery, by time.Duration) error
 	}); !ok {
