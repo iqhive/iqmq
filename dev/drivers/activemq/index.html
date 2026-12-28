@@ -4521,7 +4521,7 @@ the settlement boundary it measures as well.</p>
 <tr>
 <td><code>goamqp</code></td>
 <td>github.com/iqhive/go-amqp</td>
-<td><code>github.com/iqhive/go-amqp@v1.8.0</code></td>
+<td><code>github.com/iqhive/go-amqp@v1.9.0</code></td>
 <td>AMQP 1.0 settled disposition from the broker (Sender.Send)</td>
 </tr>
 </tbody>
@@ -4573,11 +4573,11 @@ creates anything.</p>
 pinned containers; re-verify when a pin moves. Three of the rows below changed
 when the measurements came in — see "What the measurements changed" underneath.</p>
 <ul>
-<li><strong>Clients.</strong> github.com/iqhive/go-amqp, a fork of the actively maintained MIT-licensed AMQP 1.0 client github.com/Azure/go-amqp carrying one decoding fix, is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
+<li><strong>Clients.</strong> github.com/iqhive/go-amqp, a fork of the actively maintained MIT-licensed AMQP 1.0 client github.com/Azure/go-amqp carrying fixes of its own, is what this driver uses for Artemis and for ActiveMQ Classic's AMQP transport; github.com/go-stomp/stomp/v3 is not a fallback for it but the client of a separate driver module (drivers/activemq/stomp) which a caller selects deliberately, and the one thing that module has and this one does not is a server-side selector, measured to filter on Classic and to be ignored on Artemis.
   <em>Verified against: go-amqp v1.7.0 README.md and LICENSE; internal/activemq/protocol/stomp.go's measured FeatureServerFilter row.</em></li>
 <li><strong>Routing type.</strong> Artemis decides the routing type of an auto-created address from the link's capabilities: a sender or receiver that declares the "queue" capability gets an ANYCAST address and queue, and without it the broker falls back to its default-address-routing-type. That is how the goamqp baseline gets a queue to measure and it is not how this driver works: this driver creates no topology at all, expects auto-creation to be off, and states the routing type explicitly, because a multicast address with a durable queue per subscription is what fan-out needs and an anycast address is not.
   <em>Verified against: Artemis AMQP documentation; verified by the goamqp baseline's link options; drivers/activemq/admin.go's queueConfiguration.</em></li>
-<li><strong>Delays.</strong> Scheduled delivery is broker-specific and section-specific, and each product ignores the other's spelling: over AMQP 1.0 Artemis reads the x-opt-delivery-delay message annotation and ActiveMQ Classic reads the AMQ_SCHEDULED_DELAY application property, while over STOMP both brokers read AMQ_SCHEDULED_DELAY as a frame header; Classic additionally needs schedulerSupport="true", which the pinned image does not set. An FQQN (address::queue) is how a consumer names an existing queue on an Artemis address.
+<li><strong>Delays.</strong> Scheduled delivery is broker-specific and section-specific: over AMQP 1.0 Artemis reads the x-opt-delivery-delay message annotation, and ActiveMQ Classic reads that and its own AMQ_SCHEDULED_DELAY application property, while over STOMP both brokers read AMQ_SCHEDULED_DELAY as a frame header; Classic additionally needs schedulerSupport="true", which the pinned image does not set. An FQQN (address::queue) is how a consumer names an existing queue on an Artemis address.
   <em>Verified against: apache/activemq-artemis:2.44.0-alpine and apache/activemq-classic:6.2.0, both directions; Artemis and ActiveMQ Classic scheduled-message documentation.</em></li>
 </ul>
 <h4 id="what-the-measurements-changed">What the measurements changed<a class="headerlink" href="#what-the-measurements-changed" title="Permanent link">&para;</a></h4>
@@ -4816,9 +4816,23 @@ nothing at all. <code>FeatureFanOut</code> is therefore <strong>conditional</str
 native on Artemis, and the condition is stated: it is the broker's <em>default</em>
 virtual-destination configuration, and a deployment that changed the prefix
 would take the fan-out away with no error anywhere.</p>
-<p>A delivery this driver cannot decode is <strong>not</strong> handed over and <strong>not</strong>
-acknowledged: acknowledging it would destroy it, so it stays unsettled and the
-broker gets it back.</p>
+<p>A delivery this driver cannot decode, such as an <code>amqp-value</code> that holds a map
+or a number, is not handed over and not acknowledged, which would destroy it.
+The driver settles it <code>modified</code> with <code>delivery-failed</code> and
+<code>undeliverable-here</code>, and the messages behind it keep arriving. Artemis keeps
+it in the queue for another consumer and does not offer it to this link again.
+Classic moves it to the dead-letter queue, <code>ActiveMQ.DLQ</code> by default, if it was
+published as persistent and discards it if not, which is Classic's default for
+any message it dead-letters (measured on 2.44.0 and 6.2.0).</p>
+<p>The same goes for a message that go-amqp, the client library, cannot decode: a
+map with a binary, a list or a map as a key, an array of lists, of chars or of
+decimals, or values nested more than 64 levels deep. Up to v1.1.6 such a message
+stopped the consumer, and so did one that holds a <code>char</code> or a decimal anywhere,
+such as a JMS <code>MapMessage</code> with a <code>char</code> entry. go-amqp closed the link without
+settling the message, the broker offered it again on the next link, and a
+consumer alone on its queue got nothing from behind it. Neither broker's
+redelivery limit ended that: one consumer met the same message 11,384 times in
+10 seconds on Artemis 2.44.0 and 227 times on Classic 6.2.0.</p>
 <h2 id="ack-nack-extend-mapping">Ack / nack / extend mapping<a class="headerlink" href="#ack-nack-extend-mapping" title="Permanent link">&para;</a></h2>
 <p>The four AMQP dispositions carry the verbs, and the mapping is the shared
 core's:</p>
@@ -5029,6 +5043,16 @@ of yours:</p>
 <td><code>x-opt-delivery-delay</code>, <code>x-opt-delivery-time</code>, <code>x-opt-routing-type</code>, and every name that begins with <code>x-opt-jms-</code></td>
 <td>the Artemis annotations the broker reads: it hands back the delay of a message this driver delayed, and the <code>x-opt-jms-dest</code> and <code>x-opt-jms-msg-type</code> of a JMS producer's message, and refused a copy of that message whose <code>x-opt-jms-dest</code> had become text ("class java.lang.String cannot be cast to class java.lang.Number"). It refused a publication with a header <code>x-opt-routing-type</code> the same way, at the broker, as <code>CodeUnknown</code>, under <code>MetadataAdaptive</code> as well, up to v1.1.4</td>
 <td><code>PublishOptions.Delay</code> or <code>DeliverAt</code>; a topic's routing type is the driver's</td>
+</tr>
+<tr>
+<td><code>x-opt-ingress-time</code>, <code>x-opt-amq-fed-hops</code></td>
+<td>Artemis's own stamps: the time a message arrived, on an address with <code>enable-ingress-timestamp</code>, and the AMQP federation links it has crossed. The driver hands neither to a handler. Up to v1.1.6 it did, and a copy that carried its headers had each as text: Artemis removed every STOMP and JMS consumer offered the first ("AMQ222151: removing consumer which did not handle a message"), and the second was lost on its way to a federated broker</td>
+<td>nothing: a copy is a new message, which the broker stamps itself</td>
+</tr>
+<tr>
+<td><code>x-opt-delivery-repeat</code>, <code>x-opt-delivery-period</code>, <code>x-opt-delivery-cron</code></td>
+<td>the annotation form of Classic's schedule. Up to v1.1.6 a header under one went out as text: with either of the first two Classic ignored the message's TTL and no selector matched it, and with the third its scheduler held the message back until the schedule</td>
+<td><code>PublishOptions.Delay</code> or <code>DeliverAt</code></td>
 </tr>
 </tbody>
 </table>
@@ -5514,7 +5538,7 @@ have a condition the specification does not mention:</p>
 <tr>
 <td>delay via <code>AMQ_SCHEDULED_DELAY</code> (Classic <strong>STOMP</strong> <strong>(verify)</strong>)</td>
 <td><strong>verified, and understates it</strong></td>
-<td>the header is <strong>not</strong> STOMP-only: over AMQP 1.0 Classic reads it as an <strong>application property</strong> and delayed delivery by 2.2 s. The <code>x-opt-delivery-delay</code> annotation Artemis reads delayed nothing here. <strong>And the scheduler is off in the pinned image</strong>: with <code>schedulerSupport</code> unset the broker delivers immediately and passes the property through, so the capability is withdrawn unless <code>Config.Scheduler</code> says the broker has it</td>
+<td>the header is <strong>not</strong> STOMP-only: over AMQP 1.0 Classic reads it as an <strong>application property</strong> and delayed delivery by 2.2 s. The <code>x-opt-delivery-delay</code> annotation Artemis reads works here too: 1500 ms delayed delivery by 1.8 s. <strong>And the scheduler is off in the pinned image</strong>: with <code>schedulerSupport</code> unset the broker delivers immediately and passes the property through, so the capability is withdrawn unless <code>Config.Scheduler</code> says the broker has it</td>
 </tr>
 </tbody>
 </table>
@@ -5535,6 +5559,10 @@ because Classic cannot be told not to auto-create.</p>
   unless <code>Config.Prioritised</code> says the policy is there, and the driver cannot
   read the policy to check it. Artemis's queues are priority-ordered and the
   field is ignored there.</li>
+<li><strong>A message without <code>mq.Priority</code> counts as a 4</strong> on Artemis and on a Classic
+  queue that goes by priority, as another producer's without one does. One with
+  <code>mq.Priority(3)</code> or lower comes after it. Up to v1.1.6 the driver sent 0, the
+  lowest, so every message of such a producer came first.</li>
 <li><strong><code>Config.DeadLetter</code> is true by default</strong>, because both pinned images
   configure a dead-letter address for every address. It is an <strong>assertion about
   the broker</strong> that the driver cannot check: neither product reports a queue's

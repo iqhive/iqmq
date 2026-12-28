@@ -4107,7 +4107,21 @@ for that reason.</p>
    you can afford to reprocess all of them after a crash.</li>
 <li><strong>How long can a handler take?</strong> If it is close to the lease, you need
    <code>mq.WithLeaseExtension</code> — and a driver that has a <code>DeadlineExtender</code>. The
-   matrix's <code>ExtendLease</code> row says which do.</li>
+   matrix's <code>ExtendLease</code> row says which do. <code>Run</code> under <code>mq.OrderingStrict</code>
+   extends its leases without the option, and <a href="../../concepts/ordering/#what-ordering-does-to-a-failure">each extension is a call to the
+   broker</a>.</li>
+<li><strong>How long does a message wait for a worker?</strong> A run holds up to <code>Prefetch</code>
+   messages, and each waits for the ones ahead of it, which comes to <code>Prefetch</code> ×
+   handler time ÷ concurrency for the last. Where the driver can extend a lease
+   the runner <a href="../../concepts/acks-and-leases/#the-wait-for-a-worker-counts-too">keeps the leases of what
+   waits</a>, and a
+   smaller <code>Prefetch</code> is only there to leave messages to your other consumers.
+   Where it cannot, keep that wait under half of the lease, and if your messages
+   have keys, count it without the division: one worker can have nearly all of them.
+   RabbitMQ takes a message back after 30 minutes by default, so 128 messages and one
+   worker leave 7 seconds for each handler. The <a href="../../drivers/gcppubsub/#why-extend-sends-nothing">Pub/Sub</a>
+   driver holds more messages than the run does, for 10 minutes by default, and
+   leaves 0.7.</li>
 <li><strong>What happens when the broker slows down?</strong> That is the backpressure mode,
    and it is the question most people answer last and should answer first.</li>
 </ol>

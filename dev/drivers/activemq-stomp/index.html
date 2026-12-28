@@ -1806,6 +1806,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Consume path">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#messages-the-consumer-cannot-decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Messages the consumer cannot decode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -1976,10 +1993,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#a-subscription-cannot-be-confirmed-because-of-a-defect-in-go-stomp-v315" class="md-nav__link">
+  <a href="#a-subscription-is-not-confirmed-by-the-broker" class="md-nav__link">
     <span class="md-ellipsis">
       
-        A subscription cannot be confirmed, because of a defect in go-stomp v3.1.5
+        A subscription is not confirmed by the broker
       
     </span>
   </a>
@@ -4310,6 +4327,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Consume path">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#messages-the-consumer-cannot-decode" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Messages the consumer cannot decode
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4480,10 +4514,10 @@
 </li>
         
           <li class="md-nav__item">
-  <a href="#a-subscription-cannot-be-confirmed-because-of-a-defect-in-go-stomp-v315" class="md-nav__link">
+  <a href="#a-subscription-is-not-confirmed-by-the-broker" class="md-nav__link">
     <span class="md-ellipsis">
       
-        A subscription cannot be confirmed, because of a defect in go-stomp v3.1.5
+        A subscription is not confirmed by the broker
       
     </span>
   </a>
@@ -4625,7 +4659,7 @@ two unrelated drivers.</p>
 <tbody>
 <tr>
 <td><code>github.com/go-stomp/stomp/v3</code></td>
-<td><strong>v3.2.0</strong></td>
+<td><strong>v3.2.1</strong></td>
 <td>the <code>RECEIPT</code> frame answering a <code>SEND</code> frame's <code>receipt</code> header</td>
 </tr>
 </tbody>
@@ -4712,14 +4746,11 @@ from documentation. Re-verify when a pin moves.</p>
   <code>scheduledJobId</code>. Classic's scheduler is <strong>off</strong> unless the broker is
   configured with <code>schedulerSupport="true"</code>.
   <em>Verified against: both pinned images.</em></li>
-<li><strong>a <code>receipt</code> on a <code>SEND</code> frame works on both; a <code>receipt</code> on a <code>SUBSCRIBE</code>
-  frame is a defect in go-stomp v3.1.5.</strong> The library registers the
-  subscription's own frame channel under the receipt identifier, the <code>RECEIPT</code>
-  frame closes that channel, and the library then <strong>panics</strong> with "send on
-  closed channel" from inside its own <code>processLoop</code>. Observed against Artemis.
-  <em>Verified against: go-stomp v3.1.5 and
-  <code>apache/activemq-artemis:2.44.0-alpine</code>; <code>source.go</code>'s <code>subscribe</code>
-  .</em></li>
+<li><strong>a <code>receipt</code> works on a <code>SEND</code> frame and on a <code>SUBSCRIBE</code> frame, on both.</strong>
+  The driver asks for one on a <code>SEND</code> and not on a <code>SUBSCRIBE</code>
+  (<a href="#a-subscription-is-not-confirmed-by-the-broker">why</a>). go-stomp v3.1.5
+  panicked on the second kind; v3.2.1, the pinned version, does not.
+  <em>Verified against: both pinned images, through go-stomp v3.2.1.</em></li>
 <li><strong><code>JMSXGroupID</code> is accepted by both brokers, and only one echoes it.</strong> Artemis
   echoes the group on delivery as <code>_AMQ_GROUP_ID</code>; Classic echoes nothing at
   all, so a consumer there cannot confirm which group a delivery belonged to.
@@ -5146,7 +5177,12 @@ A refusal the publication can claim takes its code from the sentence. An
 authorisation refusal is <code>CodeForbidden</code> on both brokers (Artemis's <code>AMQ229032</code>,
 Classic's <code>User reader is not authorized to write to: queue://denied</code>), and
 Classic's codec refusing a frame over one of its size limits, such as
-<code>The maximum frame size was exceeded</code>, is <code>CodeMessageTooLarge</code>.</p>
+<code>The maximum frame size was exceeded</code>, is <code>CodeMessageTooLarge</code>. Artemis's
+<code>AMQ339011 Error sending message</code> stays <code>CodeUnknown</code>, because Artemis sends it
+for unrelated reasons and names none. Measured on the pinned image, the answer is
+the same for an account that may not send to an address that exists, for a full
+address whose policy is <code>FAIL</code>, and for headers too large to store, so the error
+lists all three.</p>
 <p><strong>The <code>RECEIPT</code> frame carries the receipt id and nothing else</strong> — no broker
 message identifier, no offset, no timestamp. So the receipt this driver fills is
 the <em>fact</em> of acceptance and the time it was reached, and <code>MessageID</code> is left
@@ -5273,27 +5309,62 @@ read "the redelivery reports attempt 1 after a first delivery at 1", and a
 caller cannot tell that 1 from a first delivery's. The AMQP 1.0 arm has a real
 <code>delivery-count</code>, and that asymmetry is one of the most important
 measured differences.</p>
-<p><strong>A delivery this driver cannot decode is dead-lettered where the
-configuration has a route, and is never acknowledged in place.</strong> Acknowledging
-it would destroy it, and leaving it unacknowledged held one message of the
-broker's flow-control window per delivery until the consumer stopped. With
-<code>DeadLetterTopic</code> set, the driver publishes a copy there and acknowledges the
-original once the copy's receipt arrives. On Classic with no topic it sends a
-<code>NACK</code>, which Classic poison-acks onto its own dead-letter strategy
-(<code>ActiveMQ.DLQ</code> by default). That <code>ACK</code> or <code>NACK</code> passes the same staleness
-guard as a caller's settlement, so a requeue that resets the subscription
-during the copy's round trip has it refused and counted in
-<code>Source.StaleSettlements()</code>: the reset brings the delivery back and it is
-dead-lettered a second time. It used to go out after the requeue's
-<code>UNSUBSCRIBE</code>, naming a delivery the broker had taken back. Artemis with no
-topic has no frame that gives a delivery back without destroying it, so there
-the delivery stays unacknowledged until the subscription goes away; set
-<code>DeadLetterTopic</code> on Artemis if your producers can write bodies this consumer
-cannot read. <code>Source.Undecodable()</code> counts them all.</p>
 <p><strong>On Classic the consumer queue must exist BEFORE the first publication.</strong> A
 virtual topic copies a publication into the consumer queues that exist <em>at that
 moment</em>, so a queue created afterwards gets nothing. <code>FeatureFanOut</code> is
 therefore conditional on Classic and native on Artemis.</p>
+<h3 id="messages-the-consumer-cannot-decode">Messages the consumer cannot decode<a class="headerlink" href="#messages-the-consumer-cannot-decode" title="Permanent link">&para;</a></h3>
+<p>A message this driver cannot decode never reaches your handler, and the driver
+does not acknowledge it where it is, because that would destroy it. What
+happens to it instead depends on the broker and on <code>DeadLetterTopic</code>:</p>
+<table>
+<thead>
+<tr>
+<th>The message</th>
+<th><code>DeadLetterTopic</code> set</th>
+<th>Not set</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>any, on Artemis</td>
+<td>copied there, then acknowledged</td>
+<td><strong>stays unacknowledged, and a window of them stops the consumer</strong></td>
+</tr>
+<tr>
+<td>one with an identifier of Classic's own, on Classic</td>
+<td>copied there, then acknowledged</td>
+<td>sent back with a <code>NACK</code>, which Classic poison-acks onto its own dead-letter strategy (<code>ActiveMQ.DLQ</code> by default)</td>
+</tr>
+<tr>
+<td>an AMQP 1.0 publication with a message-id, on Classic</td>
+<td><strong>stays unacknowledged, and a window of them stops the consumer</strong></td>
+<td>the same</td>
+</tr>
+</tbody>
+</table>
+<p>So set <code>DeadLetterTopic</code> if a producer can write bodies this consumer cannot
+read. It does not help with the last row, which
+<a href="#a-classic-delivery-of-an-amqp-10-publication">you have to clear yourself</a>. A
+message whose copy fails stays unacknowledged too, so a topic that takes no
+copies stops the consumer like no topic at all.</p>
+<p><strong>A consumer that has stopped says so.</strong> The broker sends nothing more once
+unacknowledged messages fill its flow-control window: <code>Prefetch</code> messages on
+Classic, <code>ConsumerWindow</code> bytes of <code>MESSAGE</code> frames on Artemis. When messages
+that nothing can settle hold all of it, <code>Receive</code> and <code>Run</code> hand out what came
+before and then return <code>ResourceExhausted</code>, which is not retryable, and
+<code>Client.Health()</code> is <code>Degraded</code> with the same error. The text has how many
+messages hold the window and what to do about them. Both last until the
+subscription ends: the source closes, a requeue resets it, or its connection
+goes. The broker then has every one of those messages back, and gives them to
+the next consumer, which stops as well if it cannot read them. Up to v1.1.6
+such a consumer waited for good, with no error and Health <code>Ready</code>.</p>
+<p><code>Source.Undecodable()</code> counts every delivery the driver could not decode, and
+counts one that comes back again.</p>
+<p>The <code>ACK</code> or <code>NACK</code> here passes the same staleness guard as a caller's
+settlement. A requeue that resets the subscription while a copy is on its way
+has the <code>ACK</code> refused and counted in <code>Source.StaleSettlements()</code>, and the
+message comes back and is copied a second time.</p>
 <h2 id="ack-nack-extend-mapping">Ack / nack / extend mapping<a class="headerlink" href="#ack-nack-extend-mapping" title="Permanent link">&para;</a></h2>
 <p>The specification has four verbs and STOMP has two frames, and <strong>the obvious pairing is a
 silent data defect on both brokers</strong>. The measurement is at the top of this
@@ -5357,9 +5428,11 @@ STOMP subscriber the whole encoded message as the frame's body, marked
 <code>JMS_AMQP_NATIVE: true</code>; it copies the application properties into frame
 headers. The driver reads the body out of the data sections, or an amqp-value
 that holds a binary, a string or a null, as the AMQP 1.0 driver would, and keeps
-the headers. A marked body it cannot carry, an amqp-sequence or an amqp-value of
-another type, is undecodable and goes where any undecodable delivery goes (see
-the consume path above). Up to v1.1.4 the encoded message was the body,
+the headers, except an <a href="#reserved-names"><code>amq-msg-type</code> it would refuse</a>. A
+marked body it cannot carry, an amqp-sequence or an amqp-value of another type,
+is one of the
+<a href="#messages-the-consumer-cannot-decode">messages the consumer cannot decode</a>. Up
+to v1.1.4 the encoded message was the body,
 measured on 6.2.0 as 33 bytes for a publication of the 9 bytes <code>from-amqp</code>, and
 the marker was filtered, so nothing said so. Artemis converts such a message
 itself. <code>Message.ID</code> stays empty on such a delivery, as on any delivery here
@@ -5383,12 +5456,42 @@ after it on that connection lost too. So on Classic an <code>Ack</code>, a
 that carries a message-id, or of any delivery whose <code>message-id</code> Classic cannot
 parse, are refused with <code>ErrUnsupported</code> before any frame, and settle nothing;
 the delivery holds its prefetch slot until a requeue, which writes no <code>ACK</code> or
-<code>NACK</code>, or the end of the connection gives it back. An undecodable one is left
-unacknowledged rather than copied to <code>Config.DeadLetterTopic</code>, which would
-repeat on every redelivery. Such a message can be consumed with the AMQP 1.0
-driver. Published with no <code>Message.ID</code>, it carries Classic's own identifier and
-a STOMP consumer settles it as any other. Measured with the image's default
-<code>native</code> AMQP transformer. Artemis does not parse the id.</p>
+<code>NACK</code>, or the end of the connection gives it back. <strong><code>Prefetch</code> such refusals
+stop the consumer</strong>, whatever <code>DeadLetterTopic</code> says, and <code>Receive</code>, <code>Run</code> and
+Health report it as they do for
+<a href="#messages-the-consumer-cannot-decode">messages the consumer cannot decode</a>.
+With <code>Prefetch</code> 1 that is one refused <code>Ack</code>, so <code>Run</code> can end before the handler
+requeues the delivery, although the requeue would have freed the window. Such a
+message can be consumed with the AMQP 1.0 driver. Published with no
+<code>Message.ID</code>, it carries Classic's own identifier and a STOMP consumer settles
+it as any other. Measured with the image's default <code>native</code> AMQP transformer.
+Artemis does not parse the id.</p>
+<p><strong>One that the driver cannot decode stays in the queue until you remove it.</strong>
+This affects AMQP 1.0 publications that carry a message-id: those of
+<code>drivers/activemq</code> with a <code>Message.ID</code>, and those of any other AMQP client that
+sets one. The driver can neither settle such a message nor remove it.
+<code>DeadLetterTopic</code> does not help: the driver makes no copy there, because the
+original would come back and be copied again each time. Each one holds a place in
+the window for as long as the subscription lasts, so <code>Prefetch</code> of them
+<a href="#messages-the-consumer-cannot-decode">stop the consumer</a>, and the next consumer
+of the queue after it.</p>
+<p>To clear them, close the consumer first. While it is open, Classic gives the
+messages it holds to nobody else, and deleting them makes no room for more. Then
+either:</p>
+<ul>
+<li><strong>Consume the queue over AMQP 1.0.</strong> A consumer made with <code>drivers/activemq</code>
+  hands your handler the messages it can decode, and Classic moves the others to
+  its own dead-letter queue (<code>ActiveMQ.DLQ</code> by default).</li>
+<li><strong>Delete them in Classic's web console.</strong> The console removes the first message
+  in the queue with the message-id you pick, which can be another message where a
+  producer uses an id twice.</li>
+</ul>
+<p>Producers that send no message-id avoid the problem. All of this was measured on
+6.2.0.</p>
+<p>Classic does not move them out of the way by itself. It counts no delivery
+attempts for a STOMP consumer: a message given back 12 times each by an
+<code>UNSUBSCRIBE</code>, a <code>DISCONNECT</code> and a dropped socket came back every time and
+never reached <code>ActiveMQ.DLQ</code>.</p>
 <h3 id="what-a-requeue-costs">What a requeue costs<a class="headerlink" href="#what-a-requeue-costs" title="Permanent link">&para;</a></h3>
 <p><code>FeatureNack</code> is <strong><code>EmulatedDurable</code> at subscription scope</strong>, and every word of
 that is load-bearing. It is <em>emulated</em> because the protocol's own negative
@@ -5526,7 +5629,7 @@ no promise about the order they return in.</p>
 <h2 id="delays">Delays<a class="headerlink" href="#delays" title="Permanent link">&para;</a></h2>
 <p><strong>A scheduled publication works on both brokers, through one header.</strong></p>
 <p>That is simpler than the AMQP 1.0 arm, where the same feature lives in a
-different <strong>section</strong> on each product and each ignores the other's spelling. It
+different <strong>section</strong> on each product and has a spelling of its own there. It
 is also one thing weaker: <strong>STOMP has no absolute form</strong>, so a caller's
 <code>PublishOptions.DeliverAt</code> becomes a <strong>duration the driver resolved</strong> against the
 injected clock, and a <code>DeliverAt</code> already in the past is published <strong>at once</strong>:
@@ -5682,14 +5785,20 @@ of 50984 was refused. Both refusals are "AMQ339011 Error sending message", an
 <code>Unknown</code>, definite and not retryable. Every other publication in flight on that
 connection fails with <code>Unavailable</code> and is ambiguous, because the <code>ERROR</code> frame
 does not name it: measured, 19 small publications beside the refused one, and
-eight of them failed so. <strong>The refusal's error text quotes the whole message</strong>,
-every header value included: Artemis puts the message, with its properties, in
-the <code>ERROR</code> frame, and the driver passes the sentence on, so the error for five
-60000-byte headers was 300399 bytes long and a token or credential in a header
-reaches whatever logs the error. The sizes are the deployment's settings, so the
-driver does not check them before sending; keep a persistent message's headers
-well under the journal's buffer, and keep secrets out of headers you publish to
-Artemis over STOMP.</p>
+eight of them failed so. The sizes are the deployment's settings, so the driver
+does not check them before sending; keep a persistent message's headers well
+under the journal's buffer.</p>
+<p><strong>No error quotes a refused message.</strong> Artemis puts all of it in the <code>ERROR</code>
+frame, the key and every header value included. The driver cuts the frame's text
+where the message starts, and at 1024 octets in any case, so none of it reaches
+the publication's error, the errors of the others in flight, the error of a
+dead-letter copy, Health or a hook. The cut text ends in "...". Up to v1.1.6 the
+error for five 60000-byte headers held all of them in 300399 bytes, so a token in
+a header reached whatever logged the error. None of the pinned Classic's refusals
+was found to quote a message, and the same cut applies to them. One quotes the
+value of a header, an <code>amq-msg-type</code> it cannot read, and up to v1.1.6 the value
+was in the error of every publication in flight on the connection. The driver
+refuses such a header before any I/O (see <a href="#reserved-names">Reserved names</a>).</p>
 <p><strong>The limits, and why none is advertised:</strong></p>
 <table>
 <thead>
@@ -5777,13 +5886,30 @@ carried as one of yours:</p>
 </tbody>
 </table>
 <p><strong>Some JMS headers are held to the values Classic can read.</strong> Classic sets the
-JMS field a SEND frame header is named after, and answers a value it cannot
-parse with an <code>ERROR</code> frame that closes the connection, taking every
-publication in flight on it. So on Classic, <code>JMSPriority</code>, <code>JMSXGroupSeq</code> and
-<code>JMSDeliveryMode</code> carry a whole number Java's <code>Integer.valueOf</code> reads, and
-<code>JMSTimestamp</code> one <code>Long.valueOf</code> reads. Measured on Classic 6.2.0:
-<code>JMSPriority</code> carried <code>0</code>, <code>9</code>, <code>10</code>, <code>-1</code> and <code>+7</code> and closed the connection
-on <code>high</code>, <code>7</code>, <code>7.5</code> and <code>2147483648</code>.</p>
+JMS field a SEND frame header is named after, and closes the connection on a
+value it cannot parse, taking every publication in flight on it. So on Classic,
+<code>JMSPriority</code>, <code>JMSXGroupSeq</code> and <code>JMSDeliveryMode</code> carry a whole number Java's
+<code>Integer.valueOf</code> reads, and <code>JMSTimestamp</code> one <code>Long.valueOf</code> reads. Measured
+on Classic 6.2.0: <code>JMSPriority</code> carried <code>0</code>, <code>9</code>, <code>10</code>, <code>-1</code> and <code>+7</code> and closed
+the connection on <code>high</code>, <code>7</code>, <code>7.5</code> and <code>2147483648</code>.</p>
+<p><code>amq-msg-type</code> carries <code>text</code> or <code>bytes</code> on Classic, in any case. It says which
+JMS message Classic makes of the frame. Classic answers any other value with an
+<code>ERROR</code> frame, <code>Unsupported message type 'map'</code> for <code>map</code>, and go-stomp closes
+the connection on one. Measured, an empty value, <code>text</code>, <code>object</code> and <code>stream</code>
+were refused too.</p>
+<p>On Classic, <code>text</code> goes out only with a body that is valid UTF-8, because
+Classic changes any other. It replaces each part it cannot decode with U+FFFD,
+three bytes, and sends the result with the publication's <code>content-length</code>. Where
+the length has changed, go-stomp cannot read the frame and ends the connection,
+and so does every connection that is given the message after it. Measured on
+Classic 6.2.0 with the body <code>a\xffz</code>, what was behind it came late or not at
+all: in 8 seconds one consumer received 176 of 200 messages at the default
+<code>Prefetch</code>, and none at a <code>Prefetch</code> of 1,000. So by default the driver refuses
+such a message. Leave the header out, or set it to <code>bytes</code>, and the body arrives
+as you published it. The check
+is on the body the driver sends, so text that middleware has compressed or
+encrypted is not text any more. Up to v1.1.6 the message went out. If a queue
+already holds one, an AMQP 1.0 consumer can take it out.</p>
 <p><code>JMSReplyTo</code> carries a destination Classic can read. Classic strips a
 <code>queue://</code>, <code>topic://</code>, <code>temp-queue://</code> or <code>temp-topic://</code> prefix and fails on
 a name that is empty once trimmed, and reads a comma-separated value part by
@@ -5821,14 +5947,19 @@ of these headers goes out as before, and on Artemis, which carries all of them
 as ordinary properties and kept the <code>JMSDeliveryMode: 1</code> message across a
 restart, every value does. For the priority the portable control is
 <code>PublishOptions.Priority</code>.</p>
-<p>A header under a reserved name, with a value Classic cannot read, or a
-non-persistent <code>JMSDeliveryMode</code> on a durable sink, is
-refused <strong>before any I/O</strong> with <code>InvalidArgument</code> under
-<code>MetadataNativeStrict</code>. <code>MetadataPortableEnvelope</code> and <code>MetadataAdaptive</code> carry
-it in the envelope, in the body, where no broker reads it, and it comes back as
-it went out; <code>MetadataLenientDrop</code> drops it and counts it. A delivery's own
-header under a reserved name is left out of the message, in every mode, so a
-forwarder, or the runner's dead-letter copy, does not publish it again.</p>
+<p>These headers are refused <strong>before any I/O</strong> with <code>InvalidArgument</code> under
+<code>MetadataNativeStrict</code>, the default: one under a reserved name, one with a value
+Classic cannot read, <code>amq-msg-type: text</code> on a body that is not UTF-8, and a
+non-persistent <code>JMSDeliveryMode</code> on a durable sink. <code>MetadataPortableEnvelope</code>
+and <code>MetadataAdaptive</code> carry them in the envelope, in the body, where no broker
+reads them, and they come back as they went out; <code>MetadataLenientDrop</code> drops
+them and counts them.</p>
+<p>A delivery's own header under a reserved name is left out of the message, in
+every mode, so a forwarder, or the runner's dead-letter copy, does not publish
+it again. On Classic the same goes for an <code>amq-msg-type</code> that the driver would
+refuse to publish with the delivery's body. An AMQP 1.0 producer can send one,
+as an application property of that name. The message reaches you, and its
+dead-letter topic, without the header and with the body as it was published.</p>
 <p>Every other JMS name is carried as it was before, both ways. <code>JMSType</code>,
 <code>JMSCorrelationID</code> and <code>JMSReplyTo</code> set the JMS type, correlation ID and
 reply-to on both brokers (the <code>type</code> header, <code>Properties.CorrelationID</code> and
@@ -5979,14 +6110,20 @@ also leaves alone any connection the source has dialled since. With
 replacement, and its repair dropped the replacement, so the fetch failed and the
 next one dialled again. A subscription made on a connection the source lets go
 while the <code>SUBSCRIBE</code> is going out is not taken as the live one, so the next
-fetch subscribes again. When a replacement dies while the library is still
+fetch subscribes again. A connection that drops before go-stomp has written the
+<code>SUBSCRIBE</code> loses it without a word from the library, so the source waits for the
+write and the call that subscribed returns a retryable <code>Unavailable</code>. It used to
+wait on that subscription for good: with a proxy dropping the re-dialled
+connection as it was made, 35 of 100 consumers received nothing more, on a client
+whose Health said <code>Ready</code>. When a replacement dies while the library is still
 finishing with the first connection, the source keeps both. The replacement's
 death notice used to wait a second for the first connection on the library's
 reader and then drop it, and the first connection's loop stayed blocked after
 <code>Close</code>. <code>Close</code> now gives every such connection the same second, both for its
 socket to close and for the subscription on it to be handed its last message.
 It used to wait for the socket alone, and in a few runs in a hundred the
-library's reader for that subscription was left blocked for good.</p>
+library's reader for that subscription was left blocked for good. A <code>Close</code> that
+meets a <code>SUBSCRIBE</code> the library has lost waits up to that second as well.</p>
 <p>A source also drops a connection that still works, when an <code>UNSUBSCRIBE</code> goes
 unanswered or the context of the call waiting for it ends first: on a requeue,
 when it retires its subscription after the client's connection has moved, and
@@ -6274,12 +6411,18 @@ subscription is a fully qualified queue name, which is the only form this
 driver's durable shared subscription takes, so Config.Validate refuses a
 selector here and there is nothing to exercise"</em> — and a skip is never a pass,
 so the claim stays unverified rather than being taken on trust.</p>
-<h3 id="a-subscription-cannot-be-confirmed-because-of-a-defect-in-go-stomp-v315">A subscription cannot be confirmed, because of a defect in go-stomp v3.1.5<a class="headerlink" href="#a-subscription-cannot-be-confirmed-because-of-a-defect-in-go-stomp-v315" title="Permanent link">&para;</a></h3>
-<p>A <code>receipt</code> header on a <code>SUBSCRIBE</code> frame cannot be used at all: the library
-registers the subscription's own frame channel under the receipt identifier, the
-<code>RECEIPT</code> closes that channel, and the library then <strong>panics</strong> with "send on
-closed channel" from inside its own <code>processLoop</code>. Observed against Artemis.</p>
-<p>So a subscription cannot be confirmed synchronously, and a destination that does
+<h3 id="a-subscription-is-not-confirmed-by-the-broker">A subscription is not confirmed by the broker<a class="headerlink" href="#a-subscription-is-not-confirmed-by-the-broker" title="Permanent link">&para;</a></h3>
+<p>The driver sends its <code>SUBSCRIBE</code> without a <code>receipt</code>. go-stomp's wait for one
+takes no context, so a fetch could not end it at its own deadline, and every
+requeue would pay the round trip, because a requeue is a new <code>SUBSCRIBE</code>. (With
+go-stomp v3.1.5 there was no choice: a receipted <code>SUBSCRIBE</code> made it panic.)</p>
+<p>What opening a consumer does wait for is go-stomp writing the frame. The library
+drops a <code>SUBSCRIBE</code> that reaches it while its connection is ending and tells
+nobody, and a consumer whose connection dropped as it was made used to
+receive nothing from then on, with no error and Health still <code>Ready</code>. The open,
+or the fetch that re-subscribed, now returns a retryable <code>Unavailable</code>, and the
+next one subscribes on a new connection.</p>
+<p>The broker's own answer comes later, so a destination that does
 not exist surfaces on the <strong>first <code>Fetch</code></strong>: the broker sends an <code>ERROR</code> frame,
 the pump reads it, and the fetch reports <code>mq.CodeNotFound</code> <strong>carrying the
 broker's own sentence</strong>. On Artemis with auto-creation disabled that sentence is
@@ -6326,9 +6469,7 @@ arm beyond "virtual topics, <code>client-individual</code> ack, selectors via ty
 Both delay claims were verified against containers, and this arm's answer is
 simpler than the AMQP 1.0 arm's:</p>
 <p>Every "measured" fact on this page was measured against one of the two pinned
-images. One thing on it is <strong>not</strong> measured and is called out so nobody reads it
-as container evidence: <strong>the go-stomp defect's blast radius</strong> beyond the panic
-itself, which was observed once against Artemis and not characterised further.</p>
+images.</p>
 <h3 id="smaller-ones">Smaller ones<a class="headerlink" href="#smaller-ones" title="Permanent link">&para;</a></h3>
 <ul>
 <li><strong><code>FeatureRequestReply</code> is not claimed.</strong> The <code>reply-to</code> header is native and a
@@ -6362,6 +6503,12 @@ itself, which was observed once against Artemis and not characterised further.</
   and the partition was dropped without a word.</li>
 <li><strong><code>Backend.Native()</code> is the <code>*gostomp.Conn</code></strong>, which is the escape hatch. A
   caller that reaches for it owns what it does with it.</li>
+<li><strong>go-stomp logs nothing on a connection this driver dials.</strong> Its default is
+  Go's <code>log</code> package, where it wrote the whole text of an <code>ERROR</code> frame that
+  ended a subscription, up to v1.1.6. A connection you pass to <code>OpenWithClient</code>
+  keeps the logger you built it with. If you subscribe on it yourself, give it a
+  <code>ConnOpt.Logger</code> that drops that text, which can quote a message this driver
+  published.</li>
 <li><strong>Two scenarios must not share a topic on Artemis</strong>, because the derived queue
   name is <code>&lt;topic&gt;.&lt;subscription&gt;</code> and an Artemis queue name is unique across the
   whole broker. The harness's topic names carry a nonce for that reason.</li>

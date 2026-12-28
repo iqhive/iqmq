@@ -4285,6 +4285,12 @@ call is not enough:</p>
 <li><strong>A seek is read to the end.</strong> <code>SeekByTime</code> and <code>SeekBySequence</code> go on
   receiving after the first delivery, so a replay of the history before the
   position fails even on a broker that hands messages out in any order.</li>
+<li><strong>A start time moves only a new subscription.</strong> <code>SeekByTime</code> opens a
+  subscription that its <code>Need</code> does not name, because one the harness has
+  already created has a position. <code>start/reopen-keeps-position</code> opens a
+  subscription that has a backlog twice more, first at a time after part of the
+  backlog and then at a time before everything it has acknowledged. It wants
+  every unread message and no acknowledged one.</li>
 <li><strong>Admin is read back.</strong> The topic <code>EnsureTopic</code> created has to be listed, a
   purge has to empty the subscription, and a deleted topic has to leave the
   listing. An operation that answers <code>ErrUnsupported</code> is not checked.</li>

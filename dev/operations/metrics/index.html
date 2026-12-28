@@ -4193,6 +4193,11 @@ the hook wins and the snapshot is not read, because a quantity with two
 sources is a quantity that double-counts.</p>
 <p><code>iqmq_settle_failures_total</code> has no <code>kind="extend"</code> series: an extension is
 not a settlement, and its outcome is <code>iqmq_lease_extensions_total</code>.</p>
+<p>That counter rises without <code>mq.WithLeaseExtension</code> too, because a run <a href="../../concepts/acks-and-leases/#the-wait-for-a-worker-counts-too">keeps the
+leases of messages that wait for a
+worker</a>. A steady
+rate means that your handlers need more than about half a lease for the messages
+one run holds: raise the concurrency, or lower the <code>Prefetch</code>.</p>
 <p><code>iqmq_handler_duration_seconds</code> observes handler calls. Through
 <code>middleware.Metrics</code>, a delivery that a middleware postponed (<code>mq.Postpone</code>,
 as a rate limit or an open circuit does) never reached the handler and adds

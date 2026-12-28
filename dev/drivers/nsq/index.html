@@ -4799,7 +4799,9 @@ fails to open with a definite <code>CodeInvalidConfig</code>. Such a configurati
 fail at <code>Open</code>. It has no nsqd to probe, so its <code>Ping</code> asks the next lookupd for
 <code>GET /ping</code>, over the admin transport (so <code>Config.TLS</code> reaches an <code>https://</code>
 entry) and without <code>AuthSecret</code>, which goes to nsqd alone; a lookupd that does
-not answer it fails <code>Ping</code> with <code>CodeUnavailable</code> and makes health <code>Degraded</code>.</p>
+not answer it fails <code>Ping</code> with <code>CodeUnavailable</code> and makes health <code>Degraded</code>.
+A <code>Ping</code> that passes says nothing about the nsqds, and does not hide a consumer
+that has none (see <em>Reconnect</em>).</p>
 <h2 id="ack-nack-extend-mapping">Ack / nack / extend mapping<a class="headerlink" href="#ack-nack-extend-mapping" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -4880,8 +4882,11 @@ settlement check demands, and it is how early the delivery is given back. A
 caller that opts into <code>mq.WithLeaseExtension(lead)</code> must choose a <code>lead</code>
 LONGER than <code>LeaseGuard</code>, or the driver requeues the delivery before the core
 gets round to extending it and a long handler never keeps its lease at all.
-The default lead is zero — extension is opt-in — so the default configuration
-has nothing to trip over.</p>
+Without the option a run extends as well, the leases of the messages that wait
+for a worker and, under <code>mq.OrderingStrict</code> or <code>mq.OrderingStopOnFailure</code>, of
+everything it holds. It does so at least a quarter of the lease ahead, so
+<code>LeaseGuard</code> has to be shorter than a quarter of <code>AckDeadline</code>. The defaults, two
+seconds and a minute, are.</p>
 <p>The guard also bounds the deadline. A consumer's own <code>AckDeadline</code> has to be
 longer than <code>LeaseGuard</code>, as the backend's does: at or below it, every delivery
 is inside its guard the moment it arrives, so <code>Fetch</code> drops it and the sweeper
@@ -5146,10 +5151,12 @@ consumers on the default 10s took 200s. <code>Backend.Close</code> now begins ev
 before it waits for any. The backend implements <code>mq.ClosingBackend</code>.
 <code>Client.Close</code> calls <code>Backend.BeginClose</code> before it closes any consumer or
 publisher. <code>Client.Shutdown</code> calls it once every handle's own shutdown has
-returned and the publishers have shut down, right before <code>Backend.Close</code>;
-behind a consumer still draining under a longer bound another caller gave
-it, the publishers stay open until that drain has ended, is stuck or has been
-cut short by a <code>Close</code>, and <code>BeginClose</code> comes only then. <code>BeginClose</code> sets
+returned and the publishers have shut down. A shutdown can return at its bound
+with the driver still closing that handle's source or sink; <code>Backend.Close</code>
+then follows once those closes have ended. Behind a consumer still draining
+under a longer bound another caller gave it, the publishers stay open until
+that drain has ended, is stuck or has been cut short by a <code>Close</code>, and
+<code>BeginClose</code> comes only then. <code>BeginClose</code> sets
 one deadline, <code>APITimeout</code> from then, that each consumer's close waits
 against, and sets every consumer's in-flight limit to zero, so nsqd sends
 nothing more. It stops no consumer, so what a consumer's handlers hold can
@@ -5159,10 +5166,39 @@ that has stopped answering or opened while the client closes, does not wait
 for its stop: what it held is given back by then, and go-nsq finishes the
 stop on its own. <code>Client.Shutdown</code> drains its consumers side by side, so its
 close time was never affected.</p>
-<p>The consequence is stated rather than hidden: <strong>go-nsq offers no reconnection
-callback</strong>, so the specification's <code>OnReconnect</code> has only one source on this driver — a
-<code>Ping</code> that succeeds after a failure. It is coarse, and a caller that never
-calls <code>Ping</code> never sees one.</p>
+<p><strong>A consumer with no nsqd makes health <code>Degraded</code>.</strong> go-nsq tells nobody when a
+consumer loses a connection or gets one, so the driver counts each consumer's
+connections once a second, which costs no request. A consumer that has had none
+for two <code>Config.LookupdPollInterval</code>s and a <code>Config.DialTimeout</code>, 15s by
+default, since it opened or since it last had one, makes health <code>Degraded</code>, with
+a <code>CodeUnavailable</code> that names its topic and channel. An nsqd that restarts in
+less is not reported. Health is <code>Ready</code> again once that consumer has an nsqd, or
+has closed, and nothing else is failing: a <code>Ping</code> that passes does not clear it.
+Health used to stay <code>Ready</code> however long the consumer received nothing.</p>
+<ul>
+<li><strong>One nsqd out of several is not reported.</strong> While a consumer is connected to
+  any nsqd, health stays <code>Ready</code>, even when another one is down or refuses its
+  subscription. That nsqd's messages wait in its channel until the consumer
+  connects, so watch the depth of the channel on every nsqd.</li>
+<li><code>Ping</code> asks the nsqds in <code>Config.Addrs</code> in turn. With one of two down, every
+  other <code>Ping</code> fails, so health goes back and forth between <code>Degraded</code> and
+  <code>Ready</code>, and <code>OnReconnect</code> fires each time a <code>Ping</code> passes again.</li>
+<li>A consumer of a topic that no nsqd has yet is <code>Degraded</code> until one does. If a
+  readiness probe reads <code>Health</code>, create the topic before you deploy the
+  consumer.</li>
+<li>go-nsq counts a dropped connection until each delivery it carried has been
+  settled or has outlived its lease, so an outage can take up to an
+  <code>AckDeadline</code> longer to show. A connection to an nsqd that has stopped
+  answering counts until <code>Config.ReadTimeout</code> closes it.</li>
+</ul>
+<p><code>Config.Hooks.OnReconnect</code> fires when what had made health <code>Degraded</code> works
+again: a consumer has an nsqd, or a <code>Ping</code> passes after a <code>Ping</code> or a
+publication failed. go-nsq offers no callback for its producers either, so
+without a <code>Ping</code> the driver does not see the publishing half come back, and a
+failed publication leaves health <code>Degraded</code>. A consumer's call runs on a
+goroutine that its <code>Close</code> waits for, so the hook must not block and must not
+close the consumer or its client. <code>Backend.Reconnects()</code> counts the calls, and
+<code>Backend.DegradedTransitions()</code> how often health has left <code>Ready</code>.</p>
 <p><strong><code>Ping</code> cannot see an nsqd that has stopped answering.</strong> It writes a <code>NOP</code> to
 the next nsqd, connecting first if it has to, and nsqd never answers a <code>NOP</code>,
 so a <code>Ping</code> proves the connection can be made and written to. Against an nsqd
@@ -5171,9 +5207,7 @@ passes and health stays <code>Ready</code> until <code>Config.ReadTimeout</code>
 closes the connection, while each publication waits out its context and fails
 as ambiguous. A producer connection has no command nsqd answers without a side
 effect, and nsqd's HTTP <code>/ping</code> is on a port a deployment need not expose, so
-the driver does not probe it. <code>Backend.Health()</code> is what
-carries the state, and <code>Backend.Reconnects()</code> and
-<code>Backend.DegradedTransitions()</code> are the numbers.</p>
+the driver does not probe it.</p>
 <p>A lost connection does <strong>not</strong> make nsqd requeue what that connection was
 holding. Each message stays in flight until its own timeout, <code>AckDeadline</code>
 after nsqd sent it, and only then goes back to the channel, so another
@@ -5356,8 +5390,9 @@ on the wire.</p>
    lead.</strong> It is how early the driver gives a delivery back as well as how
    much slack a settlement demands, so a <code>mq.WithLeaseExtension(lead)</code> with
    <code>lead</code> below it means the driver requeues the delivery first and the
-   extension never happens. Extension is opt-in and the default lead is zero,
-   so a default configuration has nothing to trip over.</li>
+   extension never happens. A run without the option extends the leases of what
+   waits for a worker at least a quarter of the lease ahead, which has to be
+   longer than the guard.</li>
 <li><strong>The conformance run lowers the fidelity figure from 100,000 to
    10,000.</strong> Every publication here is a <code>PUB</code> answered by nsqd, and the
    scenario publishes them one at a time; the specification asks a driver that lowers the
@@ -5373,16 +5408,18 @@ on the wire.</p>
    connections are another matter, as for a refused subscription (below): one
    to an nsqd found through <code>Config.LookupdAddrs</code>, and a reconnection to an
    nsqd that has stopped offering TLS, fail the same way but are retried every
-   <code>Config.LookupdPollInterval</code> and reported to nobody, so the source receives
-   nothing from that nsqd and <code>Health()</code> stays ready.</li>
+   <code>Config.LookupdPollInterval</code>. The source receives nothing from that nsqd,
+   and <code>Health()</code> says so only when it has no other (see <em>Reconnect</em>).</li>
 <li><strong>A subscription refused after <code>OpenSource</code>, or by an nsqd nsqlookupd
-   found, is not reported.</strong> When an nsqd in <code>Config.Addrs</code> refuses <code>SUB</code>,
-   <code>OpenSource</code> fails with its refusal (<code>E_UNAUTHORIZED</code> reads as
-   <code>CodeUnauthorized</code>). go-nsq's own connections are another matter: one to an
-   nsqd found through <code>Config.LookupdAddrs</code>, and a reconnection after nsqd's
-   auth server has stopped letting this identity subscribe, are retried every
-   <code>Config.LookupdPollInterval</code> and reported to nobody, so the source receives
-   nothing from that nsqd and <code>Health()</code> stays ready.</li>
+   found, is not reported while the source has another nsqd.</strong> When an nsqd in
+   <code>Config.Addrs</code> refuses <code>SUB</code>, <code>OpenSource</code> fails with its refusal
+   (<code>E_UNAUTHORIZED</code> reads as <code>CodeUnauthorized</code>). go-nsq's own connections are
+   another matter: one to an nsqd found through <code>Config.LookupdAddrs</code>, and a
+   reconnection after nsqd's auth server has stopped letting this identity
+   subscribe, are retried every <code>Config.LookupdPollInterval</code>. The source
+   receives nothing from that nsqd. <code>Health()</code> is degraded once it has no other
+   (see <em>Reconnect</em>), and says that the consumer has no nsqd, not that one
+   refused it.</li>
 </ol>
 <h2 id="maturity-tier">Maturity &amp; tier<a class="headerlink" href="#maturity-tier" title="Permanent link">&para;</a></h2>
 <p>See the pinned client version and the module tests when evaluating this driver.</p>

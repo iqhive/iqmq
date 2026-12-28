@@ -4159,7 +4159,33 @@ for a non-partitioned topic and 404 for one that does not exist, as 4.2.4
 answers. Any other failure of the first is the answer, retryable or not as its
 status says. It used to fall through on any failure, and the non-partitioned
 endpoint answers a partitioned topic with 409, so a 503 a retry would have
-cured came back as a <code>CodeConflict</code> no retry cures.</p>
+cured came back as a <code>CodeConflict</code> no retry cures. <code>EnsureSubscription</code> creates
+the subscription at the end of the topic, so its first consumer is given what is
+published from then on, and leaves one that exists where it is. To do that it
+first asks which partitions have a cursor of that name in the metadata store
+(<code>internal-info</code>), and it sends a create request only for those that have none.
+A broker that runs with <code>lazyCursorRecovery=true</code> answers a create request for a
+cursor it has not loaded yet by moving the cursor to the end of the topic, past
+every unread message. When the question fails, <code>EnsureSubscription</code> returns its
+error and creates nothing. The consume permission is enough for both.</p>
+<p><code>Purge</code> and <code>DeleteSubscription</code> ask the same question when the broker answers
+that there is no such subscription, which a broker that runs with
+<code>lazyCursorRecovery=true</code> says of every one it has not loaded yet. Before v1.2.0
+both returned nil there and did nothing. Where a partition has a cursor, the
+driver now sends a create request, which loads the subscription at the end of
+the topic, and then the purge or the delete. A nil error means that it is done,
+or that no partition has the subscription. Two rare cases are the broker's own:
+Pulsar 4.2.4 can confirm a purge while it unloads the topic and then lose it,
+and with <code>lazyCursorRecovery=true</code> a purge can meet the question of a <code>StartAt</code>
+open that has no <code>Config.AdminURL</code>. The old messages then still arrive, so purge
+again.</p>
+<p>Either call can fail when the broker unloads the topic meanwhile, or when
+another client purges or deletes the same subscription at that moment. Try it
+again then, because a <code>DeleteSubscription</code> that failed can have discarded the
+unread messages and left the subscription. Give the second try a deadline. A
+delete that its context cut off can still be running on the broker, and Pulsar
+4.2.4 can leave another one that meets it without an answer, until
+<code>Config.OperationTimeout</code> ends the call.</p>
 <p>Under <code>Config.TopicPrefix</code>, <code>ListTopics</code> yields this deployment's topics alone,
 with the prefix stripped: a name whose last segment does not start with the
 prefix, or is the prefix itself, is another deployment's and is left out, as
@@ -4176,6 +4202,101 @@ builds the retry and dead-letter topic names out of it
 <code>orders.eu</code> is a name. A pattern is qualified with the
 configured namespace before it reaches the client, because Pulsar matches the
 pattern against the whole topic name.</p>
+<h3 id="subscriptions-that-start-at-a-time">Subscriptions that start at a time<a class="headerlink" href="#subscriptions-that-start-at-a-time" title="Permanent link">&para;</a></h3>
+<p><code>StartAt</code> says where a new subscription begins. One that exists keeps its
+position, whatever time the open names, so a service can leave <code>StartAt</code> in its
+configuration when it restarts or adds a replica.</p>
+<p>Pulsar reaches a time with a seek, which moves the subscription for every
+consumer on it, and a client is not told whether its subscribe made the
+subscription. So the driver asks first, and seeks only a subscription that the
+same open has made:</p>
+<ol>
+<li>With <code>Config.AdminURL</code> it asks the administrative API whether the topic has
+   the subscription, and opens one that exists as it is.</li>
+<li>If there is none, or no <code>Config.AdminURL</code>, it takes a claim, which one open
+   at a time can hold, and asks under it. The claim is a non-durable Exclusive
+   subscription named <code>&lt;subscription&gt;-iqmq-start</code> on the topic's first
+   partition. The broker drops it with its consumer, so an open that dies
+   leaves no claim behind. Without <code>Config.AdminURL</code> the broker answers the
+   question, by refusing a non-durable subscription whose name a durable one
+   holds and accepting one whose name is free.</li>
+<li>If there is still none, it makes the subscription at the beginning of the
+   topic, checks that the question is now answered with a yes, seeks every
+   partition to the time and gives up the claim.</li>
+</ol>
+<p>An open that gets no answer fails and moves nothing, so with <code>Config.AdminURL</code>
+set, <code>StartAt</code> needs the administrative API to be up and to let the client's
+role read the topic's subscriptions, for which the consume permission is
+enough. If the answer is still no once the subscription is made, the open fails
+with <code>ErrUnsupported</code>: <code>Config.AdminURL</code> names another cluster, or, without one,
+the broker does not refuse the second name.</p>
+<p>The <code>StartAt</code> opens of one subscription take turns at the claim. With
+<code>Config.AdminURL</code> those are only the opens that arrive before the subscription
+exists, so set it for a large fleet, or for a broker that is far away. An open
+that finds the subscription holds the claim for a moment: about 10 ms with 100
+partitions beside the broker, and 0.11 s at a round trip of 20 ms. The open that
+makes the subscription holds it until every partition is made and moved to the
+time: 5 to 18 ms for each beside the broker, and 30 to 46 ms at that round trip.
+An open whose turn does not come within <code>Config.OperationTimeout</code> fails with a
+retryable <code>CodeUnavailable</code> that names the claim.</p>
+<p>A first open can deliver more than you asked for in three cases. None of them
+loses a message.</p>
+<ul>
+<li><strong>The process dies between making the subscription and seeking it, or the
+  seek fails.</strong> The subscription stays at the beginning of the topic, and the
+  next open reads everything the topic retains. The same can happen when the
+  backend closes meanwhile and the open outlasts the wait of <code>Close</code>.</li>
+<li><strong>The open fails once some partitions have the subscription</strong>, for example
+  because the broker refused another one. The next open finds the subscription
+  and reads everything the topic retains.</li>
+<li><strong>Several consumers open the new subscription together.</strong> One of them sets
+  the position, from its own <code>StartAt</code>. Another can join before the seek and be
+  given messages from before the time, and what was handed out before the seek
+  can arrive again after it.</li>
+</ul>
+<p><strong>Set <code>Config.AdminURL</code> when anything but this driver's <code>StartAt</code> can make the
+same subscription.</strong> Without it each question holds the subscription's name for
+a few milliseconds. A first subscribe of another kind that arrives in that
+moment, from another client or from an open with no start time, can then meet
+one of three things:</p>
+<ul>
+<li>The broker refuses it with <code>NotAllowedError</code>. This driver waits and tries
+  again, for <code>Config.OperationTimeout</code> at most, while another client gets the
+  refusal.</li>
+<li>The broker puts it on the question's own subscription, as 4.2.4 did with 5 of
+  5,000 first subscribes made to provoke it. This driver notices and subscribes
+  again. Another client does not. None of the five was given a message, and what
+  was published meanwhile was lost to them, because the position goes away with
+  the subscription's last consumer. For as long as such a client stays connected
+  the broker refuses the name to every other open, which fails with
+  <code>NotAllowedError</code> after <code>Config.OperationTimeout</code>.</li>
+<li>The broker deletes the cursor that the subscribe made a moment before,
+  because it deletes a cursor of that name when the question closes (another 5
+  of the 5,000, and 3 of 400 on a busy broker). The subscription then gives
+  nobody a message until the broker unloads the topic, while every consumer of
+  it is open and healthy. What was published meanwhile usually arrives after
+  the unload, and it can be lost.</li>
+</ul>
+<p>With <code>Config.AdminURL</code> nothing holds the name.</p>
+<p>A new subscription needs the Exclusive type allowed on the topic, room for two
+subscriptions there, the claim's and its own (<code>maxSubscriptionsPerTopic</code>), and
+room for two consumers (<code>maxConsumers</code>), or for three without
+<code>Config.AdminURL</code>. A broker that checks permissions has to let the client's role
+use the claim's name. Where a policy or a permission leaves less, an existing
+subscription still opens, and a new one fails with <code>ErrUnsupported</code> and the
+broker's reason. Create it ahead of time there, with <code>EnsureSubscription</code> or
+<code>pulsar-admin topics create-subscription</code>. A subscription made ahead of time has
+a position already, so <code>StartAt</code> leaves it there.</p>
+<p>Set <code>Config.AdminURL</code> for a broker that runs with <code>lazyCursorRecovery=true</code>,
+which is not the default. Each time such a broker loads a topic, it knows a
+subscription only once a consumer has asked for it. The list of subscriptions
+that the administrative API gives is without it until then, so the driver looks
+a name that is not listed up in the cursors that the metadata store has for each
+partition (<code>internal-info</code>). It does that before it takes the claim as well, so
+a fleet that restarts right after a topic load does not take turns (40 at once
+took 0.2 s beside the broker, and 0.3 s at a round trip of 20 ms). Without
+<code>Config.AdminURL</code> the broker can answer before it has loaded the cursor of every
+partition, and a <code>StartAt</code> open then moves a subscription that exists.</p>
 <h2 id="publish-path-confirmation-boundary">Publish path &amp; confirmation boundary<a class="headerlink" href="#publish-path-confirmation-boundary" title="Permanent link">&para;</a></h2>
 <p>One producer per topic, <strong>cached</strong> on the backend and reference-counted, so two
 publishers on one topic share it and the last one to close closes it.</p>
@@ -4185,18 +4306,40 @@ context, and on a broker that accepted the connection and answers nothing they
 wait several <code>OperationTimeout</code>s, so the driver runs each on a goroutine of its
 own and waits for it no longer than your context. An open that gives up returns
 the context's error, which is definite: nothing was published or acknowledged.
-The producer or consumer that arrives later is closed, not leaked, and a late
-subscription whose open gave up makes no start-time seek, which would move the
-subscription's cursor for every consumer on it. A subscription the late
-creation made on the broker stays there, as any subscription does when its
-consumer closes. Both opens used to outlive your deadline by those timeouts.</p>
-<p><strong><code>Close</code> waits for a creation an open gave up on</strong>, because the client must
-not be closed under it and closing the client does not end it: pulsar-client-go
-returns from <code>CreateProducer</code> and <code>Subscribe</code> on its own schedule even then. On
-a broker that answers nothing that is up to about the client's
-<code>OperationTimeout</code> plus 30 s, so a <code>Close</code> right after such an open is not
-prompt (measured on Pulsar 4.2.4, paused: 29 s with <code>OperationTimeout</code> 5 s).
-A replacement producer under way is waited for the same way.</p>
+The producer or consumer that arrives later is closed, not leaked. A
+subscription the late creation made on the broker stays there, as any
+subscription does when its consumer closes, and one that starts at a time is
+still moved there first, because no later open would do it. Only a backend that
+closes meanwhile can prevent that. When the rest of the open outlasts the wait
+described below, the driver closes the client under it, and the subscription can
+stay at the beginning of the topic. The next open then reads everything the
+topic retains, and nothing is lost. Both opens used to outlive your deadline by
+those timeouts.</p>
+<p><strong><code>Close</code> waits for a creation an open gave up on</strong>, for
+<code>Config.OperationTimeout</code> at most. pulsar-client-go returns from
+<code>CreateProducer</code> and <code>Subscribe</code> on its own schedule, whether or not its client
+has been closed. On a broker that answers nothing that is up to about
+<code>OperationTimeout</code> plus 30 s (measured on Pulsar 4.2.4, paused: 29 s with
+<code>OperationTimeout</code> 5 s), and v0.21 has a <code>Subscribe</code> that never returns (see
+<a href="#known-gotchas">Known gotchas</a>). <code>Close</code> leaves a call that outlasts the wait
+behind, with its goroutines. Whatever the call still creates is closed, and it
+cannot connect to the broker any more. On a client you made yourself
+(<code>OpenWithClient</code>), one idle connection can stay open after the driver has
+closed the client. <code>Close</code> used to wait without a bound, so after such a
+<code>Subscribe</code> it never returned. An open that has no deadline ends with
+<code>ErrClosed</code> as soon as the backend closes. A replacement producer under way is
+waited for until it has ended.</p>
+<p><strong>A client the driver only borrowed (<code>ClientBorrowed</code>) is yours to close.</strong> The
+consumers of an open that <code>Close</code> left behind stay on the broker until you do,
+and can keep the subscription, or the messages of some partitions, from every
+other consumer. <code>Close</code> therefore returns an error for each such open, a
+<code>CodeDeadlineExceeded</code> that names its topic and subscription and tells you to
+close the client.</p>
+<p><code>Close</code> can take longer than that one wait on a broker that answers nothing. It
+asks the broker to close each consumer and then each producer, one partition of
+it after the other, and every request waits for up to <code>OperationTimeout</code>. So
+with three consumers open <code>Close</code> takes three times that, and an open with
+<code>StartAt</code> that is under way can add one more, for the claim it holds.</p>
 <p>The client closes a producer for good when the broker refuses its reconnection
 with <code>TopicNotFound</code>, <code>TopicTerminated</code> or <code>ProducerFenced</code>, and every later
 send on it fails with <code>ProducerClosed</code>. The first publication that fails with
@@ -4475,6 +4618,12 @@ delivery towards <code>MaxAttempts</code> and not only the hops. The sum saturat
 pulsar-client-go's own system properties are stripped on decode, so a message
 that came back through the retry topic carries the headers its publisher set and
 no others.</p>
+<p><strong>On an Exclusive or Failover subscription every delivery is attempt 1.</strong> Pulsar
+counts redeliveries on Shared and Key_Shared subscriptions only. So under
+<code>OrderingRelaxed</code>, which a runner uses unless you ask for an order, a message
+that goes back to the broker never reaches a <code>WithMaxAttempts</code> above 1 there,
+and is never dead-lettered for it. Use <code>OrderingStrict</code>, which counts in the
+process, or a Shared or Key_Shared subscription.</p>
 <p><strong>A dead-letter copy starts again at attempt 1</strong>, as it does on the memory and
 Redis drivers: its count is the broker's count on the dead-letter topic and
 nothing else. pulsar-client-go's dead-letter router republishes the properties
@@ -4775,11 +4924,12 @@ lease ran out.</p>
 acknowledges the original <strong>only once that publication succeeded</strong>, so the specification's
 "a failed dead-letter publish never acknowledges" is the library's own rule
 here.</p>
-<p>It fires on its own once a message has had <code>MaxAttempts</code> deliveries — that path
-happens inside the client and never reaches this driver — and an explicit
-<code>Reject</code> reaches the same router at once, by pushing the message's reconsume
-count past <code>MaxAttempts</code>. <code>Backend.DeadLettered()</code> counts
-only the explicit ones, because the other path is below this driver's view.</p>
+<p>It fires on its own once a message has had <code>MaxAttempts</code> deliveries on a Shared
+or Key_Shared subscription (that path happens inside the client and never
+reaches this driver), and an explicit <code>Reject</code> reaches the same router at once,
+by pushing the message's reconsume count past <code>MaxAttempts</code>.
+<code>Backend.DeadLettered()</code> counts only the explicit ones, because the other path
+is below this driver's view.</p>
 <p>Whichever route moved it, the copy's first delivery on the dead-letter topic is
 attempt 1 (see the attempt count above). The source's count is still on the
 copy, in the <code>RECONSUMETIMES</code> property of the <code>pulsar.Message</code> that
@@ -4931,7 +5081,7 @@ forbids. The lookup takes no context in pulsar-client-go, so it runs on a
 goroutine of the backend's and <code>Ping</code> waits for it no longer than its context:
 on a broker that answers nothing it returns <code>DeadlineExceeded</code> at its deadline,
 where it used to wait <code>Config.OperationTimeout</code>, and the backend's <code>Close</code> waits
-for the lookup to end.</p>
+for the lookup to end, for <code>Config.OperationTimeout</code> at most.</p>
 <p>Since the client offers no reconnection callback, a successful <code>Ping</code> is the
 only reconnection the driver can see, and it counts one (<code>Reconnects</code>,
 <code>Config.Hooks.OnReconnect</code>) only after the broker failed a <code>Ping</code> or a
@@ -4940,7 +5090,7 @@ whose caller cancelled it, leaves health alone, and a successful <code>Ping</cod
 some other degradation, such as an undecodable delivery, restores health
 without counting a reconnection.</p>
 <h2 id="at-least-once-window">At-least-once window<a class="headerlink" href="#at-least-once-window" title="Permanent link">&para;</a></h2>
-<p>Four windows, and each of them is a duplicate rather than a loss.</p>
+<p>Five windows, and each of them is a duplicate rather than a loss.</p>
 <ol>
 <li><strong>Between a delivery and its acknowledgement.</strong> A consumer that disconnects
    makes every unacknowledged message of its subscription available again at
@@ -4961,6 +5111,10 @@ without counting a reconnection.</p>
    deadline the driver acts on. <code>Config.DisableAckTimeout</code> removes it and gives Pulsar's
    own behaviour — an unsettled delivery that never comes back while the
    consumer holds its connection.</li>
+<li><strong>Making a subscription that starts at a time.</strong> Consumers that open it
+   together can be given messages from before the time, or the same one twice,
+   and a crash during the first open leaves it at the beginning of the topic
+   (<a href="#subscriptions-that-start-at-a-time">above</a>).</li>
 </ol>
 <h2 id="config-dsn">Config &amp; DSN<a class="headerlink" href="#config-dsn" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code>pulsar://broker:6650/tenant/namespace/prefix?admin=http://broker:8080&amp;subscriptiontype=keyshared
@@ -5022,11 +5176,36 @@ never asked for it; a library does not own its host's log stream.</p>
   may be deleted at once. A deployment that wants to replay a topic sets a
   retention policy; <code>Backend.SetNamespaceRetention</code> is the typed extension that
   does it, and the conformance harness calls it.</li>
-<li><strong><code>StartAt</code> is a seek, and a seek moves an existing subscription's cursor.</strong>
-  The specification describes a start position as where a subscription with <em>no</em> committed
-  position begins, and this driver cannot tell the two apart without the
-  administrative API — so a <code>StartAt</code> on a subscription that already has a
-  position rewinds it.</li>
+<li><strong><code>StartAt</code> without <code>Config.AdminURL</code> asks its question through the broker.</strong>
+  While it does, the broker refuses other clients the new subscription's name,
+  and one that makes the subscription in the same moment can be left with a
+  subscription that delivers nothing. With a <code>Config.Logger</code> set,
+  pulsar-client-go logs each refused question as an error. See
+  <a href="#subscriptions-that-start-at-a-time">Subscriptions that start at a time</a>.
+  Before v1.2.0 <code>StartAt</code> moved an existing subscription at every open, which
+  discarded its unread messages or delivered old ones again.</li>
+<li><strong>Before v1.2.0 <code>EnsureSubscription</code> created a subscription at the beginning of
+  the topic</strong>, on every partition, so its first consumer was given everything the
+  topic still held. If you want that, leave <code>EnsureSubscription</code> out and let the
+  first consumer create the subscription with <code>StartEarliest</code>, or create it with
+  <code>pulsar-admin topics create-subscription --messageId earliest</code>.</li>
+<li><strong>pulsar-client-go v0.21 has a <code>Subscribe</code> that never returns.</strong> It opens the
+  partitions of a topic together. When the broker refuses one of them while
+  another is being unloaded, as it is when it moves to another broker, the call
+  closes the consumers it has made and waits for ever for the one that is moving.
+  A <code>DeleteSubscription</code> during the open can cause it too, because the broker
+  disconnects the consumers it finds and refuses those that arrive meanwhile.
+  Give every open a deadline. The call's consumers on the remaining partitions
+  stay on the broker until the client closes. They keep an Exclusive subscription
+  taken, and on a Failover or Key_Shared one they hold those partitions' messages
+  back from every healthy consumer. An open that was making the subscription for
+  <code>StartAt</code> keeps its claim as well, and without <code>Config.AdminURL</code> every other
+  <code>StartAt</code> open of it fails meanwhile. So when an open of a partitioned topic has
+  run out of time, close the client and open a new one. If you lent the driver
+  your own Pulsar client, close that one too: the backend's <code>Close</code> leaves it
+  open, and returns an error that names the open it left behind there. The
+  messages then go to the healthy consumers, on Key_Shared with the next message
+  published to the partition.</li>
 <li><strong>pulsar-client-go leaks one goroutine per closed producer for up to one
   <code>SendTimeout</code>.</strong> <code>partitionProducer.failTimeoutMessages</code> exits only when its
   one-shot timer next fires <em>and</em> the producer is closing, and the library

@@ -4511,9 +4511,9 @@ run exits 1.</p>
 <ul>
 <li><code>--settle ack|nack|reject|none</code> is what a handled delivery is settled with.</li>
 <li><code>--on-stop ack|nack|reject|none</code> is what a delivery <strong>still in flight when the
-  run ends</strong> is settled with, and it defaults to <code>nack</code>. <code>--max 1</code> against a
-  batch of ten gives one delivery back to you and returns nine, rather than
-  holding them until their leases expire with nothing in the output saying so.
+  run ends</strong> is settled with, and it defaults to <code>nack</code>. <code>--max 1</code> with
+  <code>--prefetch 10</code> gives you one delivery and returns nine, rather than holding
+  them until their leases expire with nothing in the output saying so.
   That nack is a requeue whatever <code>--nack-action</code> says: <code>--nack-action</code> and
   <code>--nack-delay</code> apply to the deliveries <code>--settle nack</code> handled, and a drop or
   dead-letter would destroy messages the run never printed. The summary counts
@@ -4521,6 +4521,23 @@ run exits 1.</p>
   those a run fetched as Ctrl-C or <code>--timeout</code> stopped it.</li>
 <li>Every disposition is counted and printed, and <code>abandoned</code> is not spelled the
   same as <code>acked</code>.</li>
+</ul>
+<p><code>--prefetch</code> is how many messages the driver may hold, 128 by default. What it
+still holds when the run ends goes back to the broker, and that can count as a
+delivery on RabbitMQ (quorum queues), SQS, Pub/Sub (with a dead-letter policy),
+Redis and ActiveMQ. So on those a run with <code>--max</code> asks for no more than that
+many at a time, unless you give <code>--prefetch</code>. Two brokers need a word more:</p>
+<ul>
+<li>A standard SQS queue is asked for up to ten messages whatever the prefetch.
+  With a <code>--max</code> below ten the run asks for that many in each request, unless
+  you give <code>--prefetch</code> or the DSN has <code>maxmessages</code>. A run with <code>--max 1</code> still
+  takes about two messages more than it prints. On a queue with a
+  <code>maxReceiveCount</code> of 3, several such runs can dead-letter a message that none
+  of them printed, so print what you need in one run there.</li>
+<li>JetStream counts deliveries too, where the durable has a <code>MaxDeliver</code>. The
+  default stays 128 there, because a durable the run creates keeps the run's
+  prefetch for every later consumer. If the durable is already there, give
+  <code>--prefetch</code> yourself.</li>
 </ul>
 <p>The settlement flags are capability requirements, checked before the consumer is
 opened: <code>--settle nack</code> needs <code>FeatureNack</code>, <code>--settle reject</code> needs
@@ -4848,8 +4865,9 @@ not offer.</p>
 </tr>
 </tbody>
 </table>
-<p><code>--max N</code> receives at most N deliveries, so a run that reaches it takes nothing
-from the source that it would only hand back.</p>
+<p><code>--max N</code> receives at most N deliveries. What the source driver holds beyond
+them goes back unprinted, and <code>--prefetch</code> bounds it as it does for
+<a href="#sub"><code>sub</code></a>.</p>
 <p><code>--on-stop</code> is how a dry run hands each delivery back. It takes <code>nack</code> or
 <code>none</code> there and refuses <code>ack</code> and <code>reject</code>, because a dry run must leave the
 source as it was. With <code>none</code> each delivery keeps its prefetch slot until its

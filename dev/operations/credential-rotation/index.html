@@ -4055,24 +4055,20 @@ history.</p>
 </thead>
 <tbody>
 <tr>
-<td>the new <code>Open</code> returns an error whose <code>mq.CodeOf</code> is <code>mq.CodeUnauthorized</code> or <code>mq.CodeForbidden</code></td>
-<td>the new credential is wrong, or has not propagated. Nothing was swapped.</td>
-</tr>
-<tr>
 <td><code>mq.CodeOf(err)</code> on the new <code>Open</code> is <code>mq.CodeUnauthorized</code> or <code>mq.CodeForbidden</code></td>
 <td>the new credential is wrong, or has not propagated. Nothing was swapped.</td>
 </tr>
 <tr>
-<td>the new <code>Open</code> fails with <code>mq.CodeUnauthorized</code> or <code>mq.CodeForbidden</code></td>
-<td>the new credential is wrong, or has not propagated. Nothing was swapped.</td>
+<td>the old client's <code>Health()</code> goes <code>mq.HealthDegraded</code> <strong>during</strong> the drain</td>
+<td>the old credential was revoked before the drain finished. Next time keep it valid for longer, or give the drain a shorter bound.</td>
 </tr>
 <tr>
-<td>the old client's <code>Health()</code> goes <code>mq.HealthDegraded</code> <strong>during</strong> the drain</td>
-<td>the old credential was revoked before the drain finished. Shorten the overlap next time, or lengthen the drain.</td>
+<td><code>ConsumerStats.SettleFailures</code> rises on the old client</td>
+<td>it is failing to settle what it already holds. Those messages are redelivered to the new client: duplicates, and none lost.</td>
 </tr>
 <tr>
 <td><code>Shutdown</code> returns non-nil</td>
-<td>the drain hit its deadline and handlers were cancelled. Whatever they were doing is unfinished and unsettled, so it comes back.</td>
+<td>the drain hit its deadline and handlers were cancelled. Whatever they were doing is unfinished and unsettled, so it comes back. An error that says <code>the close has not finished</code> can also mean that only the driver's own close is left, which goes on in the background.</td>
 </tr>
 </tbody>
 </table>

@@ -4208,10 +4208,11 @@ NATS core settles nothing, so there is nothing to hold.</p>
   behind it, past its own delay and past the half of its lease it was cut to.</li>
 <li>A hold is bounded by the broker's lease or consumer timeout, not by the
   driver's <code>Limits.MaxDelay</code>. The lease is the one the driver reports on the
-  delivery (<code>DeliveryInfo.LeaseExpires</code>). Without <code>mq.WithLeaseExtension</code> the
+  delivery (<code>DeliveryInfo.LeaseExpires</code>). When nothing extends that lease the
   hold is cut to half of what is left of it, so the delivery goes back while
-  the broker still holds it for this consumer. Under <code>mq.WithLeaseExtension</code>
-  the runner keeps the lease alive and the hold lasts its whole delay, until
+  the broker still holds it for this consumer. Under <code>mq.WithLeaseExtension</code>,
+  or in an ordered run on a driver that can extend a lease, the runner keeps
+  the lease alive and the hold lasts its whole delay, until
   the driver refuses an extension, as NSQ does past its touch cap, SQS twelve
   hours after the receive and Pub/Sub past <code>MaxExtension</code>: the hold ends then
   and the delivery is requeued. A delay longer than the lease therefore comes
@@ -4266,35 +4267,51 @@ failed.</p>
 after the wait, because most brokers count every redelivery: a message given
 back to the broker five times behind a rate limit would meet
 <code>WithMaxAttempts(5)</code> on its first real failure. While it is held the broker
-never hears of it, and the count stays exact. Under <code>mq.OrderingStrict</code> and
-<code>mq.OrderingStopOnFailure</code> it is always held, so nothing overtakes it. Under
-the default <code>mq.OrderingRelaxed</code> it is held while the lease allows: when you
-run with <code>mq.WithLeaseExtension</code> and the runner is still extending the lease,
-when the driver reports no lease, or when the wait takes at most half of what
-is left of it. An extension the driver refuses ends the runner's extensions of
-that lease, and the wait is then measured against the lease the driver
-granted at delivery, from the moment the refusal arrives: before the wait
-begins or during it. A held delivery keeps its
-in-flight slot and its worker, so the deliveries queued behind it on its lane
-wait too, as they would behind a slow handler.</p>
-<p>An ordered run with <code>mq.WithLeaseDeadline</code> (and neither
-<code>mq.WithLeaseExtension</code> nor <code>mq.WithHandlerTimeout</code>) ends the handler's
-context with the lease, so it holds a postponed delivery only while the lease
-allows, as a relaxed run does. Held past the lease, the handler called next
-was given a context that had already ended, and every attempt after the wait
-failed and was counted.</p>
-<p>A longer wait, and every postponement from <code>RunBatch</code>, goes back to the broker
-with the delay, and the deliveries behind it on its lane may overtake it. On a
-driver that cannot make the delay, the runner holds the delivery for it when
-the driver's negative settlement is native, and requeues it at once when it is
-emulated, as described under "A delay the driver cannot make" above. A broker
-that counts deliveries counts that one, so <code>Delivery.Attempt</code>, and the bound a
-later failure meets, includes it. <code>mq.WithLeaseExtension</code> keeps the long waits
-of a circuit breaker's cooldown out of the bound as well.</p>
+never hears of it, and the count stays exact.</p>
+<p>Under the default <code>mq.OrderingRelaxed</code> it is held while the lease allows: when
+you run with <code>mq.WithLeaseExtension</code> and the runner is still extending the
+lease, when the driver reports no lease, or when the wait takes at most half
+of what is left of it. An extension the driver refuses ends the runner's
+extensions of that lease, and the wait is then measured against the lease the
+driver granted at delivery, from the moment the refusal arrives: before the
+wait begins or during it. A held delivery keeps its in-flight slot and its
+worker, so the deliveries queued behind it on its lane wait too, as they would
+behind a slow handler.</p>
+<p>On a driver that can extend a lease, the runner keeps the leases of what waits for a
+worker, so a message normally reaches the chain with a quarter of its lease or more.
+Up to v1.1.6 it often had less, and the wait went to the broker. More waits are held
+now, and that makes a run with few workers slower when the chain turns single
+messages away for seconds, as a limit for each customer does. 1,000 messages of
+100 ms, one in 25 of them turned away for 10 seconds, took one worker 138 seconds
+and take it 378 now. With four workers it is 132 seconds, up from 102. A limit that
+all messages share loses nothing, because the ones behind the held one would be
+turned away as well.</p>
+<p>Where that is too slow, raise the concurrency, or return <code>mq.RetryAfter</code> in place of
+<code>mq.Postpone</code>: the message goes back to the broker for the delay, and that uses an
+attempt. A wait of more than half a lease goes back in any case, as described below.</p>
+<p>Under <code>mq.OrderingStrict</code> and <code>mq.OrderingStopOnFailure</code> it is held so that
+nothing overtakes it, and the runner extends the leases of the deliveries on
+its lane while it waits. Where the driver cannot extend a lease, the wait is cut
+to half of what is left of it, and the delivery goes back to the broker with the
+later ones of its key
+(<a href="../../concepts/ordering/#what-ordering-does-to-a-failure">Ordering</a>). Up to
+v1.1.6 such a run held the lane for the whole wait, and a breaker's cooldown
+longer than the lease handed everything on the lane to another consumer.</p>
+<p>In a relaxed run a longer wait, and every postponement from <code>RunBatch</code>, goes
+back to the broker with the delay, and the deliveries behind it on its lane
+may overtake it. On a driver that cannot make the delay, the runner holds the
+delivery for it when the driver's negative settlement is native, and requeues
+it at once when it is emulated, as described under "A delay the driver cannot
+make" above. A broker that counts deliveries counts that one, so
+<code>Delivery.Attempt</code>, and the bound a later failure meets, includes it. If it was the
+last that the broker makes, as with JetStream's <code>MaxDeliver</code>, the message is dropped
+there and no handler gets it. <code>mq.WithLeaseExtension</code> keeps the long waits of a circuit
+breaker's cooldown out of the bound as well.</p>
 <p><code>middleware.Retry</code> holds a delivery across its own waits by the rule a relaxed
 run holds a postponed delivery to, whatever the run options. Under
-<code>mq.WithLeaseExtension</code> it sleeps every wait, because the runner keeps the
-lease alive (<code>Delivery.LeaseKept</code> tells a handler so, until the driver
+<code>mq.WithLeaseExtension</code>, or in an ordered run on a driver that can extend a
+lease, it sleeps every wait, because the runner keeps the lease alive
+(<code>Delivery.LeaseKept</code> tells a handler so, until the driver
 refuses an extension and the runner stops extending it). <code>Retry</code> asks again
 before and after every wait, so a refusal during an attempt or a wait puts
 the waits after it back on the lease the driver granted, and a wait that ends
@@ -4323,8 +4340,10 @@ lease ran out, or for ever on a driver with no lease. A delivery a middleware
 given to <code>mq.WithMiddleware</code> failed before your handler was given it is not
 your handler's either, so an unsettled one takes the retry and failure
 policies: a payload <code>x/claimcheck</code> found gone is dead-lettered on its first
-attempt, or halts the run, in both modes. A chain you compose into the
-handler yourself is the handler to the runner, and its failures stay yours.
+attempt, or halts the run, in both modes. So is a body that did not decode for
+a handler of package <code>typed</code>, except on NATS Core. That settles nothing, and such
+a message is lost there under <code>mq.SettlementManual</code>. A chain you compose into the
+handler yourself is the handler to the runner, and its other failures stay yours.
 A handler that panics
 under <code>mq.SettlementManual</code> has left nobody to settle its delivery, so an
 unsettled one takes the failure policy, as it does under <code>mq.SettlementAuto</code>.</p>
@@ -4343,20 +4362,23 @@ count, when:</p>
 <ul>
 <li>the run stops while it holds the message: a shutdown, a drain, a halt on
   another lane, or a close that cut the handlers short;</li>
-<li>under <code>mq.WithLeaseDeadline</code> without <code>mq.WithLeaseExtension</code> or
-  <code>mq.WithHandlerTimeout</code>, a middleware postpones the message for longer than
-  half of what is left of its lease.</li>
+<li>a backoff or a postponement would take more than half of what is left of its
+  lease and the driver cannot extend one, RabbitMQ's consumer timeout say;</li>
+<li>the broker refuses to extend the lease of a message on the lane, the held one
+  or one behind it, or does not answer in time.</li>
 </ul>
+<p>The later messages of its key go back with it, and each uses one of the attempts
+the broker counts although no handler saw it.</p>
 <p>The redelivery starts the count again from the broker's. On a broker that
 counts attempts, each redelivery can take the handler up to
 <code>WithMaxAttempts</code> less the broker's count again, so the handler can run many
 more times than the bound in all. On a broker that counts nothing, each
 give-back resets the count to zero, and a message given back often enough is
 never exhausted at all. A middleware that postpones the message each time it
-fails, such as a circuit breaker its failures opened, does exactly that under
-<code>mq.WithLeaseDeadline</code>. Where you need the bound to hold, run strict ordering
-with <code>mq.WithLeaseExtension</code> instead: the runner then holds a postponed
-message rather than giving it back, and only a stop gives it back.</p>
+fails, such as a circuit breaker its failures opened, does exactly that when
+its waits are long against such a lease. Where you need the bound to hold,
+keep the backoff and the cooldown well below the lease, or use a driver that
+can extend one: only a stop or a refused extension gives the message back there.</p>
 <p>The matrix says which drivers count; the driver pages state it under
 <em>Attempt counting</em>.</p>
 <h2 id="consuming-the-dead-letter-topic">Consuming the dead-letter topic<a class="headerlink" href="#consuming-the-dead-letter-topic" title="Permanent link">&para;</a></h2>
@@ -4394,6 +4416,21 @@ with <code>mq.WithDeadLetter</code> over a Kafka retry topic, a JetStream dead-l
 subject or an SQS dead-letter queue could have every copy refused, and the
 message was requeued instead. Every other header stays, the reserved names a
 driver maps to native fields among them (the AMQP 1.0 driver's <code>iqmq-amqp-*</code>).</p>
+<p>One refusal takes more off the copy. The drivers for Kafka, NATS, JetStream,
+Pulsar and AMQP 1.0 hand your handler any <code>iqmq-</code> header a message carries, and
+refuse to publish one that is neither one of the five nor a name of their own.
+A newer iqmq, another driver or a raw client can have written it: the JetStream
+driver sends <code>Properties.ReplyTo</code> as <code>iqmq-reply-to</code>, which a NATS Core
+consumer reads as an ordinary header. When the driver refuses the copy for an
+invalid argument, the runner publishes it once more without any <code>iqmq-</code> header
+but the five, so the names the driver maps to native fields go as well. The copy
+carries no sign that headers were left out, so whoever reads the dead-letter
+topic cannot tell, and no counter reports them. <code>Hooks.OnPublishDone</code> sees the
+refusal and then the second publication, and a handler that needs such a header
+reads it from the delivery. Up to v1.1.6 every copy of such a message was
+refused: it went back to the broker and through its handler again after every
+backoff, on Kafka it blocked its partition, and on NATS Core, which redelivers
+nothing, it was lost.</p>
 <p>A driver with a small header limit can leave some of the five out. When the copy
 would carry more headers than the driver's <code>Limits.MaxHeaderCount</code>, the route
 gives up <code>iqmq-first-delivered-at</code>, then <code>iqmq-failure</code>, <code>iqmq-attempts</code>,

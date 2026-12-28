@@ -4732,6 +4732,9 @@ no history: a settled message is deleted and an unsettled one is at the head.</p
 </tr>
 </tbody>
 </table>
+<p>A run extends the windows of the messages that wait long for a worker, and an
+ordered run those of everything it holds, one billed call for each message, as on
+<a href="../sqs/#what-the-extensions-cost">a queue of its own</a>.</p>
 <p><strong>The local lease check is why a stale settlement is refused at all.</strong> The
 service accepts a <code>DeleteMessage</code> for a receipt handle whose message another
 consumer now holds: the delete does not fail, and the message is gone. There is
@@ -4936,9 +4939,13 @@ two halves</strong>. The publish half has no background work and nothing to fail
 the consume half runs the pollers, so everything a health report can say about
 this driver comes from the inner one. A poller's failed <code>ReceiveMessage</code> is
 <code>HealthDegraded</code> with the failure, and it is not terminal: the next round
-retries after 500 ms and a success clears it. A topic that has been deleted, a
-queue that has been deleted, or a credential that has expired shows up there and
-nowhere else.</p>
+retries after 500 ms, and a good poll of the same subscription clears it, as
+closing its consumer does. A good poll of another subscription does not. A
+queue that has been deleted, or a credential that has expired, shows up there
+and nowhere else. A deleted topic does not: the publish that names it returns
+the error. Up to v1.1.6 any subscription's good poll cleared the failure, so
+with one queue deleted and another subscription receiving ten messages a second,
+<code>Health</code> read <code>Ready</code> most of the time.</p>
 <p><code>Client.Ping</code> reaches <strong>both</strong> services — SNS's <code>ListTopics</code> and the inner
 driver's own <code>ListQueues</code> — because a client that can publish and not consume is
 not a healthy fan-out client. Neither consumes a message nor creates topology.</p>

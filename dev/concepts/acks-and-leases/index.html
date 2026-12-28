@@ -1028,6 +1028,34 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="A lease is a deadline, not a lock">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-wait-for-a-worker-counts-too" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The wait for a worker counts too
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#extending-while-a-handler-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Extending while a handler works
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -3960,6 +3988,34 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="A lease is a deadline, not a lock">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#the-wait-for-a-worker-counts-too" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        The wait for a worker counts too
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#extending-while-a-handler-works" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Extending while a handler works
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4038,11 +4094,52 @@ of its details are worth reading twice.</p>
 visibility timeout (SQS), ack deadline (Pub/Sub, JetStream), in-flight timeout
 (NSQ). Past that instant the broker considers the delivery abandoned and gives
 the message to somebody else — while your handler is still running.</p>
-<p><code>Delivery.LeaseExpires</code> is when that happens, where the driver knows.
+<p><code>Info().LeaseExpires</code> is when that happens, where the driver knows.
 <code>Delivery.Extend(by)</code> pushes it out. <code>mq.WithLeaseExtension(d)</code> asks the runner
 to do it for you while a handler is slow, and <code>mq.WithLeaseDeadline()</code> narrows
 the handler's own context to the lease so that a handler cannot keep working
 past the point at which its work no longer counts.</p>
+<h3 id="the-wait-for-a-worker-counts-too">The wait for a worker counts too<a class="headerlink" href="#the-wait-for-a-worker-counts-too" title="Permanent link">&para;</a></h3>
+<p>The deadline starts at the fetch and not at your handler. A run fetches up to
+<code>Prefetch</code> messages at once, 128 by default, and each of them waits for the ones
+ahead of it. With one worker, handlers of one second and a 30-second lease, the
+last of 128 would be handled more than a minute and a half after the broker had
+given it to somebody else.</p>
+<p>So where the driver can extend a lease (the matrix's <code>ExtendLease</code> row), <code>Run</code>
+and <code>RunBatch</code> keep the leases of what waits. While something waits they look
+through it eight times a lease, and extend what has less than three eighths of
+its lease left. If the broker fails to extend a lease, the next looks ask again for
+as long as it lasts. A run that gets through what it holds in half a lease or so
+sends the broker nothing.</p>
+<p>The runner stops there. Once your handler starts, it has what is left of the
+lease, which is normally a quarter of a lease more than your handlers took lately,
+or all of it. A handler that needs longer than a lease needs
+<code>mq.WithLeaseExtension</code>. <code>RunBatch</code> also <a href="../ordering/#batches">makes the next batches
+smaller</a> when one takes longer than its leases.</p>
+<p>A handler that hangs therefore loses its message after one lease. The messages
+stuck behind it are kept until they have waited one lease longer than any other
+message had to lately, and then they go to your other consumers as well. One that
+the broker would drop instead, as JetStream does after <code>MaxDeliver</code> deliveries, your
+handler gets late: its <code>LeaseExpires</code> is in the past, and acknowledging it fails with
+<code>mq.ErrLeaseLost</code>. If you run several consumers with slow handlers, a small
+<code>Prefetch</code> still pays: a message waits in the run that fetched it, even when a worker
+elsewhere has nothing to do.</p>
+<p>Not every driver can do this. RabbitMQ has no way to extend its consumer timeout,
+over either protocol, and Pub/Sub's client library extends what it holds on its
+own, up to <code>Config.MaxExtension</code> and no further. A consumer that its broker does
+not allow to extend, one without <code>sqs:ChangeMessageVisibility</code> say, is in the same
+position. Keep <code>Prefetch</code> small enough there:
+<a href="../../operations/capacity/#sizing-in-the-order-the-questions-actually-arrive">capacity</a>
+has the sum. You do not need to restart such a consumer once it has the permission:
+the runner finds out by itself.</p>
+<p>The runner looks after what it has fetched. With <code>mq.WithMaxInFlight</code> below the
+consumer's <code>Prefetch</code> the rest waits in the driver, and only the SQS driver and
+Pub/Sub's client library keep the leases there. Lower the <code>Prefetch</code> instead.</p>
+<p>Up to v1.1.6 no run read the leases of what waits. One whose messages waited
+longer than a lease handled copies that the broker had handed out again, failed to
+settle them (<code>mq.ErrLeaseLost</code>), received them once more behind the others, and
+never caught up.</p>
+<h3 id="extending-while-a-handler-works">Extending while a handler works<a class="headerlink" href="#extending-while-a-handler-works" title="Permanent link">&para;</a></h3>
 <p><code>WithLeaseExtension</code> takes a <em>lead</em> — how long before the deadline to ask —
 and there is one scheduler and one timer for the whole runner, never a timer
 per delivery. What it asks the broker for is the lease's own length, and the
@@ -4055,10 +4152,22 @@ together, the last is asked for about n/16 round trips after it was due. A
 batch of 128 needs a lead of at least eight round trips to the broker, and
 up to 16 extension calls are with the broker at once. Up to v1.1.1 the runner
 extended them one at a time, so a batch of 128 needed 128 round trips of lead,
-and a shorter one let leases run out under handlers still holding them. An
-extension call has no deadline of its own: one the broker does not answer
-holds up only its own share of a batch, but the leases that come due after
-that batch wait until it returns.</p>
+and a shorter one let leases run out under handlers still holding them.</p>
+<p>Each extension call has half of what is left of its lease to be answered in,
+which is half the lead for one that was asked for on time. After that it counts
+as refused. Up to v1.1.6 such a call had no deadline of its own, and one that the
+broker did not answer held up the extension of every lease that came due after
+it.</p>
+<p>With the option the runner keeps every lease until it is done with the message,
+the ones that wait included, and no limit applies to those. A handler that hangs
+keeps its message then, and what is stuck behind it, until you stop the run and
+its drain timeout has passed.</p>
+<p><code>Run</code> under <code>mq.OrderingStrict</code> or <code>mq.OrderingStopOnFailure</code> does the same
+without being asked, with a lead of a quarter of the lease. <code>WithLeaseExtension</code>
+changes only the lead there. <a href="../ordering/#what-ordering-does-to-a-failure">Ordering</a>
+says what happens where a lease cannot be extended.</p>
+<p><code>WithLeaseDeadline</code> applies to every run without the option: each handler call
+ends with the lease as it stands when the call begins.</p>
 <p>A lead longer than the lease cannot be honoured, and the runner extends more
 often instead of asking for more time. Nothing can buy 30 seconds of notice
 out of a 10-second visibility timeout, and asking the broker for 30 seconds
@@ -4067,18 +4176,21 @@ would be refused outright on the three drivers that cap an extension
 delivery alive on shorter notice rather than losing it altogether. The floor
 is half the lease: the deadline is never less than half a lease away, and the
 lead is honoured exactly whenever it is under that.</p>
-<p>An extension does not move <code>d.Info().LeaseExpires</code>, which stays the lease the
-driver granted. <code>d.LeaseKept()</code> reports that the runner is extending the lease
-of the delivery your handler holds, so code that measures a wait against
-<code>LeaseExpires</code> knows the measurement no longer applies. <code>middleware.Retry</code>
-asks it before and after every wait.</p>
-<p>A refused extension is not retried. The lease is either gone — in which case
-the broker has the message and the settlement that follows says so — or the
-driver refused, and asking again on the same interval turns one broken
-delivery into a busy loop. Your handler is not cancelled either. A lost lease
-shows at its own settlement, and the <code>OnSettle</code> hook fires for the failed
-extension with kind <code>SettleExtend</code> if you want to know sooner. <code>d.LeaseKept()</code>
-turns false at the refusal, so <code>middleware.Retry</code> and any code that asks it
+<p>In a run without an order and without <code>WithLeaseExtension</code>,
+<code>d.Info().LeaseExpires</code> is when the lease ends that your handler started with. In
+any other run it stays what the driver granted on receipt, however often the runner
+has extended the lease since. <code>d.LeaseKept()</code> reports that the runner is still
+extending the lease of the delivery your handler holds, so code that measures a
+wait against <code>LeaseExpires</code> knows the measurement no longer applies.
+<code>middleware.Retry</code> asks it before and after every wait.</p>
+<p>With the option, and in an ordered run, a refused extension is not retried. If the
+lease is gone, the broker has the message, and the settlement that follows says so.
+If the driver refused, asking again on the same interval would turn one broken
+delivery into a busy loop. Your handler is not cancelled either. A lost lease shows
+at its own settlement, and the <code>OnSettle</code> hook fires for the failed extension with
+kind <code>SettleExtend</code> if you want to know sooner. The hook is called from up to 16
+goroutines at once, so it has to be safe for that. <code>d.LeaseKept()</code> turns false at
+the refusal, so <code>middleware.Retry</code> and any code that asks it
 measure their waits against <code>LeaseExpires</code> again. It turns false as well once
 the runner lets the delivery go, for a delivery your handler keeps under
 <code>mq.SettlementManual</code>.</p>
@@ -4175,12 +4287,14 @@ handler, so the runner holds it or gives it back exactly as it does under
 <code>x/encrypt</code> could not open or a payload <code>x/claimcheck</code> found gone: unless the
 middleware settled it, it takes the retry and failure policies as under
 <code>SettlementAuto</code>, so it is retried, dead-lettered or halted on instead of
-coming back each time its lease runs out. A failure your handler returned
-stays yours, whatever directive it carries, and so does every failure of a
-chain you composed into the handler yourself (<code>mq.Chain(...)(h)</code>): to the
-runner that chain is the handler. A handler that panics before it settles its delivery leaves
-nobody to settle it, so the delivery takes the failure policy, as a panic
-does under <code>SettlementAuto</code>. <code>mq.Halt</code> and a failure under
+coming back each time its lease runs out. A body that did not decode for a
+handler of package <code>typed</code> takes the policies too, because your function never
+saw it. Only on NATS Core, which settles nothing, is such a message lost in this
+mode. Any other failure your handler returned stays yours, whatever directive it
+carries, and so does every other failure of a chain you composed into the handler
+yourself (<code>mq.Chain(...)(h)</code>): to the runner that chain is the handler. A handler
+that panics before it settles its delivery leaves nobody to settle it, so the
+delivery takes the failure policy, as a panic does under <code>SettlementAuto</code>. <code>mq.Halt</code> and a failure under
 <code>mq.OrderingStopOnFailure</code> (a panic included) stop the runner, whether or not
 your handler settled the delivery first, and the delivery stays yours.</p>
 <p>Under the default <code>mq.SettlementAuto</code> the handler may
@@ -4194,7 +4308,11 @@ delivery as well.</p>
 <code>d.Settled()</code> is true after any successful settlement, and <code>d.Acked()</code> only
 after an Ack. A handler that nacks or rejects its own delivery and returns nil
 has asked for the message again, so a middleware that records the work as done
-(an idempotency key, an inbox entry) checks <code>Acked</code>, not <code>Settled</code>. Under
+(an idempotency key, an inbox entry) checks <code>Acked</code>, not <code>Settled</code>. If you nack
+or reject in your handler, return the error that call gives you. A Nack that
+failed has settled nothing, and if you drop its error and return nil, the message
+counts as done: the middleware keeps its record, and a redelivery is acked as a
+duplicate. Under
 <code>BufferReuse</code> both answer for your delivery for as long as the runner holds
 it, which covers the handler, its middleware and the runner's own settlement.</p>
 <h2 id="where-the-specification-is-not-met-yet">Where the specification is not met yet<a class="headerlink" href="#where-the-specification-is-not-met-yet" title="Permanent link">&para;</a></h2>

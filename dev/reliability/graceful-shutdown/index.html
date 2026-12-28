@@ -4062,10 +4062,15 @@ It is idempotent, and closing a child handle afterwards is also idempotent —
 which matters, because a <code>defer consumer.Close()</code> inside a function whose
 caller already called <code>Shutdown</code> is the normal shape of Go code and must not be
 an error.</p>
-<p><code>Close</code> is the prompt version, for when the deadline has passed and you would
-rather lose the in-flight work than the process.</p>
+<p><code>Close</code> is the prompt version, for when you would rather lose the in-flight
+work than wait for it. It has no deadline. After a <code>Shutdown</code> that returned at
+its deadline with the close unfinished, as its error then says, a <code>Close</code> waits
+for the end of that close, however long the driver takes. When the process
+cannot wait for that, exit, or call <code>Shutdown</code> again with a new deadline.</p>
 <p>A <code>Close</code> after <code>Shutdown</code> returns what that shutdown came to, every time you
-call it, so every caller gets the same answer. <code>Shutdown</code> reports its bound
+call it, so every caller gets the same answer. If <code>Shutdown</code> returned before
+the close had finished, as its error then says, <code>Close</code> waits for the end of
+it. <code>Shutdown</code> reports its bound
 when the bound cut a wait short, such as a handler still running or a
 settlement still with the broker. Given a context that has already ended, that
 can also be one of the short waits every shutdown makes, such as a driver's
@@ -4107,13 +4112,20 @@ graceful <code>Shutdown</code>, rather than one method with a flag.</p>
 the handles it already opened stop in their own steps. Its consumers all stop
 fetching together as step 3 begins. Its publishers keep accepting until the
 consumers have drained, because a handler that is still draining may
-publish, and they flush again before they close. A publisher whose own
-<code>Close</code> or <code>Shutdown</code> is already under way is left to it: the client's
-<code>Shutdown</code> does not flush it again, waits for that close when it is still
-under way as the publishers are drained, and reports its outcome then. The
-whole of a client's <code>Shutdown</code> fits inside one bound, measured from when it
-began: the longest drain timeout among its consumers' runs, and 30 seconds at
-least.</p>
+publish, and they flush again before they close. They all go on accepting
+through that flush, so a <code>PublishAsync</code> callback can publish on another
+publisher, and <code>Shutdown</code> sends that as well. It goes round again while the
+callbacks publish more, once for each publisher at most. Then they stop one after
+another, in the order you opened them, each with a last flush. If goroutines of
+your own still publish at that point, open a publisher before the ones its
+callbacks publish on, or stop those goroutines before you call <code>Shutdown</code>.</p>
+<p>A publisher whose own <code>Close</code> or <code>Shutdown</code> is already under way is left to it:
+the client's <code>Shutdown</code> does not flush it again, waits for that close when it is
+still under way as the publishers are drained, and reports its outcome then. The
+other publishers do not wait for its callbacks, so what those publish on them can
+be refused. The whole of a client's <code>Shutdown</code> fits inside one bound, measured
+from when it began: the longest drain timeout among its consumers' runs, and 30
+seconds at least.</p>
 <p>That bound is the caller's own, even over a shutdown someone else began. A
 <code>Shutdown</code> that finds one already under way, such as a consumer's from
 <code>runner.Run</code> or from a handler, or a publisher's own, waits for it only until
@@ -4164,6 +4176,30 @@ already under way when the client's <code>Shutdown</code> began: a <code>Close</
 so the client waits for it, and if a call like that holds it, the backend
 closes only once the broker answers. <code>Shutdown</code> itself still returns at its
 bound.</p>
+<p>The bound holds against a driver that is slow to close as well. A driver's own
+close of a consumer's source, a publisher's sink or the connection takes no
+context, and some client libraries wait 30 seconds or a minute in theirs. A
+drain that used up the bound leaves that close no time of its own, so
+<code>Shutdown</code> gives it up to a second past the bound, or from when it began if
+that is later. Then it returns an error that says
+<code>the close has not finished</code> and wraps the bound, so <code>errors.Is</code> and
+<code>mq.CodeOf</code> read it as before. The sources close first, then the sinks, then
+the connection, and each of the three can take its second. The rest of the
+close goes on behind it in that order. The connection waits for every source and
+sink the driver is still closing, except one whose bound passed with a
+publication or a settlement in flight: it closes under that one, as described
+above, and the driver may still be closing it when <code>Close</code> returns. A <code>Close</code>
+afterwards, or a second <code>Shutdown</code> with the time for it, waits for the end and
+returns what the driver's close came to, the connection's included. If the
+process exits instead, whatever the driver was still doing ends with it. Up to
+v1.1.6 <code>Shutdown</code> waited for the driver however short its context was, and
+returned nil at the end of it. The extra second is measured on the client's
+clock too.</p>
+<p><code>Run</code> keeps to its drain timeout in the same way. Once its handlers have
+finished, it closes the publisher it opened for <code>mq.WithDeadLetter</code>, and it
+waits for a slow driver there until the timeout has passed and up to a second
+more. The close goes on behind <code>Run</code>, and the client waits for it before it
+closes the connection.</p>
 <p>Once the backend has closed under a stuck handle, the client gives that
 handle's close up to a second to finish, so the callbacks and settlements the
 close still delivers have run when <code>Close</code> returns. A batching publisher whose
@@ -4184,7 +4220,19 @@ just lost a consumer.</p>
 passed <code>Shutdown</code> a context with a nearer deadline. A prompt <code>Close</code> does not
 drain, so it cancels the context at once, as it closes the source under the
 handler. A handler that respects its context stops; a handler that does not
-is abandoned, its delivery is unsettled, and the message comes back.</p>
+is abandoned, its delivery is unsettled, and the message comes back. What the
+run still holds behind it goes back to the broker, and no handler is called for
+it. Two kinds of message are still handed to the handler, with the context that has
+ended: one that the broker would drop instead of delivering it again, as JetStream
+does after <code>MaxDeliver</code> deliveries (from <code>RunBatch</code> with the rest of its batch), and any
+that a run without an order holds on a driver that cannot extend a lease. One that a
+middleware had postponed is not among them. It goes back as soon as the run is told to
+stop.</p>
+<p>On SQS and Redis, what goes back that way can take up to a lease to reach another
+consumer. Those drivers cannot return a message once its source has closed, which
+it has after a <code>Close</code> and after a <code>Shutdown</code> that ran out of time. End <code>Run</code>'s
+context and wait for <code>Run</code> to return before you close anything, and the messages go
+back while the source is still open.</p>
 <p>The error a handler returns once its context has been cancelled for the
 shutdown is not counted against the message. The runner gives the delivery
 back rather than retrying it, dead-lettering it or halting on it, so <code>Run</code>
@@ -4231,6 +4279,13 @@ shutdown in the middle of a retry loop lose nothing. The attempts the runner
 made on it in the process do not go with it: the next process counts from the
 broker's attempt, which on a broker that counts nothing is zero (see
 <a href="../poison-messages/#the-bound-that-may-never-be-reached">poison messages</a>).</p>
+<p>The later messages of its key that are waiting on the lane go back with it, in
+their order. Up to v1.1.6 the drain handled them, ahead of it.</p>
+<p>The rest of the lane is drained: its messages are handled one after another. One
+lane may hold everything the run has, up to <code>mq.WithMaxInFlight</code>, so give a
+drain that must finish them all the time for that, or keep the bound low. When
+the drain timeout passes first, what is still on the lanes goes back to the
+broker unhandled.</p>
 <h2 id="the-recurring-defect-this-is-the-fix-for">The recurring defect this is the fix for<a class="headerlink" href="#the-recurring-defect-this-is-the-fix-for" title="Permanent link">&para;</a></h2>
 <p>The engine's most-repeated bug in this repository has been <em>a record put into a
 lane, a store or a retained log while its subscription or the engine is
@@ -4257,7 +4312,8 @@ library that it started and cannot cut short, rather than leave it running.
 <code>drivers/pulsar</code> waits for a producer or consumer creation that an open gave
 up on at its deadline: on a broker that answers nothing that is up to about
 the client's <code>OperationTimeout</code> plus 30 s, so such a <code>Close</code> is not prompt.
-The Pulsar driver page has the detail.</p>
+The Pulsar driver page has the detail. <code>Shutdown</code> returns within three seconds
+of its bound all the same, and says that the close has not finished (above).</p>
 
 
 

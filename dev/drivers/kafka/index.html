@@ -1417,6 +1417,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#a-topic-made-again-under-an-open-publisher" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A topic made again under an open publisher
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -4174,6 +4185,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#a-topic-made-again-under-an-open-publisher" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        A topic made again under an open publisher
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -4367,7 +4389,7 @@
 <tr>
 <td><code>franzgo</code></td>
 <td>github.com/twmb/franz-go</td>
-<td><code>github.com/twmb/franz-go@v1.22.3</code></td>
+<td><code>github.com/twmb/franz-go@v1.22.5</code></td>
 <td>acks=all on an idempotent producer (client default), ProduceSync</td>
 </tr>
 <tr>
@@ -4388,7 +4410,7 @@
 <p>Checked while building the native baselines; re-verify when a pin moves.</p>
 <ul>
 <li><strong>franz-go defaults.</strong> franz-go produces with acks=all and an idempotent producer by default; idempotency is only turned off by DisableIdempotentWrite, and its default partitioner (UniformBytesPartitioner) hashes keys with murmur2, so partition assignment matches the Java client.
-  <em>Verified against: franz-go v1.22.3 pkg/kgo/config.go:683,692 and pkg/kgo/partitioner.go:254,278.</em></li>
+  <em>Verified against: franz-go v1.22.5 pkg/kgo/config.go:694,703 and pkg/kgo/partitioner.go:254,278.</em></li>
 <li><strong>Sarama defaults.</strong> Sarama's NewConfig defaults are weaker than franz-go's: Producer.RequiredAcks is WaitForLocal (acks=1) and Producer.MaxMessageBytes is 1 MiB; an idempotent producer additionally requires RequiredAcks=WaitForAll, Net.MaxOpenRequests=1 and Retry.Max&gt;=1.
   <em>Verified against: Sarama v1.60.2 config.go:569-570,811-824.</em></li>
 <li><strong>Sarama partitioner compatibility.</strong> Sarama's default hash partitioner uses FNV-1a, not Kafka's murmur2, and NewReferenceHashPartitioner only fixes the sign handling; matching the Java client exactly needs NewCustomPartitioner with a murmur2 hash function.
@@ -4476,13 +4498,16 @@ is <code>CodeNotFound</code> naming the subscription (<code>IsSubscriptionNotFou
 <code>Purge</code> answers it. It used to answer every figure unknown and no error for
 both. A live consumer-protocol group that has committed nothing yet is
 therefore <code>CodeNotFound</code> too, until its first commit; the driver's own
-subscriptions are classic and commit a position when they open, so they never
-read that way. <code>Purge</code> and <code>DeleteSubscription</code> read the committed offsets and
+subscriptions are classic, so one with a consumer connected never reads that
+way. <code>Purge</code> and <code>DeleteSubscription</code> read the committed offsets and
 not the describe, so a consumer-protocol group is purged and deleted as a
 classic one is. A round trip that fails, such as an offset fetch the
 coordinator answers with <code>COORDINATOR_LOAD_IN_PROGRESS</code> until the request times
 out, or an end offset the broker cannot list, is an error and never unknown
-figures.</p>
+figures. A group is live while a consumer of its name is connected on any
+topic, and Kafka takes a position for a live group from its members alone,
+which is what <code>EnsureSubscription</code> and the start positions below have to work
+with.</p>
 <p><code>Admin.DeleteSubscription(topic, sub)</code> deletes the consumer group only when
 the group's committed offsets name no other topic. A group with a position on
 another topic loses this topic's offsets alone, with <code>OffsetDelete</code> (Kafka 2.4
@@ -4529,6 +4554,58 @@ there is none to commit. So an <code>EnsureSubscription</code> on a topic that d
 exist takes the whole 30 s before it fails. It used to return nil having
 committed nothing, so everything published until the subscription's first
 consumer opened was skipped.</p>
+<p><code>Admin.EnsureSubscription</code> returns every failure to save the subscription's
+position, and reports none of them to the health. A coordinator that is loading,
+or a partition with no leader, is asked again until the call's bound ends, and
+is <code>CodeUnavailable</code> and retryable then. A broker that does not know the topic
+once the wait above has seen it is <code>ErrTopicNotFound</code> and retryable: it has yet
+to learn of a new topic, which a later call finds, or the topic has been
+deleted, which a call made once the brokers have dropped it reports for good. An
+error does not mean that nothing was saved: each partition whose position could
+be committed has it, and a second call finishes the rest. The call used to
+return nil when the commit was refused or a position could not be read, and to
+report that to the health instead. A deployment that makes the call once went on
+without the position it had asked for, and what was published before the
+subscription's first consumer opened was skipped.</p>
+<p>The commit comes from outside the group, which Kafka refuses while a consumer of
+the same name is connected, on this topic or another. That is <code>CodeConflict</code> and
+not retryable, and nothing is committed. Open a consumer of the topic, which
+commits its own start position; or use another subscription name for the topic;
+or make the call while no consumer of the name is connected. A name that belongs
+to a group of another type, such as a share group or Kafka Connect's, is
+<code>CodeConflict</code> too, and needs another subscription name.</p>
+<p>A subscription that has a position on every partition is ensured whoever is
+connected. When its topic has gained partitions since, there are two cases:</p>
+<ul>
+<li><strong>A connected consumer consumes the topic.</strong> The call returns nil and commits
+  nothing, because the group's consumers take the new partitions up at its next
+  rebalance and commit their starts. A consumer that was open before the topic
+  grew starts a new partition at its beginning. One opened since starts it where
+  it was asked to, and the next rebalance is often that consumer's own arrival,
+  which can give it the partition: with <code>StartLatest</code> it then skips what the
+  partition already held. Open it with <code>StartEarliest</code> to read that. It moves no
+  partition that has a position.</li>
+<li><strong>No consumer of the name is connected.</strong> The call commits the end of each new
+  partition, as it does for a new subscription, so what a new partition already
+  held is skipped, by a consumer opened with <code>StartEarliest</code> too. To read it,
+  open that consumer without making the call first.</li>
+</ul>
+<p>For the first case the group must have a position on at least one of the topic's
+partitions. A topic that was deleted and made again has none until a consumer
+commits one. With no position, or when the connected consumers consume other
+topics alone, the call is the <code>CodeConflict</code> above.</p>
+<p>The driver asks the group's coordinator what the connected consumers consume.
+Kafka does not say while the group rebalances, so the driver asks again, and the
+call is <code>CodeUnavailable</code> and retryable when its bound ends first. That is
+common after a consumer has died without leaving its group: the next rebalance
+waits for it until its session ends, 45 s by default (<code>Config.SessionTimeout</code>),
+and the call's bound is 30 s. A partition with no leader can take up the bound
+as well.</p>
+<p>Some groups never say, and the call is then the <code>CodeConflict</code> above: one the
+client may not describe, and one with a consumer of Kafka's newer group protocol
+(<code>group.protocol=consumer</code>, KIP-848). Beside a consumer of the newer protocol,
+ensuring a grown topic succeeds once that consumer has committed a position on
+each new partition.</p>
 <p>Everything the specification names that Kafka has no native field for travels as a header
 under the reserved <code>iqmq-</code> prefix, and under <code>MetadataNativeStrict</code> a caller's
 own header under that prefix is refused (the other modes are below): <code>iqmq-id</code>, <code>iqmq-content-type</code>, <code>iqmq-content-encoding</code>,
@@ -4548,9 +4625,10 @@ kafka-go driver read back as <code>Properties.CreatedAt</code>:</p>
 <li>a publication whose <code>CreatedAt</code> leaves it <strong>less than one second</strong> of the
   producer's delivery timeout when it is published: one created more than
   <code>Config.DeliveryTimeout</code> minus one second ago, 1 min 59 s at the default
-  of 2 minutes. franz-go counts that timeout from a record's timestamp and would
-  fail such a record before sending it (the ambiguity section below). One second
-  is the shortest delivery timeout franz-go accepts. On a client passed to
+  of 2 minutes. A topic's time-based retention counts from record timestamps, so
+  a message created longer ago than the retention would otherwise be deleted
+  soon after it was published. One second is the shortest delivery timeout
+  franz-go accepts. On a client passed to
   <code>OpenWithClient</code> the timeout is that client's <code>kgo.RecordDeliveryTimeout</code>. A
   producer with none (<code>DeliveryTimeout</code> negative) keeps every <code>CreatedAt</code>, and a
   <code>CreatedAt</code> in the future is always kept.</li>
@@ -4608,7 +4686,7 @@ promise fires when every in-sync replica has the record in its log.</p>
 <li><strong><code>AsyncSink</code></strong> — franz-go's produce <em>is</em> asynchronous, so the promise is the
   callback. No goroutine per message.</li>
 <li><strong><code>OwnedSink</code></strong> — the release happens in the promise, which is the earliest
-  moment it can: nothing is copied.</li>
+  moment it can, and nothing is copied.</li>
 <li><strong><code>FlushSink</code></strong> — for what <code>ConfirmNone</code> left in the buffer.
   A publisher's <code>Flush</code> waits for its own records admitted before the call,
   and not for another publisher's, nor for its own admitted while it waits:
@@ -4616,13 +4694,17 @@ promise fires when every in-sync replica has the record in its log.</p>
   so a publisher that called it under steady traffic from another one never
   finished. It does wait for a record whose <code>Publish</code> stopped waiting (below).</li>
 </ul>
-<p><code>Publish</code> and <code>PublishBatch</code> <strong>copy</strong> the key, body and header values into a
-pooled buffer, because the caller may reuse its buffers the instant the call
-returns, and a call can return while franz-go is still reading them: under
-<code>ConfirmNone</code> at once, and under the other modes when the caller's context
-ends or the publisher closes first (below). The pool means the steady state
-allocates nothing. <code>PublishAsync</code> and <code>PublishOwned</code> copy nothing: the message
-is borrowed, or owned, until the promise runs.</p>
+<p>Every publication but a <code>PublishOwned</code> <strong>copies</strong> the key, body and header
+values into a pooled buffer, because the caller can have its message back while
+franz-go still holds the record. That is so at once under <code>ConfirmNone</code>, and in
+every mode when the caller's context ends or the publisher closes before the
+reply (below): closing a publisher runs the callback of every <code>PublishAsync</code>
+still unanswered. A reply that comes after that is not written into the message's
+receipt either. The pool means the steady state allocates nothing. <code>PublishOwned</code>
+copies nothing: the message is the driver's until the release, which runs once
+franz-go is done with the record. <code>PublishAsync</code> used to copy nothing, so a caller
+that reused its buffers in such a callback could have the new bytes stored in
+place of the ones it had published.</p>
 <h3 id="the-ambiguity-which-is-the-part-to-read">The ambiguity, which is the part to read<a class="headerlink" href="#the-ambiguity-which-is-the-part-to-read" title="Permanent link">&para;</a></h3>
 <p>Everything that goes wrong <strong>after the record has entered the producer's
 buffer</strong> is reported as the specification's <code>ErrSettlementUnknown</code> with
@@ -4655,6 +4737,14 @@ buffer</strong> is reported as the specification's <code>ErrSettlementUnknown</c
 <tr>
 <td><code>UNKNOWN_TOPIC_OR_PARTITION</code> on its own</td>
 <td>franz-go fails a record with it only after several attempts; an earlier one may have landed</td>
+</tr>
+<tr>
+<td><code>UNKNOWN_TOPIC_ID</code> for a record placed in a partition's buffer</td>
+<td>the topic was made again, or the broker has yet to learn of it; a broker before Kafka 4.1 may have stored the record in the new topic by its name (below)</td>
+</tr>
+<tr>
+<td>an offset below the end the topic had when the client took it up anew</td>
+<td>the broker took the record for one it has already, and did not store it (below)</td>
 </tr>
 <tr>
 <td>a context cancellation or deadline after the record is placed in a partition's buffer</td>
@@ -4765,23 +4855,17 @@ failures are reported as unknown however early they came. One is definite on
 any client: franz-go's <code>kgo.ErrRecordTimeout</code> with <code>UNKNOWN_TOPIC_OR_PARTITION</code>
 as its last error, which it returns only for a record still waiting for its
 topic's partitions, is <code>CodeNotFound</code>.</p>
-<p>franz-go counts <code>Config.DeliveryTimeout</code> from a record's <strong>timestamp</strong>, which
-is the message's <code>CreatedAt</code> when the publisher set one, and fails a batch whose
-first record is past it before writing the batch, with the same
-<code>kgo.ErrRecordTimeout</code> it gives a batch it wrote and heard nothing back for, and
-with it every record buffered behind it on the partition. A message created
-longer ago than that used to fail that way, as an unknown outcome, although
-nothing had been sent. So a publication whose <code>CreatedAt</code> leaves it less than a
-second of the delivery timeout takes the produce time as its timestamp and
-carries the creation time in its <code>iqmq-created</code> marker (the mapping above), and
-is published like any other. A message created less than that ago keeps its
-<code>CreatedAt</code> as the timestamp and has the rest of the delivery timeout, at least
-a second. The floor narrows franz-go's buffer timeout and does not remove it: a
-record that kept its <code>CreatedAt</code> with just over a second left can still run out
-of the timeout in franz-go's buffer, and fail the records behind it on its
-partition with it. A record that runs out of its delivery timeout in franz-go's
-buffer is reported as unknown, with those behind it: franz-go's error does not
-say whether it wrote the record, and no franz-go hook marks a batch as written.</p>
+<p>franz-go counts <code>Config.DeliveryTimeout</code> from when it buffered a batch's first
+record. A record that runs out of it in franz-go's buffer is reported as
+unknown, with every record buffered behind it on the partition: franz-go fails a
+batch it never wrote with the same <code>kgo.ErrRecordTimeout</code> it gives a batch it
+wrote and heard nothing back for, and no franz-go hook marks a batch as written.</p>
+<p>Before v1.22.5 franz-go counted the timeout from the record's <strong>timestamp</strong>, the
+message's <code>CreatedAt</code> when the publisher set one. A message created longer ago
+than the timeout failed that way before anything was sent, which is why the
+driver gives such a message the produce time as its timestamp (the mapping
+above). A message created more recently keeps its <code>CreatedAt</code> as the timestamp
+and has the whole of the timeout too.</p>
 <p><code>NOT_ENOUGH_REPLICAS</code> is a definite refusal <em>as an error</em> and reaches a caller
 as an ambiguous one <em>as an outcome</em>, because franz-go retries it: by the time
 the record is failed there have been several attempts and the client cannot
@@ -4862,6 +4946,53 @@ full as they start (above), so either one ends that wait.</p>
 default. A non-zero default looks attractive and is wrong for a synchronous
 publisher: <code>Publish</code> waits for the promise, so every publication pays the
 linger before its record is even sent.</p>
+<h3 id="a-topic-made-again-under-an-open-publisher">A topic made again under an open publisher<a class="headerlink" href="#a-topic-made-again-under-an-open-publisher" title="Permanent link">&para;</a></h3>
+<p>franz-go knows a topic by its ID. When you delete a topic and make it again, the
+client refuses every record for it with <code>UNKNOWN_TOPIC_ID</code> from the moment it
+learns of the new ID, which can be up to 5 s after the broker has refused the
+first. The driver then has the client take up the new topic, and publications
+work again. Until then:</p>
+<ul>
+<li>a record the client refused is <code>CodeNotFound</code>, definite and retryable, because
+  it was never sent. Publish it again;</li>
+<li>a record the client had taken already has an unknown outcome, because a broker
+  before Kafka 4.1 takes records by the name of their topic, and may have stored
+  it in the new one;</li>
+<li>the health is <code>Degraded</code>, in every confirmation mode, from when the driver has
+  made certain that the topic was made again until the publisher's next
+  successful publication or its <code>Close</code>. The failure of the first record can
+  reach you before that.</li>
+</ul>
+<p>The driver cannot always tell the first from the second. It reports an unknown
+outcome for both on a client you passed to <code>OpenWithClient</code>, and for a
+<code>PublishAsync</code>, a <code>PublishOwned</code> or a <code>ConfirmNone</code> <code>Publish</code> whose context cannot
+end, until it has made certain that the topic was made again.</p>
+<p>To make certain, it hands the client a record larger than a batch may be, which
+the client refuses at once and never sends: the error says whether it has given
+the topic up. On a client you passed to <code>OpenWithClient</code>, your own <code>kgo</code> hooks
+see that record. It has a header <code>iqmq-never-sent</code>.</p>
+<p>A broker before Kafka 4.1 can also take a record you publish after that for one it
+has stored in the new topic already. It answers with success and the older
+record's offset, and stores nothing. The driver reports such a record as
+<code>ErrSettlementUnknown</code>, and not as stored. It looks only at records published
+through the <code>mq.Client</code> that took the topic up. Records you produce yourself on a
+client you passed to <code>OpenWithClient</code>, or through a second <code>mq.Client</code> on it, are
+not looked at.</p>
+<p>Two kinds of client do not take up the new topic, and you need to open a new one:</p>
+<ul>
+<li>a transactional client, because the topic may be part of the transaction that
+  is open. Its publications fail with <code>CodeNotFound</code>, not retryable, or with an
+  unknown outcome where the driver cannot tell, and the health is <code>Degraded</code>
+  until the publisher closes;</li>
+<li>a client you passed to <code>OpenWithClient</code> whose buffer holds fewer bytes than a
+  batch may have (<code>kgo.MaxBufferedBytes</code> below <code>kgo.ProducerBatchMaxBytes</code>). Its
+  publications have an unknown outcome.</li>
+</ul>
+<p>The copy a nack moves to a retry or dead-letter topic follows the same rules. It
+goes through a client of its own when the publishers' is transactional, and that
+one takes up the new topic.</p>
+<p>Every publication to such a topic used to fail for as long as the client was
+open, with the health <code>Ready</code>.</p>
 <h2 id="consume-path">Consume path<a class="headerlink" href="#consume-path" title="Permanent link">&para;</a></h2>
 <p>One <code>*kgo.Client</code> per source, with a consumer group, because a franz-go client
 consumes at most one group. <code>Fetch</code> is the poll:</p>
@@ -4892,10 +5023,12 @@ already holding.</p>
   holds a single record. A driver built on <code>PollRecords</code> fills one slot of a
   caller's batch and looks as though it cannot batch at all.</li>
 </ul>
-<p><strong>Start positions.</strong> All four work, and they are made <strong>durable</strong> at
-<code>OpenSource</code>: the resolved offset is committed for every partition the group
+<p><strong>Start positions.</strong> All four work, and they are made <strong>durable</strong> when the
+consumer opens: the resolved offset is committed for every partition the group
 has no position for, so a subscription that was opened and closed without
-consuming anything still remembers where it was asked to start. Every position
+consuming anything still remembers where it was asked to start. While another
+consumer of the same subscription name is connected, the consumer commits it
+once the group has assigned it the partition instead (below). Every position
 is <strong>clamped</strong> into the log's own range — a sequence beyond the end resolves to
 the end, one below the start to the start, and a time no record is at or after
 to the end — because an out-of-range fetch offset is an error the caller cannot
@@ -4909,34 +5042,90 @@ or that something it did not expect failed (<code>UNKNOWN_SERVER_ERROR</code>), 
 by the caller's deadline or, with none, <code>Config.RequestTimeout</code>. A position
 that cannot be read or committed in that time is reported through health and
 the consumer still opens, so an open takes the whole bound when the group has
-no position for a partition that stays without a leader. The start position is
+no position for a partition that stays without a leader. The positions of the
+topic's other partitions are committed meanwhile. One partition without a leader
+used to leave all of them without one. The start position is
 read once before the group's committed positions as well, so a failed read of
 those, a coordinator still loading when the bound ends among them, does not
-leave it unread: it is kept for the partitions that turn out to have no
-position, and not committed. An answer that carries an error for one
-partition's committed position is asked for once more, and one that still
-carries it is treated the same way for that partition alone, and reported
-through health. It used to be read as no position, so the
+leave it unread: the consumer keeps it, and commits it once it has been
+assigned the partitions, for those that turn out to have no position. An answer
+that carries an error for one partition's committed position is asked for once
+more, and one that still carries it is treated the same way for that partition
+alone, and reported through health. It used to be read as no position, so the
 consumer opened <code>Ready</code> and the start position was committed over the group's
-own. A partition whose start position could not be
-read, or whose topic the broker did not report when the consumer opened,
-starts at its start position as of the moment the group assigns it, which for
-<code>StartLatest</code> is the end of the log then, so a record published between the
-open and that assignment is not delivered to it. A sequence is clamped into
-the log at that moment by one more read of the log. If that read fails too,
-the partition starts at the sequence itself: below the log start that is the
-log start, inside the log the sequence, and beyond the end of the log the
-log's earliest offset, where a position outside the log resumes, so the whole
-log is delivered. All of these are reported through health. These reads used
-to give up at the first failure, and a partition the broker answered with an
-error was left out without a word: the consumer opened <code>Ready</code> and skipped what
-was published before its partitions were assigned. A topic the broker did not
-report was not mentioned either.</p>
+own. A partition whose start position could not be read has it read once more
+when the group assigns it, and starts where it is then: for <code>StartLatest</code> that
+is the end of the log at that moment, so a record published between the open and
+the assignment is not delivered to it. If that read fails too, franz-go starts
+the partition itself once the broker can answer. For <code>StartLatest</code> that is the
+end of the log by then, and a sequence beyond the end of the log delivers the
+whole log, because franz-go fetches from the sequence as it is, and a position
+outside the log resumes at the log's earliest offset. The partition's first
+record shows where it started, and that is committed before the record is handed
+out. All of these are reported through health. These reads used to give up at
+the first failure, and a partition the broker answered with an error was left
+out without a word: the consumer opened <code>Ready</code> and skipped what was published
+before its partitions were assigned.</p>
+<p>The coordinator refuses the open's commit while another consumer of the same
+subscription name is connected, on this topic or another. The consumer still
+opens, reports the refusal through health and commits its start position itself
+once the group has assigned it the partition, before it fetches a record of it.
+A commit that fails there is made again with every later one, the last of a
+revoke and of a <code>Close</code> among them. A consumer that closes before the group has
+assigned it any partition leaves no position, and neither does one that dies
+between its assignment and its commit. The next consumer of the name then starts
+at its own start position, and with <code>StartLatest</code> skips what was published in
+between. When several consumers of the name open before
+the group has assigned the topic's partitions, a partition starts where the
+first consumer to be assigned it was asked to start, as of that consumer's own
+open: with <code>StartLatest</code>, a record published after one open and before the other
+can be skipped. A subscription name of its own for each topic, or
+<code>Admin.EnsureSubscription</code> before any consumer of the name connects, avoids
+both. Nobody used to commit the start of such a consumer, so a record still
+unsettled when its partition moved to another consumer, and everything
+published while the subscription had no consumer, was skipped by the next one.</p>
+<p><strong>A consumer can open before its topic exists.</strong> It joins its group once the
+topic is there, and the health is <code>Degraded</code>, naming the topic, until then. The
+new topic's partitions start at their beginning whatever the start position,
+<code>StartLatest</code> and a start by time or by sequence among them, because everything
+in them was published after the open, and a partition the topic gains after the
+open does the same. franz-go looks for a missing topic every five seconds, and
+for new partitions when it refreshes its metadata, every five minutes at the
+latest; <code>kgo.MetadataMinAge</code> and <code>kgo.MetadataMaxAge</code> on a client you pass to
+<code>OpenWithClient</code> change both. The brokers' answer at the open is what says that a
+topic or a partition does not exist yet. A broker learns of a new one a moment
+after it is created, so one created moments before the open can count as newer
+than the open, and what it already held is delivered. Up to three brokers are
+asked before a topic is taken for missing, so that one that has yet to learn of
+an old topic does not have its whole history delivered. The start position used
+to be read when the group assigned the new partitions, some seconds after the
+topic appeared, so with the default start everything published before that was
+skipped, and the health reported the missing topic for no longer than a
+<code>Config.CommitInterval</code>.</p>
+<p>A partition the topic gained before a consumer opened is older than that open,
+even if another consumer of the subscription was open by then. If the group has
+no position on it yet, the consumer starts it where it was asked to: with
+<code>StartLatest</code>, what was published to it before the open is skipped.
+<code>StartEarliest</code> reads it all, and moves no partition that has a position.</p>
+<p><strong>A topic deleted under an open consumer is reported, and one made again is not
+read.</strong> A consumer that is receiving when its topic is deleted has a <code>Degraded</code>
+health from about a second later on, naming the topic. franz-go knows a topic by
+its ID, so when the topic is made again the consumer receives nothing of the new
+one, and the health stays <code>Degraded</code>, with <code>UNKNOWN_TOPIC_ID</code>, until you close
+the consumer and open it again. Kafka drops a group's positions on a topic it
+deletes, so the new consumer starts by its own start position as of that open:
+only <code>StartEarliest</code> delivers what was published to the new topic in between. On
+a broker without topic IDs the new topic is a log that lost records, and the open
+consumer reads it (see the at-least-once window below).</p>
 <p>A start position is for a partition the group has no position for, and only
-for that. A position the log no longer holds, because retention or
-<code>DeleteRecords</code> passed it while the group was down or lagging, resumes at the
-log's earliest offset whatever the start position, as on the kafka-go driver:
-every record left there is one the group has not consumed. It used to resume
+for that: it never moves one that has a position. A position committed by
+another client without a leader epoch, equal to the consumer's
+<code>StartAtSequence</code>, used to be taken for none, and the partition started at the
+end of the log when the sequence was beyond it. A position the log no longer
+holds, because retention or <code>DeleteRecords</code> passed it while the group was down
+or lagging, resumes at the log's earliest offset whatever the start position,
+as on the kafka-go driver: every record left there is one the group has not
+consumed. It used to resume
 at the start position, which for the default start and <code>StartLatest</code> is the
 end of the log, so every record still in the log was skipped, without an
 error and with health <code>Ready</code>. A position beyond the end of the log, with no
@@ -5116,7 +5305,7 @@ message's first delivery time: a copy from an earlier hop keeps the one it
 carries, and a delivery that is a later attempt, such as a retry topic's,
 adds none of its own.</p>
 <p>A moved copy is stamped with the <strong>time of the move</strong>, not the original's
-timestamp. It used to take the original's, and franz-go counts
+timestamp. It used to take the original's, and before v1.22.5 franz-go counted
 <code>Config.DeliveryTimeout</code> from a record's timestamp, so the move of a record
 older than that failed before anything was sent, as an unknown outcome that
 left the delivery in flight for good. A destination with
@@ -5248,24 +5437,36 @@ open client could not be cut short that way and waited up to
 <li>a <code>ConfirmNone</code> or <code>PublishOwned</code> record the broker refused, until that
   publisher's next successful publication or its <code>Close</code> (a refusal that
   arrives after the <code>Close</code>, which does not flush, clears itself);</li>
+<li>a publisher's topic that was deleted and made again, in every confirmation
+  mode, until the same;</li>
 <li>a fetch error or an undecodable record, until the consumer's next
   error-free fetch round has delivered its records with none failing and
   none left waiting: a poll that brings records, or polls that bring
   nothing and between them wait a whole <code>Config.FetchMaxWait</code> with no
   failure, so a quiet topic clears it within about that much receiving,
-  however short the deadlines the application receives under;</li>
+  however short the deadlines the application receives under. A partition
+  whose fetch failed counts as failing, whatever the others deliver,
+  until it brings records, or until franz-go has had time to fetch it
+  again and the failure has not come back. franz-go waits longer after
+  each failure in a row, so an idle partition clears it one to two
+  seconds after a single failure and about seven after a row of them. A
+  fetch that franz-go repeats by itself, because a leader moved for one,
+  is not reported, but the third in a row that finds no such partition on
+  the broker is. A partition whose committed position the group would not
+  give is not consumed until the group assigns it again, and counts as
+  failing until then: close the consumer and open it again;</li>
 <li>a failed commit, a revoke that ran out of <code>RevokeWait</code>, or a start
   position the consumer could not read, or whose commit the group
-  refused, when it opened, its topic not reported by the broker among
-  them, or a sequence start it could not clamp into the log when the
-  group assigned it the partition, until its next commit round commits
-  or finds nothing to commit (every <code>Config.CommitInterval</code>, 250 ms by
-  default, so a health poller can miss it; with a negative interval,
-  <code>Backend.Commit</code> or a revoke's commit);</li>
-<li>a start position <code>EnsureSubscription</code> could not commit, until that
-  subscription works (its next clean <code>EnsureSubscription</code>, a consumer of
-  it opening with a clean start position, or a commit by any consumer of
-  it) or is deleted;</li>
+  refused, when it opened, until the group has assigned it its partitions
+  and a commit round has committed, or found nothing to commit, with no
+  start position left to commit (a round comes every
+  <code>Config.CommitInterval</code>, 250 ms by default, so a health poller can miss
+  it; with a negative interval, <code>Backend.Commit</code> or a revoke's commit). A
+  start position that could not be read at the assignment either is left
+  until the partition's first record;</li>
+<li>a topic that does not exist when its consumer opens, or when the group
+  leaves the consumer without a partition, until the group assigns
+  partitions again with the topic there;</li>
 <li>the consumer's <code>Close</code> clears its own.</li>
 </ul>
 <p>The health stays <code>HealthDegraded</code> while any of them, or a lost link, is
@@ -5333,9 +5534,64 @@ resumes at the log's earliest offset, as the kafka-go driver does, and no
 longer at the start position. That delivers again every record the partition
 still holds, those consumed before the loss among them, which on a topic with
 long retention is a great many: it is the price of never skipping a record.
-The driver then re-bases the partition the way a new assignment does. The records from the reset point on are delivered, and
-a delivery handed out before the loss reports <code>ErrLeaseLost</code> when it is
-settled, because its offset may now name a different record.</p>
+The driver then re-bases the partition the way a new assignment does. Where it
+goes on depends on the group's position, the offset below which you have settled
+every record:</p>
+<ul>
+<li><strong>The position is at or above the offset franz-go went back to.</strong> The records
+  from that offset on are delivered, and it is committed as the group's position
+  first. A topic that is deleted takes the group's positions with it, and nothing
+  used to give the group one in the new log before a record of it was settled, so
+  a rebalance in between could skip the records nobody had settled yet.</li>
+<li><strong>The position is below that offset.</strong> The log still holds a record you have yet
+  to settle, or a new one in its place. The position is committed again first,
+  because a topic that was made again has lost it, and the partition is read again
+  from there. Every record from the position on comes again, those you settled out
+  of order among them, and one that a nack held back comes without the rest of its
+  delay. The consumer used to go on from the offset franz-go went back to, and the
+  first record settled there moved the position past the ones it had not settled,
+  so they were never delivered again.</li>
+</ul>
+<p>Either way, the first record after the loss waits for that commit. When the group
+coordinator does not answer, that takes up to <code>Config.RequestTimeout</code> (30 s by
+default), or until the deadline of your <code>Receive</code> where that is later. A delivery
+handed out before the loss reports <code>ErrLeaseLost</code> when it is settled, because its
+offset may now name a different record, and it moves no position.</p>
+<p>A rebalance can also come before any consumer has seen the new log. The partition
+is then assigned without the position the group had on it. A consumer that knew
+of that position, from its open, an assignment or a commit of its own, starts at
+the beginning of the log, whatever start position it was opened with. It used to
+start at its own start position, by default the end of the log, and skipped the
+records below. The same holds for a topic that is made again after a consumer has
+opened and before the group first assigns it a partition. With topic IDs, though,
+a client that had learnt of the old topic by then receives nothing of the new one,
+as with any topic made again under an open consumer.</p>
+<p>A group that loses its positions while its topic stays looks the same to such a
+consumer, which then reads the whole log again. Kafka deletes or expires a
+group's positions on a topic only while no consumer of the topic is connected,
+so that takes a consumer that was cut off for longer than its session and came
+back. A broker older than Kafka 2.1 also expires a connected group's position on
+a partition it has committed nothing on for <code>offsets.retention.minutes</code>.</p>
+<p>Records of a topic made again without topic IDs are still lost in four cases:</p>
+<ul>
+<li><strong>Another broker leads the new log than led the old one.</strong> Kafka chooses the
+  leaders of a new topic afresh, so this is common on a cluster of several brokers.
+  Reading goes on from where the new log ends at the consumer's next fetch, or from
+  the group's position where that is lower, and the records below it are not
+  delivered.</li>
+<li><strong>The new log has grown past the offset the consumer had read to.</strong> Its next
+  fetch goes on from there, and the records below it are not delivered. Nothing
+  tells the new log from the old one then.</li>
+<li><strong>The new log has had a second leader by the consumer's next fetch.</strong> The leader
+  epochs can then say that the old log was cut where that leader's records begin.
+  Reading goes on from there, or from the group's position where that is lower, and
+  the records below it are not delivered.</li>
+<li><strong>The partition goes to a consumer that knew of no position.</strong> It opened before
+  the group had one, or after the topic was made again and before the group had a
+  position in the new log. It starts where it was asked to: with <code>StartLatest</code>,
+  where the log ended when it opened.</li>
+</ul>
+<p>Close a topic's consumers before you delete it and make it again.</p>
 <p><code>Attempt</code> is 1 on a first delivery, rises on an in-place retry, and comes from
 the <code>iqmq-attempts</code> header on a retry topic. A record redelivered because its
 offset was never committed arrives looking exactly like a first delivery, which
@@ -5490,6 +5746,46 @@ So a context that ends during the coordinator lookup, the connection's set-up
 or a <code>GroupTransactSession</code>'s offset commit reads as unknown too, although no
 EndTxn was written. A context that has already ended when the records are
 flushed is still a definite failure, because the commit then sends nothing.</p>
+<p>A commit that no broker has answered is not an aborted one. The broker may have
+committed the transaction, so <code>x/kafkatx</code> does not abort it, and running the work
+again could write the batch twice. franz-go holds such a commit, whether or not it
+was sent, and takes nothing else for the transaction until a broker answers. What
+to do depends on what you hold:</p>
+<ul>
+<li><strong><code>Tx.Do</code>: give it a context with a deadline.</strong> <code>Do</code> asks for the commit again
+  until a broker answers or the context ends. If the context ends first, <code>Do</code>
+  reports <code>ErrSettlementUnknown</code>, even when the commit was never sent, and the next
+  <code>Begin</code> or <code>Do</code> on the client asks for that commit once more before it starts.
+  While no broker answers, that <code>Begin</code> is refused with <code>CodeUnavailable</code>, which is
+  retryable. An abort that got no answer is finished in the same way. A client you
+  built yourself needs <code>kafkatx.TrackRecords()</code> for this.</li>
+<li><strong>A <code>Tx</code> that you commit yourself: call <code>Commit</code> again</strong>, with a context that has
+  not ended. It asks for the same commit again, and nil means that the transaction
+  committed. <code>CodeUnavailable</code> means that the commit has not been sent. Any other
+  failure without an answer leaves the outcome unknown. Until a broker answers,
+  <code>Abort</code> and every <code>Begin</code> on the client are refused with <code>CodeConflict</code>.</li>
+<li><strong>A <code>Session</code>: close it and build a new one</strong>, with the same group and
+  transactional id. The new session starts at the offsets the broker holds for the
+  group, so it reads the input again only if the transaction did not commit. The
+  old session is over: every later <code>Do</code> is refused with <code>CodeConflict</code> before your
+  function runs, because it would hand out the same input again. Poll the new
+  session inside its first <code>Do</code>. A session that polls before that can wait for the
+  broker to time out the transaction the old one left open, which takes
+  <code>kgo.TransactionTimeout</code>, 40 seconds by default.</li>
+</ul>
+<p><code>CodeConflict</code> wrapping <code>INVALID_TXN_STATE</code> means that the transaction did not
+commit. The broker timed it out before the commit arrived, for one. The producer's
+id has then failed for good, and every <code>Begin</code> on the client is refused: close the
+client and open a new one. A fence and an authorisation refusal need a new client
+too. A <code>Begin</code> that could not ask for the id, because the connection ended, is
+<code>CodeUnavailable</code> and retryable: the next one on the client asks again.</p>
+<p>franz-go sends an end again after most failures until the coordinator answers it,
+so <code>Commit</code> and <code>Abort</code> on a context with no deadline wait for as long as the
+coordinator is away. It gives up at once on a broker certificate that does not
+verify, on a proxy that refuses the connection, on a coordinator lookup answered
+<code>UNKNOWN_SERVER_ERROR</code>, and on a server that has hung up on every new connection
+for a minute. A <code>Session</code> is over once a context ends inside its end, so use its
+context to shut it down and not to bound one transaction.</p>
 <p>A transactional producer refuses to open a publisher with
 <code>PublisherConfig.Batching</code>, with <code>CodeInvalidConfig</code>, whether the driver opened
 the producer or you handed it to <code>OpenWithClient</code>. Such a publisher holds an

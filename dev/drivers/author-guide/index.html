@@ -4192,6 +4192,37 @@ type-asserts each one once, when it builds the client (<code>AdminBackend</code>
 <p>Implement the ones your broker has. Leave out the ones it does not: the core's
 answer to a missing interface is <code>ErrUnsupported</code>, which is the correct and
 honest behaviour, and the conformance kit will check that it happens.</p>
+<p>If your <code>Extend</code> adds to what is left of the lease, as the SQS driver's does,
+give the settler one more method:</p>
+<div class="highlight"><pre><span></span><code><span class="nx">Keep</span><span class="p">(</span><span class="nx">ctx</span><span class="w"> </span><span class="nx">context</span><span class="p">.</span><span class="nx">Context</span><span class="p">,</span><span class="w"> </span><span class="nx">d</span><span class="w"> </span><span class="o">*</span><span class="nx">mq</span><span class="p">.</span><span class="nx">DriverDelivery</span><span class="p">,</span><span class="w"> </span><span class="nx">by</span><span class="w"> </span><span class="nx">time</span><span class="p">.</span><span class="nx">Duration</span><span class="p">)</span><span class="w"> </span><span class="kt">error</span>
+</code></pre></div>
+<p><code>Keep</code> has the lease end no sooner than <code>by</code> from now, and leaves one that ends
+later as it is. Where a settler has it, the runner's lease scheduler calls it
+instead of <code>Extend</code>; <code>Delivery.Extend</code> still calls <code>Extend</code>. The scheduler extends
+a lease again and again, and what was left would stay on top each time. The lease
+of a message held for hours would grow by hours, and nobody would get that message
+for as long if the process died. A driver that counts <code>by</code> from now needs no
+<code>Keep</code>. The SPI has no name for this method yet, so nothing tells you about a
+mistake in its signature except a test.</p>
+<p>A source may have two more methods, for which the SPI has no name yet either:</p>
+<ul>
+<li><code>RequeueWithdraws() bool</code> says that a requeue of one delivery has the source take
+  back others that still wait in it, and that the broker counts one more attempt for
+  each of those, as on an SQS FIFO queue.</li>
+<li><code>DropsAfter() int</code> says after how many deliveries the broker drops a message for
+  good, as JetStream does at the consumer's <code>MaxDeliver</code>. Return zero if it never does,
+  or if it dead-letters the message. A run hands the last delivery of a message to its
+  handler even when the lease is over, because nobody else would get that message. If
+  your source drops deliveries whose lease ran out while they waited in it, have it
+  keep these.</li>
+</ul>
+<p>A wrapper around a source has to pass both on. One that embeds <code>mq.Source</code> hides
+them, and the run then costs messages an attempt, or loses them, before a handler
+has seen them.</p>
+<p>A call to <code>Extend</code> or <code>Keep</code> that the runner makes ends at its context's
+deadline, which is half of what is left of the lease. Return when it does: the
+runner counts the lease as lost from then on, and has the message go back to the
+broker while there is time.</p>
 <p><code>SinkConfig</code> tells a sink what it is opened for. <code>Batching</code> says the
 publisher batches in the core, so each <code>PublishAsync</code> reaches the sink in a
 batch, after the caller's call has returned. A sink that needs every

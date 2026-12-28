@@ -4299,7 +4299,7 @@
 <tr>
 <td><code>nats</code></td>
 <td>github.com/nats-io/nats.go</td>
-<td><code>github.com/nats-io/nats.go@v1.55.0</code></td>
+<td><code>github.com/nats-io/nats.go@v1.56.0</code></td>
 <td>core NATS at-most-once: server round-trip via Flush, no store</td>
 </tr>
 </tbody>
@@ -4308,9 +4308,9 @@
 <p>Checked while building the native baselines; re-verify when a pin moves.</p>
 <ul>
 <li><strong>delivery guarantee.</strong> Core NATS is at-most-once with no store and no per-message acknowledgement: a publish is only known to have reached the server after a round trip (Conn.Flush), and a subscription that is not connected when a message is published never sees it.
-  <em>Verified against: nats.go v1.53.1 nats.go Conn.Flush; NATS core documentation.</em></li>
+  <em>Verified against: nats.go v1.56.0 nats.go Conn.Flush; NATS core documentation.</em></li>
 <li><strong>max payload.</strong> The server advertises its max_payload in the INFO it sends on connect and the client rejects larger publishes locally with ErrMaxPayload; the default is 1 MiB, so payload limits are a server setting, not a client constant.
-  <em>Verified against: nats.go v1.53.1 nats.go (Conn.MaxPayload, ErrMaxPayload); nats-server default.</em></li>
+  <em>Verified against: nats.go v1.56.0 nats.go (Conn.MaxPayload, ErrMaxPayload); nats-server default.</em></li>
 </ul>
 <h2 id="topic-subscription-mapping">Topic / subscription mapping<a class="headerlink" href="#topic-subscription-mapping" title="Permanent link">&para;</a></h2>
 <table>
@@ -4440,7 +4440,8 @@ thrown away. What this does and does not promise:</p>
   refusal and the PONG hides it: a refusal of another subject, a refused
   subscription, a slow consumer, the subscription limit. With several
   publishers refused on different subjects at once, about half the refusals
-  went unreported in a test. Health still reports every refusal.</li>
+  went unreported in a test. Health still reports each of them, except on a
+  topic named like a JetStream look-up (<a href="#reconnect">Reconnect</a>).</li>
 <li>A <code>CodeForbidden</code> names the subject, not the message. Where permission
   depends on more than the subject, two publications to it can be answered
   differently and the refusal is read as both: with response permissions
@@ -4780,6 +4781,14 @@ opened; the backend used to stay <code>Degraded</code> on a working connection u
 later reconnection. A slow consumer on a subscription the backend did not
 open, yours or another backend's on the same connection, is not the
 backend's: it neither degrades its health nor counts in its <code>SlowConsumers</code>.</p>
+<p>A refusal for permissions makes health <code>Degraded</code> until the next reconnection,
+on every client of the connection, whichever caused it. A refused JetStream
+look-up does not, one to a subject that ends in <code>.STREAM.NAMES</code>,
+<code>.STREAM.INFO.&lt;stream&gt;</code> or <code>.CONSUMER.INFO.&lt;stream&gt;.&lt;consumer&gt;</code>: the JetStream
+client that asked goes on without the answer or returns <code>CodeForbidden</code>, and
+nothing of the Core client's fails. The subject alone decides, so a message
+refused on a topic whose subject ends like one is not in health either, and its
+<code>Publish</code> still returns <code>CodeForbidden</code>.</p>
 <p>What this leaves on your connection:</p>
 <ul>
 <li>One set of the driver's handlers, in front of yours, serves every backend of
@@ -4948,28 +4957,51 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
    connection it owns, and nats.go writes what is buffered before it closes the
    socket. <code>Config.DrainTimeout</code> is nats.go's bound on a drain you start
    yourself on <code>Backend.Conn()</code>.</li>
-<li><strong><code>Open</code> stops dialling at its context's deadline, not at a cancellation.</strong>
-    nats.go's connect takes no context, so a context with a deadline dials
-    through the driver's own dialer, which holds the dial, the TLS handshake
-    of a wss:// address and the wait for the server's first answer to that
-    deadline. A cancellation without a deadline ends none of them:
-    <code>Config.ConnectTimeout</code> bounds the dial and the first answer for each
-    server, so a server that accepts the connection and never answers holds
-    <code>Open</code> that long, and nothing bounds a wss:// handshake. A connection
-    opened under a deadline keeps that dialer for its reconnections, which
-    wait up to <code>ConnectTimeout</code> for each address a host name resolves to,
-    where nats.go's own dialer shares it between them.</li>
+<li><strong><code>Config.ConnectTimeout</code> is for each server, not for <code>Open</code>.</strong> It bounds
+    the dial, and then again the time the server takes to make the connection,
+    its TLS and websocket handshakes included. So <code>Open</code> with three servers
+    that accept the connection and never answer takes three times as long.
+    What bounds the whole call is the context you give <code>Open</code>. When that ends,
+    <code>Open</code> ends with the context's own error: <code>CodeCanceled</code>, which is not
+    retryable, or a retryable <code>CodeDeadlineExceeded</code>. The look-up of a host
+    name has the resolver's limits in place of <code>ConnectTimeout</code>, and the
+    context ends it too. A reconnection has the same bounds and belongs to no
+    context. A connection handed to <code>OpenWithClient</code> keeps the dialler it was
+    built with. nats.go sets no deadline on the TLS handshake of a wss://
+    address, so on such a connection a server that accepts a reconnection and
+    never answers holds every publication and <code>Close</code> for as long as it keeps
+    the socket open. Give the connection a dialler that sets a deadline on
+    each new socket (<code>nats.SetCustomDialer</code>): nats.go clears it once it has
+    connected.</li>
 <li><strong>A TLS handshake the link cuts is retryable; one a certificate refuses is
     not.</strong> nats.go reports every failed handshake as one TLS error. A
-    handshake that <code>Open</code>'s deadline ends is a retryable
-    <code>CodeDeadlineExceeded</code>, and one the server resets or closes part way is a
-    retryable <code>CodeUnavailable</code>, as the same cut before TLS is. A certificate
-    or a TLS alert either end refuses stays a <code>CodeUnavailable</code> that is not
-    retryable, and so does a connection the server closes right after a
-    handshake that completed, because that is how a proxy refuses a client
-    certificate. nats.go says so only in its message, so that one rule rests on
-    the message. Every handshake failure used to be the last kind, so a caller
-    that retries only what is retryable gave up on a server restarting.</li>
+    handshake that <code>Open</code>'s deadline or <code>Config.ConnectTimeout</code> ends is a
+    retryable <code>CodeDeadlineExceeded</code>, and one the server resets or closes part
+    way is a retryable <code>CodeUnavailable</code>, as the same cut before TLS is. A
+    certificate or a TLS alert either end refuses stays a <code>CodeUnavailable</code>
+    that is not retryable, and so does a connection the server closes right
+    after a handshake that completed, because that is how a proxy refuses a
+    client certificate. nats.go says so only in its message, so that one rule
+    rests on the message. Every handshake failure used to be the last kind, so
+    a caller that retries only what is retryable gave up on a server
+    restarting.</li>
+<li><strong>With TLS, list more than one server.</strong> A NATS server greets in plaintext,
+    before the TLS handshake, and names its cluster's other servers there.
+    Anybody on the network path can write that list, so a client that uses TLS
+    ignores it (nats.go v1.56.0; the release before dialled what it named, and
+    a stranger's server with a good certificate for its own name was sent the
+    client's credentials). Such a client learns the cluster's servers from the
+    list sent inside TLS: right after it connects to nats-server 2.12 or later,
+    and from an older server only when the cluster next changes. So a client
+    given one address has nothing to fail over to while it opens. <code>Open</code> fails
+    if that server is at its <code>max_connections</code> or shows a certificate that does
+    not name the address, and with an older server a reconnection can have
+    nowhere else to go either. The failure at <code>max_connections</code> is retryable: a
+    <code>CodeResourceExhausted</code>, or a <code>CodeUnavailable</code> if the server closed the
+    connection before the client read why. Put several of the cluster's servers
+    in <code>Config.Addrs</code>, by the names in their certificates. For servers listed
+    by IP address, set <code>Config.TLS.ServerName</code> to a name every one of the
+    certificates carries.</li>
 </ol>
 <h2 id="maturity-tier">Maturity &amp; tier<a class="headerlink" href="#maturity-tier" title="Permanent link">&para;</a></h2>
 <p>See the pinned client version and the module tests when evaluating this driver.</p>
@@ -5015,8 +5047,20 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <td>a request nats.go refused before writing it stays a definite <code>Closed</code></td>
 </tr>
 <tr>
-<td><code>TestOpenEndsTheDialAtItsContextsDeadline</code> / <code>TestOpensDeadlineDoesNotOutliveOpen</code></td>
-<td><code>Open</code> against a server that never answers returns at its context's deadline, and the connection it made is not held to that deadline once <code>Open</code> has returned, for a write or a reconnection</td>
+<td><code>TestOpenEndsTheDialAtItsContextsDeadline</code> / <code>TestCancellingOpenEndsTheDial</code> / <code>TestACancelledOpenEndsItsNameLookup</code></td>
+<td><code>Open</code> against servers that never answer returns as its context ends, at a deadline or a cancellation, with the context's own error, and so does the look-up of a server's name</td>
+</tr>
+<tr>
+<td><code>TestConnectTimeoutEndsAHandshakeNobodyAnswers</code> / <code>TestConnectTimeoutEndsAHandshakeThatIsTooSlow</code> / <code>TestAReconnectionNobodyAnswersLetsGoAfterConnectTimeout</code></td>
+<td>a server that accepts a connection and never answers, or whose answers add up to more than <code>Config.ConnectTimeout</code>, holds <code>Open</code>, and at a reconnection a publication and <code>Close</code>, for no longer than that, at a wss:// address too</td>
+</tr>
+<tr>
+<td><code>TestOpensDeadlineDoesNotOutliveOpen</code></td>
+<td>the connection an <code>Open</code> made answers once <code>Open</code>'s context has ended and <code>Config.ConnectTimeout</code> has passed, before and after a reconnection</td>
+</tr>
+<tr>
+<td><code>TestTheDialerTriesEveryAddressOfAName</code> / <code>TestTheAddressesOfANameShareConnectTimeout</code> / <code>TestAConnectionHandedOverKeepsItsOwnDialer</code></td>
+<td>a host name stands for all of its addresses, which share one <code>ConnectTimeout</code>, and a connection the caller built goes on dialling through the caller's dialler</td>
 </tr>
 <tr>
 <td><code>TestAServerThatStopsReadingFailsTheWriteAfterWriteTimeout</code></td>
@@ -5075,6 +5119,10 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <td>a publication or a request the server discards for permissions is a definite <code>Forbidden</code>, a request ends when the refusal arrives, and a stale refusal is not read as a new one</td>
 </tr>
 <tr>
+<td><code>TestHealthHearsNoRefusalOfAJetStreamLookUp</code></td>
+<td>health stays <code>Ready</code> after a refused look-up of a JetStream client on the connection, behind any API prefix or domain, and not after a refusal of another request or of a message</td>
+</tr>
+<tr>
 <td><code>TestASubscriptionThePermissionsRefuseIsForbidden</code></td>
 <td>a consumer of a topic the server will not let it subscribe to fails to open with a definite <code>Forbidden</code></td>
 </tr>
@@ -5097,6 +5145,14 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <tr>
 <td><code>TestATLSHandshakeTheLinkCutIsRetryable</code></td>
 <td>a TLS handshake a reset or <code>Open</code>'s deadline ends is retryable, and one a certificate refuses, or the server closes once it is done, is not</td>
+</tr>
+<tr>
+<td><code>TestATLSClientDialsNoServerNamedOnlyInThePlaintextGreeting</code></td>
+<td>a server added to the plaintext greeting of a TLS connection is never dialled and never sees the credentials, at the first <code>Open</code> and at a reconnection</td>
+</tr>
+<tr>
+<td><code>TestAServerAtItsConnectionLimitIsRetryable</code></td>
+<td><code>Open</code> refused with the server's <code>maximum connections exceeded</code> is a retryable <code>ResourceExhausted</code>, with and without TLS</td>
 </tr>
 <tr>
 <td><code>TestAReplyToUnderTheSubjectPrefixIsAnswered</code> / <code>TestANativeResponderAnswersAPrefixedReplyTo</code> / <code>TestTheReqReplyPackageWorksUnderASubjectPrefix</code> / <code>TestAReplyToTooLongForThePrefixIsRefused</code></td>

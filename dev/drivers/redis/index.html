@@ -4677,7 +4677,9 @@ client the driver dials now reads under the longer of <code>Block</code> and
 <code>DurableTimeout</code>, plus <code>DialTimeout</code>. A go-redis client handed to
 <code>OpenWithClient</code> keeps its own <code>ReadTimeout</code>, and the driver fits
 <code>DurableTimeout</code> inside it as it fits <code>Block</code>: a default one is shortened, and
-one you set that does not fit is refused when the backend opens.</p>
+one you set that does not fit is refused when the backend opens. On a client
+built without a <code>ReadTimeout</code> neither is shortened or refused, and the driver's
+commands get a timeout that fits both (<a href="../goredis/#config-dsn">goredis</a>).</p>
 <p><strong>A command whose dial connected nowhere was never written</strong>, so its failure
 is definite and retryable: a publication may be repeated, and a settlement
 leaves the delivery settleable. Both clients answer commands with such a
@@ -4771,7 +4773,9 @@ entries, and cannot expire one message out of the middle.</p>
   side something keeps open, such as a proxy or a load balancer. <code>Fetch</code>
   returns a retryable <code>Unavailable</code>, <code>Health</code> goes <code>Degraded</code>, and the next
   <code>Fetch</code> reads on another connection. On go-redis the client's <code>ReadTimeout</code>
-  ends the read and the failure is reported the same way. Until then, from a
+  ends the read (on a client you built without one, the timeout the driver
+  gives <a href="../goredis/#config-dsn">its own commands</a>) and the failure is reported
+  the same way. Until then, from a
   second after the block, the source's sweep claims nothing, so expired
   messages go to the consumers that are fetching. Earlier versions waited for
   the answer for good on rueidis when the <code>Fetch</code> had no deadline, with

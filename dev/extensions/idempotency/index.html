@@ -4060,7 +4060,9 @@ before the handler runs. Its claim is released for the next offer, and
 <code>mq.SettlementManual</code> too. It commits the claim only when the handler returned
 nil and either acked the delivery or left it to the runner. A handler that
 nacks or rejects its own delivery and returns nil has asked for the message
-again, so its claim is aborted and the redelivery is processed.</p>
+again, so its claim is aborted and the redelivery is processed. Return the error
+if that call fails: nothing was settled then, and a handler that drops the error
+and returns nil counts as done.</p>
 <p>The middleware decides as your handler returns and cannot see a settlement
 made after that. Under <code>mq.SettlementManual</code> your handler may keep the
 delivery and settle it later (<code>d.HandlerSettles()</code> reports that), so one it

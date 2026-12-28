@@ -4389,7 +4389,7 @@
 <tr>
 <td><code>jetstream</code></td>
 <td>github.com/nats-io/nats.go</td>
-<td><code>github.com/nats-io/nats.go@v1.55.0</code></td>
+<td><code>github.com/nats-io/nats.go@v1.56.0</code></td>
 <td>JetStream PubAck from a file-backed stream (R1)</td>
 </tr>
 </tbody>
@@ -4398,9 +4398,9 @@
 <p>Checked while building the native baselines; re-verify when a pin moves.</p>
 <ul>
 <li><strong>per-message TTL and schedules.</strong> The client exposes per-message TTL as the Nats-TTL header (jetstream.MsgTTLHeader) and message schedules as a schedule header taking an @at timestamp, an @every duration or a cron expression, gated by StreamConfig.AllowMsgSchedules; TTL needs a 2.11+ server and schedules a 2.12+ server, and the harness pins nats 2.14.6.
-  <em>Verified against: nats.go v1.53.1 jetstream/message.go:210,220-232 and jetstream/stream_config.go:211; conformance/harness/images.go.</em></li>
+  <em>Verified against: nats.go v1.56.0 jetstream/message.go:210,220-232 and jetstream/stream_config.go:219; conformance/harness/images.go.</em></li>
 <li><strong>deduplication and progress.</strong> Publish deduplication uses the Nats-Msg-Id header (jetstream.MsgIDHeader) against the stream's duplicate window, and a consumer extends its ack wait with Msg.InProgress rather than a lease API.
-  <em>Verified against: nats.go v1.53.1 jetstream/message.go:169,378.</em></li>
+  <em>Verified against: nats.go v1.56.0 jetstream/message.go:169,390.</em></li>
 </ul>
 <h2 id="topic-subscription-mapping">Topic / subscription mapping<a class="headerlink" href="#topic-subscription-mapping" title="Permanent link">&para;</a></h2>
 <table>
@@ -4617,7 +4617,11 @@ settings:</p>
 <td>nothing: a pull asks for no byte limit, which it never refuses</td>
 </tr>
 <tr>
-<td><code>MaxDeliver</code>, <code>DeliverPolicy</code>, <code>ReplayPolicy</code>, <code>InactiveThreshold</code>, <code>Description</code>, <code>Metadata</code>, a pause</td>
+<td><code>MaxDeliver</code></td>
+<td>the delivery with that number is a message's last. The consumer hands it out even when its lease is over, unless it closes first (see <a href="#consume-path">Consume path</a>). Messages the consumer cannot decode never hold its window for good, because the server gives each one up after that many deliveries (see <a href="#dead-letter-queue">Dead-letter queue</a>)</td>
+</tr>
+<tr>
+<td><code>DeliverPolicy</code>, <code>ReplayPolicy</code>, <code>InactiveThreshold</code>, <code>Description</code>, <code>Metadata</code>, a pause</td>
 <td>nothing: they are the server's to act on</td>
 </tr>
 </tbody>
@@ -4815,21 +4819,32 @@ starts the client library's <code>Consume</code> loop, whose callback pushes int
 because it is three numbers at once: the ring's capacity, the client's
 <code>PullMaxMessages</code>, and the consumer's <code>MaxAckPending</code>. Blocking in the callback
 therefore stops the <strong>server</strong>, not just the client.</p>
-<p>The callback blocks only for live deliveries. When nobody has fetched for a
-lease, the server sends every record again, and each redelivery supersedes the
-copy waiting in the ring. A ring full of copies that were superseded, or whose
-lease ran out there, is emptied of them before the callback waits for room, so
-the redeliveries take their place.</p>
+<p>All consumers of one subscription share its durable, and so that one
+<code>MaxAckPending</code>. A consumer that holds as many messages as it allows leaves the
+others with nothing: with slow handlers until it has worked through them, and with
+a handler that hangs until the server takes the messages back, which is after one
+<code>AckWait</code> for the handler's own and <a href="../../concepts/acks-and-leases/#the-wait-for-a-worker-counts-too">later for those waiting behind
+it</a>. Where several
+consumers share a subscription, raise the durable's <code>MaxAckPending</code> to the sum of
+their <code>Prefetch</code> (<a href="#durable-consumer-names">Durable consumer names</a> has the
+command).</p>
+<p>The callback blocks only for deliveries that are still live or a message's last.
+When nobody has fetched for a lease, the server sends every record again, and
+each redelivery supersedes the copy waiting in the ring. A ring full of copies
+that were superseded, or whose lease ran out there, is emptied of them before the
+callback waits for room, so the redeliveries take their place. Last deliveries
+stay in the ring, because no redelivery follows them.</p>
 <p>The callback also waits when the token table is full, which happens on a
 durable with an unlimited <code>MaxAckPending</code> once the caller holds the prefetch.
 It used to nak the delivery, and the server sent it straight back, tens of
 thousands of times a second. The client library counts a message off only once
 the callback returns, so a waiting callback stops it pulling, unless it
 reconnects or its consume loop pulls again (see the stale-ack guard below). The
-wait ends when a slot is freed, when the source closes (the message is naked),
-or when the message's lease reaches the stale-ack guard. A message given up
-that way is not naked, because the server may already have sent it to another
-consumer, and it counts in <code>Backend.SupersededDeliveries</code>.</p>
+wait ends when a slot is freed, when the source closes (the message is naked if
+its lease still runs), or when the message's lease reaches the stale-ack guard,
+unless this is its last delivery. A message given up that way is not naked,
+because the server may already have sent it to another consumer, and it counts in
+<code>Backend.SupersededDeliveries</code>.</p>
 <p><code>Fetch</code> is one blocking wait, then a non-blocking take of everything the ring
 holds — which is what makes <code>FeatureBatchReceive</code> true — and then one filter.
 The filter is not optional. <code>MaxAckPending</code> counts unacknowledged <strong>messages</strong>,
@@ -4841,6 +4856,23 @@ A delivery whose token went stale while it waited is dropped here, and
 <code>Backend.SupersededDeliveries</code> counts them. So is one whose lease ran out while
 it waited, because the settler would refuse it for the same reason. A deployment
 that sees that counter climb raises <code>AckWait</code>.</p>
+<p><strong>The last delivery of a message is handed out late instead.</strong> After <code>MaxDeliver</code>
+deliveries the server sends a message to nobody, so without this copy it would be
+lost. Your handler, or your <code>Receive</code>, may then get a message whose <code>LeaseExpires</code>
+is in the past. <code>Ack</code>, <code>Nack()</code> and <code>Extend</code> fail with <code>mq.ErrLeaseLost</code> then, but
+<code>Reject</code> still copies it to <code>Config.DeadLetterTopic</code>, unless an <code>Ack</code> or a <code>Nack()</code>
+of the same delivery has failed first. The server does not send it again, so what
+your handler does with it is final. On a stream with work-queue or interest
+retention the original stays in the stream. One that still waits here when the
+consumer closes reaches no handler.</p>
+<p>A handler that hangs for longer than <code>MaxDeliver</code> leases can leave many of these
+behind. The server no longer counts them and sends others in their place, so about
+three prefetches wait in the consumer, or about five if its connection comes back
+meanwhile. What comes after them is late as well, until the backlog is gone or the
+handlers have caught up. They catch up where <code>Prefetch</code> × the time a handler takes ÷
+the concurrency stays below <code>MaxDeliver</code> × <code>AckWait</code>. With the default prefetch and
+lease, a <code>MaxDeliver</code> of 1 and 1 worker, that is anything faster than 230ms a
+message. <code>mq.WithLeaseExtension</code> avoids all this on a durable the driver made.</p>
 <p>All four start positions exist: <code>StartLatest</code> is <code>DeliverNew</code>, <code>StartEarliest</code> is
 <code>DeliverAll</code>, <code>StartAt</code> is <code>DeliverByStartTime</code> and <code>StartAtSequence</code> is
 <code>DeliverByStartSequence</code>. A start sequence of zero is refused — JetStream stream
@@ -4906,9 +4938,9 @@ active — which is the ring's leftovers <em>and</em> everything the source hand
 core that was never settled. None of these naks a message whose lease has
 reached the stale-ack guard, because the server may already have sent the
 record to another consumer and the nak would make it deliverable again under
-that consumer's handler. It comes back when the server's lease ends instead.
-The sweep of the token table counts it in <code>Backend.StaleSettlements</code>, and the
-callback counts one it drops before the ring in
+that consumer's handler. It comes back when the server's lease ends instead,
+unless that was its last delivery. The sweep of the token table counts it in
+<code>Backend.StaleSettlements</code>, and the callback counts one it drops before the ring in
 <code>Backend.SupersededDeliveries</code>. Abandoning instead would lose nothing, because
 the server redelivers after <code>AckWait</code>, but on a thirty-second default it is the
 difference between a restart that resumes and one that appears to hang.</p>
@@ -4932,10 +4964,12 @@ nats.go still reconnects meanwhile, because those closes need the connection,
 so a publication made during a reconnection still waits for its PubAck up to
 <code>Config.PublishTimeout</code>, as before. <code>Client.Shutdown</code> drains its consumers
 side by side, and calls <code>BeginClose</code> once every handle's own shutdown has
-returned and the publishers have shut down, right before <code>Backend.Close</code>;
-behind a consumer still draining under a longer bound another caller gave
-it, the publishers stay open until that drain has ended, is stuck or has been
-cut short by a <code>Close</code>, and <code>BeginClose</code> comes only then.</p>
+returned and the publishers have shut down. A shutdown can return at its bound
+with the driver still closing that handle's source or sink; <code>Backend.Close</code>
+then follows once those closes have ended. Behind a consumer still draining
+under a longer bound another caller gave it, the publishers stay open until
+that drain has ended, is stuck or has been cut short by a <code>Close</code>, and
+<code>BeginClose</code> comes only then.</p>
 <p><strong>One window a <code>Close</code> cannot reach.</strong> A pull consumer's request is outstanding
 for a whole batch, and <code>nats.go</code> drops what arrives after it unsubscribes, so
 messages the server had already put on the wire towards the dying subscription
@@ -5015,11 +5049,14 @@ message is gone. So every delivery also carries a local lease: the durable's
 <code>AckWait</code> (or its <code>BackOff</code> step for the delivery) from its arrival, moved by
 each successful <code>Extend</code>. An ack, a nak, a
 <code>+TERM</code> or the <code>+TERM</code> after a dead-letter copy is refused with <code>ErrLeaseLost</code>,
-and nothing is written, once the lease is within a guard of ending. The guard is
-a fifth of the lease and never more than 500ms. It covers the time the delivery
-took to arrive and the time the settlement will take to reach the server:
-refusing a little early costs a redelivery, and accepting late costs the
-message. A delivery whose lease runs out in the fetch ring is dropped there.</p>
+and nothing is written, once the lease is within a guard of ending. The copy that
+a <code>Reject</code> makes of a message's last delivery is the exception (<a href="#dead-letter-queue">Dead-letter
+queue</a>). The guard is a fifth of the lease and never more than
+500ms. It covers the time the delivery took to arrive and the time the settlement
+will take to reach the server: refusing a little early costs a redelivery, and
+accepting late costs the message. A delivery whose lease runs out in the fetch ring
+is dropped there, unless it is the message's last (<a href="#consume-path">Consume
+path</a>).</p>
 <p>The arrival is the earliest moment the message can have reached the client
 library, which is not always when the consume callback is handed it. nats.go
 hands a subscription's messages over one at a time, so a message that arrives
@@ -5037,8 +5074,9 @@ than the server's by as long as the callbacks before the pause took. In a test
 that stopped the process for 60ms at random moments, about one stop in 25
 landed there. Losing a message this way takes a long block, a throttle at that
 moment, and an ack that arrives after the server's lease has ended while
-another consumer holds the redelivery. A delivery whose lease ran out in the library is dropped before
-it reaches the ring, and counted with the superseded ones.</p>
+another consumer holds the redelivery. A delivery whose lease ran out in the
+library is dropped before it reaches the ring and counted with the superseded ones,
+unless it is the message's last.</p>
 <p>How many can have been ahead of it is nats.go's pull accounting. The library
 asks for at most a prefetch more than it has counted off, and counts a message
 off only once the callback returns, so at most the prefetch less one are ahead
@@ -5050,24 +5088,144 @@ every missed heartbeat its consume loop reports (a reconnection during a block
 re-arms the heartbeat check, which then fires every 30 seconds while the
 callback stays blocked) and at a change of the consumer's leader, where it
 sets its count to zero and so forgets what it already holds. Each of those
-adds a prefetch to the count for good, so more than two prefetches can queue
-behind one long block. The reconnections are read off the connection itself,
-so a connection handed to <code>OpenWithClient</code> is counted the same way.</p>
-<p>The count never goes down, because nothing tells the driver when the
-library's extra requests have been used up, and that has a cost. After the
-first of those events, a long callback (a wait for a token slot, a dead-letter
-PubAck) cuts the lease of the fresh message after it again, for the rest of
-the source's life. On a durable bound with a <code>MaxAckPending</code> above the
-prefetch, where the callback waits for a slot as a matter of course, the cut
-grows with every event. Once the prefetch less one, plus a prefetch per
-event, reaches the number of messages the source settles in one lease, fresh
-messages are dropped without a nak, in cycles, and each drop uses a
-<code>MaxDeliver</code> attempt. A missed heartbeat counts even when its re-pull never
-reached a consumer: during a JetStream outage the library misses one every 30
-seconds and the server answers each re-pull with a 503, which the library
-reports without correcting its own count, and the driver cannot tell those
-re-pulls from ones the server took. Reopening the source starts the count
-again.</p>
+adds a prefetch to the count, so more than two prefetches can queue behind one
+long block. The reconnections are read off the connection itself, so a
+connection handed to <code>OpenWithClient</code> is counted the same way. A missed
+heartbeat counts even when its re-pull never reached a consumer: during a
+JetStream outage the library misses one every 30 seconds and the server answers
+each re-pull with a 503, which the library reports without correcting its own
+count, and the driver cannot tell those re-pulls from ones the server took.</p>
+<p>The library never takes such a request back. When one expires it asks again for
+what the request still wanted. So the count stays up for as long as the consume
+loop runs, and a long callback (a wait for a token slot, a dead-letter PubAck)
+can cut the lease of more messages than it held up.</p>
+<p>On a durable that the driver made and that has no <code>MaxDeliver</code>, that is all it
+costs. The <code>MaxAckPending</code> there is the prefetch, so the server sends no more
+however much the library asks for. On a durable whose <code>MaxAckPending</code> is above the
+consumer's prefetch (an operator made it, or the prefetch has been lowered since)
+or has no limit, the extra messages queue in the library with their leases running.
+Two reconnections used to stop a consumer there, with the default lease and
+prefetch, a <code>MaxAckPending</code> of 1000 and a handler that takes 50ms: every message
+reached its handler with its lease spent, every ack was refused, and the backlog
+stood still until the source was reopened.</p>
+<p>So on such a durable the driver starts a new consume loop once messages have
+waited in the library for half a lease. After a single event it waits until a
+message would spend its lease in the library and the ring, because up to there a
+loop that stays loses nothing. And it goes sooner, after a quarter of a lease,
+where a new loop costs next to nothing: when at least as many messages wait at
+the server as the library has asked for, the <code>MaxAckPending</code> has room for them
+all, and no other consumer of the durable gets any.</p>
+<p>The new loop asks for one prefetch, and the count starts again with it. It
+starts once the old one has handed over everything it held, so what the library
+had already received stays in order. It has a cost of its own:</p>
+<ul>
+<li>What the old loop held can still be late: its lease ends before the consumer
+  has it, and the server sends it again. In tests with those settings, that was
+  about 590 of 3,000 messages sent at once after 8 or more reconnections, and
+  about 900 while somebody subscribed to every inbox. With no <code>MaxAckPending</code> the
+  server sends everything the library has asked for at once, and about 2,300 were
+  late after 20 or more reconnections.</li>
+<li>What the server sends to a loop as it ends can reach nobody. Such a message
+  comes out of its place and as a second attempt, up to one lease later, as it
+  does at a <code>Close</code>. In a cluster more messages are on their way at any moment,
+  and a server with gateways or leafnodes can send to a loop that has gone for up
+  to two seconds. While somebody subscribes to every inbox (<code>nats sub "&gt;"</code> does),
+  the server goes on answering the old loop's requests until they expire, for up
+  to 30 seconds.</li>
+<li><strong>With a <code>MaxDeliver</code> of 1, a message that reaches nobody is lost.</strong> It has used
+  its one attempt, so the server does not send it again. In the same tests that
+  was one of the 3,000 at most, and up to about 590 while somebody subscribed to
+  every inbox. What the old loop held is not lost, but it can reach your handler
+  too late to be acknowledged (<a href="#consume-path">Consume path</a>): up to about 580 of
+  the 3,000, or about 2,300 with no <code>MaxAckPending</code>. Leave <code>MaxDeliver</code> unlimited,
+  which is the default, or set it to two or more.</li>
+</ul>
+<p>Reconnections while a backlog is being handled cost less. In 2,000 tests with a
+backlog of 3,000, handlers that took 40ms to 60ms and a reconnection every 5 to
+20 seconds, 1,890 had no late or lost message. The others had 82 on average, and at
+most 363.</p>
+<p>A <code>MaxAckPending</code> of at most twice a consumer's <code>Prefetch</code> avoids all of this for
+that consumer, however many others share the durable, because <code>Run</code> and the ring
+then have room for every message the server sends:
+<code>nats consumer edit &lt;stream&gt; &lt;durable&gt; --max-pending &lt;number&gt;</code>. With a
+<code>WithMaxInFlight</code> below the <code>Prefetch</code> it is one <code>Prefetch</code> plus that number. The
+driver reads the limit when a consumer opens, so reopen the consumers after you
+change it.</p>
+<p>For two consumers that is the sum of their <code>Prefetch</code>. For three or more the sum
+is higher, and a consumer whose connection has come back can still be sent part
+of the others' share. In tests with three to eight consumers of 128, about 710 of
+3,000 messages were late at worst, and about 820 while somebody subscribed to
+every inbox. A smaller <code>Prefetch</code> makes that rarer.</p>
+<p>A handler that hangs is another reason for a new loop. After a reconnection the
+library asks for a prefetch every 30 seconds while the callback stays blocked, and
+the server has one for it each time: the same messages again once their leases are
+over or, after their last delivery, others. So the driver starts a new loop, at the
+same cost, if the callback still waits with the same message as such a request runs
+out. With a <code>MaxDeliver</code> it does so on its own durables too. A consumer then holds
+about five prefetches at most, however long the handler hangs, and one more for
+each time its connection comes back again within those 30 seconds.</p>
+<p>Slow handlers cost deliveries with no reconnection at all, wherever the
+<code>MaxAckPending</code> is above one consumer's prefetch. That includes the sum for
+several consumers. The server sends a consumer more than it has fetched, and the
+rest waits ahead of it in the library and the ring, where nobody extends the
+leases. Every lease that ends there uses up a delivery. With a <code>MaxDeliver</code>, your
+handler can then see a message for the first time when the lease of its last
+delivery is over, and can no longer acknowledge it: 293 of 600 in a test with a
+<code>MaxAckPending</code> of 1000, a <code>MaxDeliver</code> of 5 and 1 worker that took a second for
+each.</p>
+<p>Without a reconnection or a <code>Close</code>, every message reaches its handler in <code>Run</code>
+on its first delivery while <em>ahead</em> × the time a handler takes ÷ the concurrency
+stays below the lease by at least a second, and by at least the time a handler
+takes. <em>Ahead</em> is the most that can wait ahead of one consumer's run:</p>
+<ul>
+<li><code>MaxAckPending</code> minus <code>WithMaxInFlight</code>, as long as the <code>MaxAckPending</code> is no
+  more than <code>Prefetch</code> and <code>WithMaxInFlight</code> together.</li>
+<li>2 × <code>Prefetch</code> above that, because the driver then counts a whole prefetch in
+  the library, however few messages wait there.</li>
+</ul>
+<p><code>WithMaxInFlight</code> is the <code>Prefetch</code> unless you set it lower. A concurrency above
+it counts as that number. With a lease of 30 seconds, the default prefetch of 128
+and no <code>WithMaxInFlight</code>:</p>
+<table>
+<thead>
+<tr>
+<th><code>MaxAckPending</code></th>
+<th>Consumers</th>
+<th>Ahead</th>
+<th>Fast enough</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>128, as the driver makes it</td>
+<td>1</td>
+<td>0</td>
+<td>any speed up to the lease, and any at all with <code>WithLeaseExtension</code></td>
+</tr>
+<tr>
+<td>256, the sum of two prefetches</td>
+<td>2</td>
+<td>128</td>
+<td>1 worker each at 220ms a message, or 5 at a second</td>
+</tr>
+<tr>
+<td>257 or more</td>
+<td>any</td>
+<td>256</td>
+<td>1 worker each at 110ms a message, 3 at 300ms, or 9 at a second</td>
+</tr>
+</tbody>
+</table>
+<p>Where the handlers are slower than that, lower the <code>Prefetch</code>, raise the
+concurrency or lengthen the durable's <code>AckWait</code>. Two things still use up a
+delivery. A consumer that closes gives back what it holds. And each reconnection
+can cost one for what was on its way to the consumer or waited in the library,
+which is seldom more than a <code>Prefetch</code>.</p>
+<p>A message on its last delivery is lost if it still waits in the consumer when that
+closes, or if the connection breaks while the message is on its way. In a test
+with a <code>MaxDeliver</code> of 1, a consumer that ended its run and then closed lost 128 of
+600 messages, which had arrived while the run finished. With a <code>MaxDeliver</code> of 2 it
+lost none.</p>
 <p>The count costs no memory of its own. The source keeps one duration (8 bytes)
 for each callback it is counting, never more than the count, and drops the
 oldest of them while the ones after them still add up to the longest lease a
@@ -5229,6 +5387,9 @@ terminates the original. The order is the whole of it:</p>
    returns from the write buffer;</li>
 <li>only once that PubAck is in hand, <code>+TERM</code> on the original.</li>
 </ol>
+<p>Once the lease of a message's last delivery is over, the server has given the
+message up, and there is nothing left to terminate. A <code>Reject</code> that comes later
+still makes the copy, and sends no <code>+TERM</code>.</p>
 <p>A backend with <strong>no</strong> dead-letter subject configured answers <code>Reject</code> with
 <code>ErrUnsupported</code> and settles nothing, which is the rule. <code>FeatureDeadLetter</code>
 is therefore <strong>conditional</strong> on every client, and the note says which side of the
@@ -5262,17 +5423,99 @@ whichever is sooner, unless the server refuses the copy (below) or
 <code>Backend.Close</code> runs first. A copy not confirmed by then is reported to health and
 <code>Backend.ConsumeErrors</code> as a copy that could not be stored. It may have been
 stored all the same, so the original, which comes back, can be copied twice.
-With no dead-letter topic,
-or when the copy cannot be stored, the driver sends <code>-NAK</code> with a delay of one
-lease (the consumer's <code>AckDeadline</code>, or <code>Config.AckWait</code>) and reports the
-failure to health and <code>Backend.ConsumeErrors</code>. The <code>-NAK</code> keeps the same
+With no dead-letter topic, or when the copy cannot be stored, the driver
+reports the failure to health and <code>Backend.ConsumeErrors</code>, and sends <code>-NAK</code>
+with a delay that brings the message back a second after its lease (the
+consumer's <code>AckDeadline</code>, or <code>Config.AckWait</code>). The <code>-NAK</code> keeps the same
 guard: one whose lease has run out is not written, and
-<code>Backend.StaleSettlements</code> counts it. <code>MaxDeliver</code> is unlimited by
-default, so the message then comes back once per lease for ever unless you set
-<code>Config.MaxDeliver</code>. JetStream keeps a naked message in the consumer's pending
-set while it waits, so it also holds one slot of the prefetch: under
-<code>Prefetch: 1</code> nothing behind it is delivered. Set <code>DeadLetterTopic</code> if your
-producers can write messages this consumer cannot read.</p>
+<code>Backend.StaleSettlements</code> counts it. <code>MaxDeliver</code> is unlimited by default, so
+the message goes on coming back for ever unless you set <code>Config.MaxDeliver</code>.</p>
+<p>That second is for the other consumers of the durable. A consumer with a
+prefetch of one asks again as soon as it has given a message back, and nats.go
+renews that request every 30 seconds, or every <code>MaxRequestExpires</code> of the
+durable where that is shorter. The server serves the oldest request first, so a
+message that came back as a request was about to end went to the consumer that
+had given it back, and one that could have read it got nothing. For the same
+reason a message stays away until a second after the end of a pull where its
+lease and the second would bring it back in the pull's last five seconds: with
+a lease of 28 or 29 seconds it comes back after 31 seconds, and with 59
+after 61.</p>
+<p><strong>A message's last delivery is copied however late it is</strong>, because the original
+does not come back. No <code>+TERM</code> follows a late copy, and <code>Backend.DeadLettered</code>
+counts it. The callback waits for the PubAck for <code>Config.PublishTimeout</code> or for a
+whole lease, whichever is shorter. So while the dead-letter stream does not answer,
+each of these messages holds up the ones behind it, for 10 seconds at the defaults.
+If the copy cannot be stored, the message is lost.</p>
+<p><strong>Messages a consumer cannot decode add up against any prefetch.</strong> JetStream
+keeps a naked message pending while it waits, so each one holds a slot of the
+durable's <code>MaxAckPending</code>, which is the prefetch on a durable this driver made.
+One stops a consumer with <code>Prefetch: 1</code>, and 128 stop a consumer with the
+default prefetch, however far apart they were published. Set <code>DeadLetterTopic</code>
+if your producers can write messages this consumer cannot read.</p>
+<p>When such messages hold every slot, the consumer says so. Health goes
+<code>Degraded</code> with a <code>CodeResourceExhausted</code> that is not retryable and names the
+remedies, and <code>Receive</code> returns that error instead of waiting, so <code>Run</code> ends
+with it. Before, the consumer received nothing more and only the decode error
+in health showed it. The driver drops and acknowledges nothing. To get the
+consumer going again:</p>
+<ul>
+<li>set <code>Config.DeadLetterTopic</code> and open the consumer again, or</li>
+<li>delete the messages, or give the durable a <code>MaxDeliver</code> or a larger
+  <code>MaxAckPending</code>. A consumer that is still open goes on by itself once a slot
+  is free.</li>
+</ul>
+<p>The driver first makes sure that no other consumer of the durable wants the
+messages, in two steps:</p>
+<ol>
+<li>It waits until each message has failed three times at this consumer, and
+   asks the server whether the window is full
+   (<code>$JS.API.CONSUMER.INFO.&lt;stream&gt;.&lt;durable&gt;</code>, at most once a lease). An
+   account that may not ask gets the decode errors in health and no more, until
+   it may and the connection has come back once.</li>
+<li>The consumer stops asking. Its last requests run out in 30 seconds, or in the
+   durable's <code>MaxRequestExpires</code> where that is shorter, and then it waits for one
+   round, which is as long as the messages stay away and three seconds more. If
+   another consumer asks in that time, the server hands it the messages, and this
+   one goes on. If the first message to come after the round is one of them
+   again, <code>Receive</code> returns the error.</li>
+</ol>
+<p>At the default <code>AckWait</code> the error comes 126 seconds after the messages did: 62
+for the three failures, 30 for the requests, and a round of 34. At any other it
+takes three leases and 36 seconds, and up to 18 seconds more where the messages
+stay away until a pull has ended. On a durable with a <code>BackOff</code> list the steps
+of the list count and not the lease, so steps of 1, 5 and 60 seconds make it
+102. Health reports the decode error for all that time. A message that gets a
+slot somebody has freed meanwhile comes late: at the end of the round, or, when
+the server sent it as the requests ran out, a lease later on its second
+attempt.</p>
+<p>With a dead-letter topic set, a message counts when the server refuses its copy
+or no stream takes it, and the error carries that reason. A message whose lease
+ran out while it waited behind refused copies counts with them. When a copy
+fails in passing, for a timeout or a lost connection, the count starts again,
+because the next copy may be stored. A durable with a <code>MaxDeliver</code> never
+reports a full window: the server gives each message up after that many
+deliveries.</p>
+<p>When consumers share a durable, the count also starts again each time the
+server has handed another of them a message. So a consumer that cannot read
+what another one can stays open for as long as the other one asks for messages,
+whatever the <code>MaxAckPending</code>, the prefetch and the lease. It still ends where
+nobody else asks: in a rolling deployment, the last consumer of the old version
+ends if no consumer that can read the new messages opens within those 126
+seconds. The driver cannot tell a message that was lost with a connection from
+one that another consumer got, so a reconnection can start the count again too.</p>
+<p>If two or more consumers of a durable cannot read the messages, and no consumer
+can, the full window is never reported. While one of them asks for nothing,
+another gets the messages, and the first has to start its count again. <code>Receive</code>
+goes on waiting there, and <code>Backend.ConsumeErrors</code> goes on rising. At least one of
+these consumers is <code>Degraded</code> with the decode error at any time. With fewer slots
+than consumers, one that has had none of the messages for a minute can read
+<code>Ready</code>.</p>
+<p>A durable whose <code>InactiveThreshold</code> could run out in a round reports no full
+window either. That is one under 98 seconds at the default <code>AckWait</code>, and
+<code>Config.ConsumerInactiveThreshold</code> sets it. nats-server 2.10 deletes a durable
+that nobody has asked for that long, pending messages or not, and the
+subscription's position goes with it. So the consumer goes on asking, <code>Receive</code>
+waits, and health reports the decode error.</p>
 <p><strong>A dead-letter copy the server refuses for permissions is a definite
 <code>CodeForbidden</code>.</strong> A deny rule on the dead-letter subject, a permissions reload
 or an account export that leaves it out makes the server discard the copy with
@@ -5296,39 +5539,79 @@ consumer of the stream filters its subject, and sends the PubAck either way.
 With no consumer of the dead-letter topic yet, which is the usual state when
 one is opened only when someone looks, the copy was acknowledged and never
 stored, the original was terminated, and the message was in neither place.
-When the bound stream has interest retention and captures the dead-letter
-subject, the driver lists the stream's consumers before each copy, and sends
-the copy only when one of them filters the subject. When none does, <code>Reject</code>
-fails with a definite <code>CodeNotFound</code>, nothing is terminated and the delivery
-stays settleable, and an undecodable message is reported to health and naked
-with a delay, as any copy that could not be stored is. Open a durable consumer
-of <code>Config.DeadLetterTopic</code> and leave it open.</p>
+Before its first copy the driver finds the stream that captures the dead-letter
+subject, the bound one or another. If that stream has interest retention, the
+driver lists its consumers before each copy, and sends the copy only when one
+of them filters the subject. When none does, <code>Reject</code> fails with a definite
+<code>CodeNotFound</code>, nothing is terminated and the delivery stays settleable, and an
+undecodable message is reported to health and naked with a delay, as any copy
+that could not be stored is. Open a durable consumer of
+<code>Config.DeadLetterTopic</code> and leave it open.</p>
 <p>The list is a request for every 256 consumers, each answered with every
-consumer's full info, and needs <code>$JS.API.CONSUMER.LIST.&lt;stream&gt;</code>. It stops at
-the first page that holds a consumer of the subject (the server lists them by
-name). On nats-server 2.15.2 a <code>Reject</code> took 100µs on a stream with limits
-retention, 390µs on an interest stream with one consumer, and 12ms with 300
-consumers none of which matched, so an undecodable flood on a stream with
-hundreds of consumers pays that for every message. The list is not cached:
-a cached answer would widen the gap between the list and the copy, in which a
-deleted consumer loses the copy, from one round trip to the cache's lifetime.
-A consumer deleted in that gap still loses that copy, and a stream that
-sources this one has interest the list does not show, so a copy it would have
-taken is refused. A refused list is <code>CodeForbidden</code>, as a refused copy is. The
-retention is read when the client opens: a stream an operator changes to
-interest retention afterwards loses copies the same way until the next <code>Open</code>.
-A dead-letter subject another stream captures is that stream's: on one with
-interest retention the same loss can happen, and the driver does not look.</p>
+consumer's full info, and needs <code>$JS.API.CONSUMER.LIST.&lt;stream&gt;</code> for the
+stream that captures the dead-letter subject. It stops at the first page that
+holds a consumer of the subject (the server lists them by name). On
+nats-server 2.15.2 a <code>Reject</code> took 100µs on a stream with limits retention,
+390µs on an interest stream with one consumer, and 12ms with 300 consumers
+none of which matched, so an undecodable flood on a stream with hundreds of
+consumers pays that for every message. The list is not cached: a cached answer
+would widen the gap between the list and the copy, in which a deleted consumer
+loses the copy, from one round trip to the cache's lifetime. A consumer
+deleted in that gap still loses that copy. A refused list is <code>CodeForbidden</code>,
+as a refused copy is. A stream that sources the dead-letter stream counts as a
+consumer of it on servers that list the one it reads through, as 2.14.6 and
+2.15.2 do. An older server may leave it out, and a copy only that stream would
+have taken is then refused.</p>
+<p>The driver keeps the stream it found, and looks again when no consumer there
+filters the subject, when no stream takes a copy, and when the PubAck names
+another stream. So you can create the dead-letter stream while clients are
+open, or give the subject to a stream of another name and leave the old one up
+until you have read it. A copy on its way at that moment can end up on the new
+stream twice. A stream the driver found with limits retention gets no check for
+as long as it takes the copies: change its retention to interest, or put an
+interest stream of the same name in its place, and copies are lost as above
+until you open the client again.</p>
+<p>A stream with a <code>SubjectTransform</code> gets no check, and neither does one that
+takes the copy because the account maps the dead-letter subject to another. Both
+store the copy under the subject their own consumers filter, so the driver cannot
+tell whether one of them would get it. With interest retention and no such
+consumer the copy is acknowledged and lost. Where a stream with interest
+retention lists the dead-letter subject itself as well, for example by a
+wildcard over both, the driver looks for a consumer of that subject there, and
+<code>Reject</code> fails with <code>CodeNotFound</code> until there is one.</p>
+<p>A stream of another account or JetStream domain gets no check either, because
+the server does not know it by name. A client's first copies there take up to
+half a second longer: the server does not know a stream of its own either for a
+moment after it has begun to take messages, so the driver asks again before it
+goes on without an answer.</p>
+<p><strong>An account that may not look streams up gets no such check on another
+stream.</strong> The driver finds that stream with <code>$JS.API.STREAM.NAMES</code> and
+<code>$JS.API.STREAM.INFO.&lt;stream&gt;</code>. Where the server refuses either request, or an
+import leaves it out, <code>Reject</code> goes on without the answer, and a copy to an
+interest stream with no consumer is still acknowledged and lost. Allow both
+requests, or give the dead-letter stream limits retention. The driver takes a
+refusal as its answer until the connection next comes back, so the server logs
+one for each connection and not one for each copy, and a permission you grant
+counts from the next reconnection. Health does not report the refusal.</p>
+<p>The driver sends no copy while it has to ask first and cannot, because the
+cluster has no leader or every server of the dead-letter stream is away.
+<code>Reject</code> settles nothing then, and the next one asks again. It fails with a
+retryable <code>CodeUnavailable</code> when a server answers with the outage. When nothing
+answers it fails with <code>CodeDeadlineExceeded</code>, after 2s if it was looking for the
+stream and after <code>Config.PublishTimeout</code> if it had asked for the stream's
+consumers. <code>Open</code> asks for no stream but its own.</p>
 <p><strong>A copy the stream may hold fails <code>Reject</code> ambiguously and frees the
 delivery's slot.</strong> A PubAck that times out, or a reconnection or the
 connection's close that cuts the copy off once it has left, leaves nobody
-knowing whether the copy exists. <code>Reject</code> reports that as ambiguous, nothing is
-terminated, and the core settles the delivery no more, so its token slot is
-given up at once, as an ambiguous ack's is. The slot used to be kept until the
-server handed the record back to the same consumer, which never happens once
-the durable's <code>MaxDeliver</code> is reached or when another consumer of the durable
-takes the redelivery, so <code>Prefetch</code>+4 such rejects filled the token table and
-the consumer received nothing more until it was opened again.</p>
+knowing whether the copy exists. So does a PubAck from another stream than the
+driver asked, when the server cannot say whether that one has a consumer.
+<code>Reject</code> reports that as ambiguous, nothing is terminated, and the core settles
+the delivery no more, so its token slot is given up at once, as an ambiguous
+ack's is. The slot used to be kept until the server handed the record back to
+the same consumer, which never happens once the durable's <code>MaxDeliver</code> is
+reached or when another consumer of the durable takes the redelivery, so
+<code>Prefetch</code>+4 such rejects filled the token table and the consumer received
+nothing more until it was opened again.</p>
 <h2 id="headers-limits">Headers &amp; limits<a class="headerlink" href="#headers-limits" title="Permanent link">&para;</a></h2>
 <p>NATS headers are an HTTP-like block, <code>Name: value</code> per CRLF-terminated line. That
 decides what can be carried, and the rules are about framing rather than taste:</p>
@@ -5415,8 +5698,9 @@ subject tokens, a 255-byte stream or consumer name, a 256-byte header name and a
 <p>The client library owns the dial loop, and this driver owns what it means:</p>
 <ul>
 <li>a lost link makes health <code>Degraded</code> with the reason (<code>DisconnectErrHandler</code>);</li>
-<li>a re-established link makes it <code>Ready</code> again and fires <code>Hooks.OnReconnect</code>
-  with the attempt number (<code>ReconnectHandler</code>);</li>
+<li>a re-established link makes it <code>Ready</code> again, unless a consumer is still
+  failing (see below), and fires <code>Hooks.OnReconnect</code> with the attempt number
+  (<code>ReconnectHandler</code>);</li>
 <li>a connection the server closed for good makes it <code>Closed</code>, which is terminal
   in <code>driverkit.Health</code>, so a late callback cannot report <code>Ready</code> afterwards;</li>
 <li>a <strong>slow consumer</strong> makes it <code>Degraded</code> and increments
@@ -5427,17 +5711,42 @@ subject tokens, a 255-byte stream or consumer name, a 256-byte header name and a
   the fetch path reports them, and the symptom is a consumer that simply stops
   receiving.</li>
 </ul>
-<p>The first four hold on a connection handed to <code>OpenWithClient</code> too, owned or
-borrowed. nats.go keeps one handler of each kind, so the driver puts its own in
-front of the ones the connection already has, and those still run after it.
-Before, a handed-over connection got none of the driver's handlers, so health
-stayed <code>Ready</code> through a lost link and a closed connection, and
-<code>Hooks.OnReconnect</code> never fired. A backend handed a connection that is
-reconnecting starts <code>Degraded</code>, and one handed a closed connection starts
-<code>Closed</code>. A slow consumer anywhere on the connection degrades this backend and
-counts in its <code>SlowConsumers</code>, yours and another backend's included: the
-consume loop's subscription belongs to nats.go's jetstream package, so the
-driver cannot tell its own from another.</p>
+<p><strong>A failure a consumer has got over leaves health.</strong> The driver keeps each
+consumer's failures apart, and health gives the latest one that stands. A missed
+heartbeat, a change of the consumer's leader or a refused pull stands until the
+consumer has gone a minute without another. A consumer that hears nothing
+misses a heartbeat every 30 seconds or sooner, so it stays <code>Degraded</code>. A message
+the consumer cannot decode stands until it has stayed away for twice as long as
+it does between deliveries, and a full window until a slot is free. Where the
+consumer asks for nothing meanwhile, the decode error stays longer, at the
+default <code>AckWait</code> for up to 126 seconds after the last delivery. A deleted
+consumer is reported until you close it, and closing a consumer takes its
+failures with it. A failure of the connection, such as a slow consumer or a
+refused subject, still stands until the next reconnection. All of them used to,
+so one missed heartbeat left health <code>Degraded</code> for as long as the connection
+stayed up.</p>
+<p>The first four points of the list hold on a connection handed to
+<code>OpenWithClient</code> too, owned or borrowed. nats.go keeps one handler of each
+kind, so the driver puts its own in front of the ones the connection already
+has, and those still run after it. Before, a handed-over connection got none of
+the driver's handlers, so health stayed <code>Ready</code> through a lost link and a
+closed connection, and <code>Hooks.OnReconnect</code> never fired. A backend handed a
+connection that is reconnecting starts <code>Degraded</code>, and one handed a closed
+connection starts <code>Closed</code>. A slow consumer anywhere on the connection degrades
+this backend and counts in its <code>SlowConsumers</code>, yours and another backend's
+included: the consume loop's subscription belongs to nats.go's jetstream
+package, so the driver cannot tell its own from another.</p>
+<p>A refusal for permissions makes health <code>Degraded</code> until the next reconnection
+too, on every client of the connection, whichever caused it. A refused look-up
+does not: a request to a subject that ends in <code>.STREAM.NAMES</code>, in
+<code>.STREAM.INFO.&lt;stream&gt;</code> for a stream other than the client's, or in
+<code>.CONSUMER.INFO.&lt;stream&gt;.&lt;consumer&gt;</code>, behind any API prefix or domain. The
+driver goes on without the answer, or the call that asked returns
+<code>CodeForbidden</code>, and nothing else on the connection fails. The subject alone
+decides, so health also leaves out a look-up of your own on a connection you
+handed over, which your error handler still gets, and a message refused on a
+topic whose subject ends like one, whose <code>Publish</code> still returns
+<code>CodeForbidden</code>.</p>
 <p>What this leaves on your connection:</p>
 <ul>
 <li>One set of the driver's handlers, in front of yours, serves every backend of
@@ -5622,8 +5931,9 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
    redelivery after a lost link is unacceptable.</li>
 <li><strong><code>Reject</code> is <code>ErrUnsupported</code> without <code>Config.DeadLetterTopic</code></strong>, and the
    delivery stays settleable. That is deliberate: the alternative destroys the
-   message. On a stream with interest retention it is <code>CodeNotFound</code> until a
-   consumer of the dead-letter topic exists.</li>
+   message. Where the stream that captures the dead-letter subject has interest
+   retention, it is <code>CodeNotFound</code> until a consumer of the dead-letter topic
+   exists.</li>
 <li><strong><code>Nack(NackDrop())</code> destroys the message.</strong> It is <code>+TERM</code>, and nothing
    brings it back.</li>
 <li><strong>A per-message TTL and a scheduled publication depend on the STREAM, not on
@@ -5653,24 +5963,30 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
     finishes there gets <code>ErrLeaseLost</code> and the message comes back. Extend the
     lease, or give <code>mq.WithLeaseExtension</code> a lead longer than the guard.</li>
 <li><strong>An open source does not see a later change to its durable.</strong> It reads
-    <code>AckWait</code>, <code>BackOff</code> and <code>MaxAckPending</code> when it opens. An open never
+    <code>AckWait</code>, <code>BackOff</code>, <code>MaxAckPending</code> and <code>MaxDeliver</code> when it opens. An open never
     changes a durable that is already there, so a new <code>AckDeadline</code> or
     <code>Config.AckWait</code> in a deployment reaches only the durables it makes. Once
     an edit shortens a durable's <code>AckWait</code>, the consumers opened before it
     still guard the longer lease, and a late ack from one of them can settle a
     redelivery another consumer holds. Edit the durable with the
-    subscription's consumers stopped.</li>
-<li><strong><code>Open</code> stops dialling at its context's deadline, not at a cancellation.</strong>
-    nats.go's connect takes no context, so a context with a deadline dials
-    through the driver's own dialer, which holds the dial, the TLS handshake
-    of a wss:// address and the wait for the server's first answer to that
-    deadline. A cancellation without a deadline ends none of them:
-    <code>Config.ConnectTimeout</code> bounds the dial and the first answer for each
-    server, so a server that accepts the connection and never answers holds
-    <code>Open</code> that long, and nothing bounds a wss:// handshake. A connection
-    opened under a deadline keeps that dialer for its reconnections, which
-    wait up to <code>ConnectTimeout</code> for each address a host name resolves to,
-    where nats.go's own dialer shares it between them.</li>
+    subscription's consumers stopped. After you set or lower a <code>MaxDeliver</code>,
+    reopen the consumers too. Until then they drop a last delivery that comes late.</li>
+<li><strong><code>Config.ConnectTimeout</code> is for each server, not for <code>Open</code>.</strong> It bounds
+    the dial, and then again the time the server takes to make the connection,
+    its TLS and websocket handshakes included. So <code>Open</code> with three servers
+    that accept the connection and never answer takes three times as long.
+    What bounds the whole call is the context you give <code>Open</code>. When that ends,
+    <code>Open</code> ends with the context's own error: <code>CodeCanceled</code>, which is not
+    retryable, or a retryable <code>CodeDeadlineExceeded</code>. The look-up of a host
+    name has the resolver's limits in place of <code>ConnectTimeout</code>, and the
+    context ends it too. A reconnection has the same bounds and belongs to no
+    context. A connection handed to <code>OpenWithClient</code> keeps the dialler it was
+    built with. nats.go sets no deadline on the TLS handshake of a wss://
+    address, so on such a connection a server that accepts a reconnection and
+    never answers holds every publication and <code>Close</code> for as long as it keeps
+    the socket open. Give the connection a dialler that sets a deadline on
+    each new socket (<code>nats.SetCustomDialer</code>): nats.go clears it once it has
+    connected.</li>
 <li><strong>A server that stops reading holds every write on the connection.</strong> Once
     nats.go's 32 KiB write buffer is full it writes to the socket while holding
     the connection's lock, and no context reaches that write.
@@ -5699,15 +6015,33 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
     behaviour it was built with.</li>
 <li><strong>A TLS handshake the link cuts is retryable; one a certificate refuses is
     not.</strong> nats.go reports every failed handshake as one TLS error. A
-    handshake that <code>Open</code>'s deadline ends is a retryable
-    <code>CodeDeadlineExceeded</code>, and one the server resets or closes part way is a
-    retryable <code>CodeUnavailable</code>, as the same cut before TLS is. A certificate
-    or a TLS alert either end refuses stays a <code>CodeUnavailable</code> that is not
-    retryable, and so does a connection the server closes right after a
-    handshake that completed, because that is how a proxy refuses a client
-    certificate. nats.go says so only in its message, so that one rule rests on
-    the message. Every handshake failure used to be the last kind, so a caller
-    that retries only what is retryable gave up on a server restarting.</li>
+    handshake that <code>Open</code>'s deadline or <code>Config.ConnectTimeout</code> ends is a
+    retryable <code>CodeDeadlineExceeded</code>, and one the server resets or closes part
+    way is a retryable <code>CodeUnavailable</code>, as the same cut before TLS is. A
+    certificate or a TLS alert either end refuses stays a <code>CodeUnavailable</code>
+    that is not retryable, and so does a connection the server closes right
+    after a handshake that completed, because that is how a proxy refuses a
+    client certificate. nats.go says so only in its message, so that one rule
+    rests on the message. Every handshake failure used to be the last kind, so
+    a caller that retries only what is retryable gave up on a server
+    restarting.</li>
+<li><strong>With TLS, list more than one server.</strong> A NATS server greets in plaintext,
+    before the TLS handshake, and names its cluster's other servers there.
+    Anybody on the network path can write that list, so a client that uses TLS
+    ignores it (nats.go v1.56.0; the release before dialled what it named, and
+    a stranger's server with a good certificate for its own name was sent the
+    client's credentials). Such a client learns the cluster's servers from the
+    list sent inside TLS: right after it connects to nats-server 2.12 or later,
+    and from an older server only when the cluster next changes. So a client
+    given one address has nothing to fail over to while it opens. <code>Open</code> fails
+    if that server is at its <code>max_connections</code> or shows a certificate that does
+    not name the address, and with an older server a reconnection can have
+    nowhere else to go either. The failure at <code>max_connections</code> is retryable: a
+    <code>CodeResourceExhausted</code>, or a <code>CodeUnavailable</code> if the server closed the
+    connection before the client read why. Put several of the cluster's servers
+    in <code>Config.Addrs</code>, by the names in their certificates. For servers listed
+    by IP address, set <code>Config.TLS.ServerName</code> to a name every one of the
+    certificates carries.</li>
 </ol>
 <h2 id="maturity-tier">Maturity &amp; tier<a class="headerlink" href="#maturity-tier" title="Permanent link">&para;</a></h2>
 <p>See the pinned client version and the module tests when evaluating this driver.</p>
@@ -5777,6 +6111,42 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <td>the messages the client library pulled outside its count during a block (reconnections, on a dialled or a borrowed connection, and missed heartbeats) keep the server's lease, however many queued behind it</td>
 </tr>
 <tr>
+<td><code>TestABacklogDrainsAfterTheLibraryPulledAgain</code> / <code>TestABacklogDrainsWhileTheConnectionComesAndGoes</code></td>
+<td>on a durable whose <code>MaxAckPending</code> is above the prefetch, at the default lease and prefetch, a backlog the handlers can keep up with drains after several reconnections or missed heartbeats, and while the connection goes on dropping</td>
+</tr>
+<tr>
+<td><code>TestReconnectionsCostABusyConsumerNothing</code></td>
+<td>with a <code>MaxDeliver</code> of 1, ten reconnections while a backlog drains on such a durable cost no message</td>
+</tr>
+<tr>
+<td><code>TestALoopIsReplacedOnlyWhenItsMessagesWaitTooLong</code> / <code>TestTheLimitsOnALoopsWait</code></td>
+<td>such an event has the consume loop replaced only on a durable whose <code>MaxAckPending</code> is above the prefetch, or unlimited, and only once a message has waited in the library for half a lease, or after a single event would spend its lease there and in the ring, or has waited for a quarter of one while the server is certain to have answered every request; one pull request waits at the server afterwards</td>
+</tr>
+<tr>
+<td><code>TestABacklogIsInTimeAfterHeartbeatsMissedInAnOutage</code></td>
+<td>with a <code>MaxDeliver</code> of 1, ten missed heartbeats while no server took the library's requests cost the next backlog no message</td>
+</tr>
+<tr>
+<td><code>TestALastDeliveryReachesItsHandlerHoweverLongItWaited</code> / <code>TestNoMessageIsDroppedThatNoHandlerHasSeen</code> / <code>TestReceiveGetsALastDeliveryLate</code></td>
+<td>with a <code>MaxDeliver</code>, a message whose last lease ends in the library or the ring still reaches the handler or <code>Receive</code>, behind slow handlers and after 8 or 20 reconnections</td>
+</tr>
+<tr>
+<td><code>TestAHandlerThatHangsBoundsWhatTheSourceTakes</code> / <code>TestALoopGoesOnlyWhenTheCallbackHangs</code></td>
+<td>behind a handler that hangs for many leases, a consumer holds about five prefetches at most, with a <code>MaxDeliver</code> or a larger <code>MaxAckPending</code>, after one reconnection or 60, and beside a subscriber to every inbox loses none of them; the consume loop stays while the callback gets on, and on a durable like the driver's own with no <code>MaxDeliver</code></td>
+</tr>
+<tr>
+<td><code>TestAReconnectionLosesNothingToAListenerOnEveryInbox</code></td>
+<td>with a <code>MaxDeliver</code> of 1 and somebody subscribed to everything, a reconnection or a missed heartbeat costs no message on a durable like the driver's own, and nor does one reconnection where the <code>MaxAckPending</code> is above the prefetch, with slower handlers, with a limit of three prefetches or with three consumers that share the durable</td>
+</tr>
+<tr>
+<td><code>TestALoopIsNotReplacedUntilTheServerAnswers</code> / <code>TestALateLoopTakesWhatItAskedForLast</code> / <code>TestALoopHandsOverWhatItHoldsBeforeTheNext</code></td>
+<td>no loop is replaced before the server answers, so what it sent over a stalled link does not wait out a lease; what the library asked for last still reaches the loop; and what the library holds reaches the handler in its first delivery before the next loop starts</td>
+</tr>
+<tr>
+<td><code>TestCloseDuringARenewalGivesEverythingBack</code> / <code>TestCloseTakesALoopThatIsStartingDown</code></td>
+<td>a <code>Close</code> at any moment of a replacement gives every message back at once, and takes a new loop that is starting down as well</td>
+</tr>
+<tr>
 <td><code>TestAFreshMessageAfterASlotWaitKeepsItsWholeLease</code> / <code>TestAFreshMessageAfterAGivenUpSlotWaitIsHandedOut</code> / <code>TestOnlyTheCallbacksThatCanHaveBeenAheadOfAMessageCountAgainstItsLease</code></td>
 <td>a message the library asked for only after a callback returned is not charged for it, so its ack is taken and it is not dropped</td>
 </tr>
@@ -5801,6 +6171,10 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <td>the callback waits for a dead-letter copy's PubAck no longer than the message's lease less its guard, then reports the copy and leaves the original to come back</td>
 </tr>
 <tr>
+<td><code>TestALateRejectOfALastDeliveryIsCopied</code> / <code>TestALateRejectIsCopiedWithoutASlot</code> / <code>TestALateRejectOfADeliveryThatComesAgainIsRefused</code> / <code>TestAnUndecodableLastDeliveryThatRanOutIsCopied</code> / <code>TestACopyOutlivesTheLastLease</code></td>
+<td>a message's last delivery is copied to the dead-letter subject after its lease too, whether a handler rejects it or the consumer cannot decode it, and nothing else is written for it; a <code>Reject</code> of a delivery that comes again is still refused</td>
+</tr>
+<tr>
 <td><code>TestSupersededDeliveriesAreNotHandedOut</code></td>
 <td>a delivery the driver knows is dead never reaches a handler</td>
 </tr>
@@ -5818,7 +6192,39 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 </tr>
 <tr>
 <td><code>TestADeadLetterCopyOnAnInterestStreamWaitsForItsConsumer</code> / <code>TestADeadLetterCopyListsConsumersOnlyUntilOneFiltersIt</code></td>
-<td>on a stream with interest retention, <code>Reject</code> and an undecodable message keep the original until a consumer of the dead-letter topic exists, <code>Reject</code> failing with a definite <code>NotFound</code>, and both are copied once one does; the consumer list stops at the first page with a match</td>
+<td>where the dead-letter subject is on a stream with interest retention, the bound one or another, <code>Reject</code> and an undecodable message keep the original until a consumer of the dead-letter topic exists, <code>Reject</code> failing with a definite <code>NotFound</code>, and both are copied once one does; the consumer list stops at the first page with a match</td>
+</tr>
+<tr>
+<td><code>TestAnAccountThatMayNotLookStreamsUpStillDeadLetters</code> / <code>TestAnAccountThatMayNotLookStreamsUpHearsThatItsOwnHasNoConsumer</code></td>
+<td>an account refused the look-up of the dead-letter stream dead-letters without the check, and its health stays <code>Ready</code>; where the stream is the bound one, the check needs no look-up and is made</td>
+</tr>
+<tr>
+<td><code>TestARefusedLookUpIsNotMadeAgainUntilAReconnection</code> / <code>TestHealthHearsNoRefusalOfALookUp</code></td>
+<td>three <code>Reject</code>s of an account that may not look the dead-letter stream up cost one refusal, and one more after a reconnection; health stays <code>Ready</code> after a refused look-up of anybody's on the connection, and not after a refusal about the client's own stream, of another request or of a message</td>
+</tr>
+<tr>
+<td><code>TestOpenDoesNotAskWhichStreamTakesDeadLetters</code> / <code>TestADeadLetterCopyIsNotSentWhileTheServerCannotSayWhereItLands</code></td>
+<td><code>Open</code> asks nothing about the dead-letter stream; a <code>Reject</code> whose look-up gets no answer, or finds the cluster without a leader or the stream offline, fails with a retryable error and settles nothing with most of its time left, and the next one asks again</td>
+</tr>
+<tr>
+<td><code>TestADeadLetterCopyIsHeldToTheStreamThatTakesItNow</code></td>
+<td>a copy goes to the stream that has the dead-letter subject at that moment, one created, replaced or changed while the client is open included, and is held to that stream's consumers</td>
+</tr>
+<tr>
+<td><code>TestADeadLetterCopyFollowsItsSubjectToAnotherStream</code> / <code>TestNoDeadLetterCopyIsLostWhileItsSubjectMoves</code></td>
+<td>a copy that lands on another stream than the one the driver checked is held to that stream's consumers too, whatever the retention of the old one, which stays up; under load no copy is lost over such a move, whether the new stream's consumer comes with it or later</td>
+</tr>
+<tr>
+<td><code>TestADeadLetterCopyIsHeldToAStreamTheServerHasYetToList</code> / <code>TestTwoStreamsOfAnotherAccountAreWaitedForOnceEach</code></td>
+<td>a copy that lands on a stream the server does not know yet is held to that stream's consumers; one the server never knows, another account's, takes the copies unchecked, and the driver asks about it once for each after the first, whose wait keeps to a short lease, also where two such streams take the copies in turn</td>
+</tr>
+<tr>
+<td><code>TestADeadLetterCopyWhoseStreamDoesNotAnswer</code></td>
+<td>what the driver asks about the dead-letter stream and gets no answer to is a definite failure before the copy and an ambiguous one after it, and <code>Close</code> ends the wait</td>
+</tr>
+<tr>
+<td><code>TestADeadLetterCopyToAStreamThatTransformsSubjectsIsSent</code> / <code>TestADeadLetterCopyTheAccountMapsToAnotherSubjectIsSent</code></td>
+<td>a copy to a stream with a <code>SubjectTransform</code>, the bound one or another, is sent without the check, and so is one whose subject the account maps to another</td>
 </tr>
 <tr>
 <td><code>TestADeadLetterCopyCarriesOnlyItsOwnReason</code></td>
@@ -5838,11 +6244,59 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 </tr>
 <tr>
 <td><code>TestAnUndecodableMessageIsNotRedeliveredInAHotLoop</code></td>
-<td>with no dead-letter topic an undecodable message comes back once per lease instead of thousands of times a second, and the rest of the prefetch carries the messages behind it</td>
+<td>with no dead-letter topic an undecodable message comes back a second after its lease instead of thousands of times a second, and the rest of the prefetch carries the messages behind it</td>
 </tr>
 <tr>
 <td><code>TestAnUndecodableMessageThatWaitedOutItsLeaseIsNotNaked</code></td>
 <td>the delayed nak of an undecodable message keeps the stale-ack guard</td>
+</tr>
+<tr>
+<td><code>TestAWindowOfUndecodableMessagesEndsFetch</code> / <code>TestRunEndsWhenUndecodableMessagesHoldTheWholeWindow</code> / <code>TestAHeldWindowIsReportedWhateverTheLease</code></td>
+<td>once messages the consumer cannot decode have filled its window and each has failed three times, at any prefetch, at a lease of one second and on a durable with a <code>BackOff</code> too, <code>Receive</code> and <code>Run</code> return a <code>ResourceExhausted</code> that is not retryable and names the remedies, and health carries it; no message is dropped, and the consumer goes on once one is deleted</td>
+</tr>
+<tr>
+<td><code>TestAHeldWindowIsOfferedToAnotherConsumerFirst</code></td>
+<td>of two consumers with the default prefetch on a durable with a <code>MaxAckPending</code> of 1, the one that cannot decode a message stays open, and the other gets the message, although the server hands it to the first one three times over</td>
+</tr>
+<tr>
+<td><code>TestAConsumerAloneStandsAsideForOneRound</code> / <code>TestAHeldWindowIsReportedWhileSomebodyListensToEveryInbox</code> / <code>TestAShortLeaseDoesNotKeepAConsumerFromItsRound</code> / <code>TestHealthOutlastsAShortLeaseInARound</code></td>
+<td>a consumer alone on its durable reports a full window after one round without a request, whatever happens to its connection, its link or its consume loop before, in and after the round, while somebody subscribes to every inbox, and at a lease of 200ms on a server with leafnodes too; health stays <code>Degraded</code> for all of it; a delivery that somebody else had, or that was lost with a connection, makes it one round more</td>
+</tr>
+<tr>
+<td><code>TestNothingWaitsForASourceThatStandsAside</code> / <code>TestWhatComesBeforeTheLoopDrainsIsHandled</code></td>
+<td><code>Close</code>, <code>Shutdown</code> and a closed connection end a consumer in a round as fast as at any other time and leave no goroutine; messages that come before its loop has drained are handled once, with their leases kept</td>
+</tr>
+<tr>
+<td><code>TestASlotSomebodyElseFreesIsNotCounted</code> / <code>TestAMessageInAFreedSlotHasFailedOnceOnly</code> / <code>TestASourceDoesNotStandAsideWhereItsDurableWouldGo</code></td>
+<td>a slot that somebody else has freed is not counted, before a round or in it; a new message that takes such a slot in a round has to fail as often as any other, and goes to another consumer that asks and can decode it; a durable whose <code>InactiveThreshold</code> could run out in a round is asked for messages all along</td>
+</tr>
+<tr>
+<td><code>TestAWindowThatCanFreeItselfDoesNotEndFetch</code> / <code>TestTheAccountOfUndecodableMessages</code></td>
+<td>a consumer with a slot left, a durable with a <code>MaxDeliver</code>, or one whose <code>MaxAckPending</code> is unlimited or was raised while the consumer was open reports no held window, and a message counts from its third failure until it has stayed away for twice as long as usual or the server has handed another consumer of the durable a message</td>
+</tr>
+<tr>
+<td><code>TestAConsumerBesideOneThatCanDecodeDoesNotEnd</code> / <code>TestAMessageGivenBackGoesToAConsumerThatWaits</code> / <code>TestAWindowIsHeldNoLongerOnceAnotherConsumerTakesAMessage</code></td>
+<td>a consumer that cannot decode what another consumer of its durable can goes on waiting while the other has a request at the server, in a small window and beside a slow handler too; a message it gives back goes to the one that waited, also where its lease ends close to the end of a pull; and one that has reported a full window waits again once the other takes a message</td>
+</tr>
+<tr>
+<td><code>TestDeadLetterCopiesThatGoNowhereHoldTheWindowToo</code> / <code>TestMessagesTooLateForTheirCopyHoldTheWindowToo</code> / <code>TestDeadLetterCopiesThatFailInPassingDoNotEndFetch</code> / <code>TestACopyThatFailsInPassingStartsTheCountAgain</code></td>
+<td>undecodable messages whose dead-letter copies no stream takes are reported the same way with that reason, at the default prefetch too and when refusing them all takes longer than a lease, and the consumer goes on once a stream does; copies that only time out are tried again and reported to health alone, and one of them starts the count again</td>
+</tr>
+<tr>
+<td><code>TestALookUpThatFailsInPassingDoesNotEndFetch</code></td>
+<td>a consumer waits out a cluster that has no leader, or whose dead-letter stream is offline or does not answer, and its undecodable messages are dead-lettered once the cluster answers</td>
+</tr>
+<tr>
+<td><code>TestAnAccountThatMayNotReadItsDurableHasTheDecodeErrorInHealth</code></td>
+<td>where the server refuses to say whether the window is full, health gives the decode error and not the refusal, and is <code>Ready</code> again once the message has gone</td>
+</tr>
+<tr>
+<td><code>TestAFailureAConsumerGotOverLeavesHealth</code> / <code>TestHealthAfterUndecodableMessagesHaveGone</code> / <code>TestHealthStaysDegradedWhileAConsumerHearsNothing</code></td>
+<td>a missed heartbeat, a change of leader and undecodable messages leave health once they are over, and health does not report <code>Ready</code> between two missed heartbeats of a consumer that hears nothing</td>
+</tr>
+<tr>
+<td><code>TestOneConsumerDoesNotSpeakForAnother</code> / <code>TestHealthGivesTheLatestFailureThatStands</code> / <code>TestAFailureThatEndedTheLoopStaysInHealth</code></td>
+<td>a consumer that gets over its failure, or closes, does not hide another's; a deleted consumer, or one whose pull the server calls invalid, is reported until it is closed, across reconnections; the reason health gives is the latest failure that stands</td>
 </tr>
 <tr>
 <td><code>TestCloseNaksWhatItHeld</code> / <code>TestSettlementsAfterSourceCloseAreRefused</code></td>
@@ -5929,6 +6383,14 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <td>on the one path where the library keeps the message</td>
 </tr>
 <tr>
+<td><code>TestEveryPublishRouteStoresTheEnvelopeItMarked</code></td>
+<td>under every metadata mode a message published by <code>PublishBatch</code>, <code>PublishAsync</code> or <code>Batching</code> reaches the consumer with the body, key, ID and header it was given, as one from <code>Publish</code> does</td>
+</tr>
+<tr>
+<td><code>TestCloseWaitsForAReceiptBeingFilledIn</code></td>
+<td>nothing is written into an asynchronous publication's receipt after <code>Close</code> has returned</td>
+</tr>
+<tr>
 <td><code>TestAsyncPublicationWhosePubAckNeverComesIsAmbiguous</code></td>
 <td>a PubAck that never comes is ambiguous after <code>PublishTimeout</code> and gives its place back, and a callback that publishes again does not deadlock</td>
 </tr>
@@ -5941,8 +6403,20 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <td>the same for a <code>PublishBatch</code> waiting on the publications the drop took</td>
 </tr>
 <tr>
-<td><code>TestOpenEndsTheDialAtItsContextsDeadline</code> / <code>TestOpensDeadlineDoesNotOutliveOpen</code></td>
-<td><code>Open</code> against a server that never answers returns at its context's deadline, and the connection it made is not held to that deadline once <code>Open</code> has returned, for a write or a reconnection</td>
+<td><code>TestOpenEndsTheDialAtItsContextsDeadline</code> / <code>TestCancellingOpenEndsTheDial</code> / <code>TestACancelledOpenEndsItsNameLookup</code></td>
+<td><code>Open</code> against servers that never answer returns as its context ends, at a deadline or a cancellation, with the context's own error, and so does the look-up of a server's name</td>
+</tr>
+<tr>
+<td><code>TestConnectTimeoutEndsAHandshakeNobodyAnswers</code> / <code>TestConnectTimeoutEndsAHandshakeThatIsTooSlow</code> / <code>TestAReconnectionNobodyAnswersLetsGoAfterConnectTimeout</code></td>
+<td>a server that accepts a connection and never answers, or whose answers add up to more than <code>Config.ConnectTimeout</code>, holds <code>Open</code>, and at a reconnection a publication and <code>Close</code>, for no longer than that, at a wss:// address too</td>
+</tr>
+<tr>
+<td><code>TestOpensDeadlineDoesNotOutliveOpen</code></td>
+<td>the connection an <code>Open</code> made answers once <code>Open</code>'s context has ended and <code>Config.ConnectTimeout</code> has passed, before and after a reconnection</td>
+</tr>
+<tr>
+<td><code>TestTheDialerTriesEveryAddressOfAName</code> / <code>TestTheAddressesOfANameShareConnectTimeout</code> / <code>TestAConnectionHandedOverKeepsItsOwnDialer</code></td>
+<td>a host name stands for all of its addresses, which share one <code>ConnectTimeout</code>, and a connection the caller built goes on dialling through the caller's dialler</td>
 </tr>
 <tr>
 <td><code>TestAServerThatStopsReadingFailsTheWriteAfterWriteTimeout</code></td>
@@ -6051,6 +6525,14 @@ custom dialler or a websocket URL is reached through <code>OpenWithClient</code>
 <tr>
 <td><code>TestATLSHandshakeTheLinkCutIsRetryable</code></td>
 <td>a TLS handshake a reset or <code>Open</code>'s deadline ends is retryable, and one a certificate refuses, or the server closes once it is done, is not</td>
+</tr>
+<tr>
+<td><code>TestATLSClientDialsNoServerNamedOnlyInThePlaintextGreeting</code></td>
+<td>a server added to the plaintext greeting of a TLS connection is never dialled and never sees the credentials, at the first <code>Open</code> and at a reconnection</td>
+</tr>
+<tr>
+<td><code>TestAServerAtItsConnectionLimitIsRetryable</code></td>
+<td><code>Open</code> refused with the server's <code>maximum connections exceeded</code> is a retryable <code>ResourceExhausted</code>, with and without TLS</td>
 </tr>
 <tr>
 <td><code>TestDecodeDropsTheServersOwnHeaders</code></td>

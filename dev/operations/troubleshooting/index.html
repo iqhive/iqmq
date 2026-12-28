@@ -4048,16 +4048,12 @@ are not.</p>
 <td>a field combination the driver rejects — <code>ConfirmDurable</code> on NATS Core or the memory engine, two subscriptions on <code>drivers/sqs</code>, a <code>Start</code> position needing a capability the driver lacks</td>
 </tr>
 <tr>
-<td><code>mq.CodeOf(err) == mq.CodeInvalidConfig</code></td>
-<td>a field combination the driver rejects — <code>ConfirmDurable</code> on NATS Core or the memory engine, two subscriptions on <code>drivers/sqs</code>, a <code>Start</code> position needing a capability the driver lacks</td>
-</tr>
-<tr>
-<td><code>mq.CodeInvalidConfig</code></td>
-<td>a field combination the driver rejects — <code>ConfirmDurable</code> on NATS Core or the memory engine, two subscriptions on <code>drivers/sqs</code>, a <code>Start</code> position needing a capability the driver lacks</td>
-</tr>
-<tr>
 <td><code>mq.ErrDriverNotRegistered</code> from <code>dsn.Open</code></td>
 <td>the driver's module is imported but its <code>Register</code> was never called on the registry you passed. Drivers do not use a global registry.</td>
+</tr>
+<tr>
+<td>a DSN that is refused with a list of what is required</td>
+<td>the DSN refusal names what a valid DSN needs rather than asserting what yours lacks; read it as a schema</td>
 </tr>
 </tbody>
 </table>
@@ -4115,7 +4111,7 @@ are not.</p>
 <tbody>
 <tr>
 <td>the same message over and over, never dead-lettered</td>
-<td>the broker keeps no delivery count, so <code>Delivery.Attempt</code> is 0 and under <code>mq.OrderingRelaxed</code> the runner can never call it exhausted</td>
+<td>the broker keeps no delivery count, so <code>Delivery.Attempt</code> is 0, or 1 every time, and under <code>mq.OrderingRelaxed</code> the runner can never call it exhausted</td>
 <td><code>mq.OrderingStrict</code>, which counts in-process, or a broker with a native count. See <a href="../../concepts/ordering/#the-attempt-bound-can-be-unreachable">ordering</a>.</td>
 </tr>
 <tr>
@@ -4127,6 +4123,11 @@ are not.</p>
 <td><code>mq.ErrLeaseLost</code> on settle</td>
 <td>the lease expired and the broker redelivered while the handler ran</td>
 <td><code>mq.WithLeaseExtension</code>, <code>mq.WithLeaseDeadline</code>, or a faster handler. <code>ConsumerStats.Redelivered</code> counts it.</td>
+</tr>
+<tr>
+<td><code>mq.ErrLeaseLost</code> for most messages, and the same ones again and again</td>
+<td>they waited for a worker for longer than the lease, on a driver or a consumer that cannot extend it</td>
+<td>a smaller <code>Prefetch</code>, or more concurrency. See <a href="../../concepts/acks-and-leases/#the-wait-for-a-worker-counts-too">acks and leases</a>.</td>
 </tr>
 <tr>
 <td><code>mq.ErrNotSettleable</code></td>
@@ -4147,6 +4148,16 @@ are not.</p>
 <td><code>ConsumerStats.DeadLetterFailures</code> rising</td>
 <td>dead-letter publications the runner could not confirm. The originals were requeued, not lost.</td>
 <td>the dead-letter destination is broken; the messages are alive and will be retried</td>
+</tr>
+<tr>
+<td>a Java consumer throws <code>MissingSchemaException</code> on an Avro body that iqmq published</td>
+<td>the schema has a logical type, and <code>codec/avro</code> by default writes a fingerprint that Java does not compute</td>
+<td>set <code>SpecFingerprint</code> in the publisher's <code>avro.Config</code>, after reading <a href="../../faq/#why-does-java-refuse-the-avro-bodies-i-publish">what it changes</a></td>
+</tr>
+<tr>
+<td>a consumer ends with <code>mq.CodeResourceExhausted</code>, and the error says that messages hold its whole window or <code>MaxAckPending</code></td>
+<td>the consumer can neither decode nor settle those messages, so the broker sends it nothing else. None of them is lost, and <code>Client.Health()</code> is <code>mq.HealthDegraded</code></td>
+<td>the error names the remedy, and <a href="../../drivers/jetstream/#dead-letter-queue">JetStream</a> and <a href="../../drivers/activemq-stomp/#messages-the-consumer-cannot-decode">STOMP</a> have the steps. Opening the consumer again without them ends the same way</td>
 </tr>
 <tr>
 <td>nothing is consumed and no error</td>

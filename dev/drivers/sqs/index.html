@@ -1632,6 +1632,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Ordering">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#what-the-extensions-cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the extensions cost
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4159,6 +4176,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="Ordering">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#what-the-extensions-cost" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What the extensions cost
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -4505,7 +4539,9 @@ every entry on the queue twice.</p>
 <h2 id="consume-path">Consume path<a class="headerlink" href="#consume-path" title="Permanent link">&para;</a></h2>
 <p><code>Config.Pollers</code> goroutines, each one <code>ReceiveMessage(MaxNumberOfMessages=10,
 WaitTimeSeconds=20, VisibilityTimeout=AckDeadline)</code>, feeding one bounded ring
-(<code>driverkit.PushAdapter</code>) that <code>Fetch</code> drains.</p>
+(<code>driverkit.PushAdapter</code>) that <code>Fetch</code> drains. The ten is <code>Config.MaxMessages</code>,
+and on a FIFO queue a receive asks for no more than the consumer's <code>Prefetch</code>
+(<a href="#ordering">Ordering</a> has the reason).</p>
 <p><code>WaitTimeSeconds</code> is <code>Config.WaitTime</code> in whole seconds, rounded <strong>up</strong>. A
 <code>WaitTime</code> under a second used to truncate to zero, which the service reads as
 a short poll: an empty queue answered at once and each poller asked again as
@@ -4518,26 +4554,62 @@ Earlier versions bounded the request by nothing but <code>Close</code>, and the 
 HTTP client sets no timeout of its own, so the poller waited for ever while
 Health stayed <code>Ready</code> and the consumer received nothing. <code>drivers/snssqs</code>
 consumes through this poller and has the same bound.</p>
-<p>The bound is the backpressure. A poller blocked pushing into a full ring stops
-asking the service for messages, which is the only flow control a long poll
-has; a push adapter that buffered without bound would turn a slow consumer
-into unbounded memory, which the specification forbids.</p>
+<p>The bound is the backpressure. A poller asks the service for messages once the
+ring has room for them, which is the only flow control a long poll has. The ring
+takes one answer for each poller, so the driver holds up to <code>Pollers</code> ×
+<code>MaxMessages</code> messages, 10 by default, ahead of the <code>Prefetch</code> your consumer asked
+for. A poller asks again when the ring has room for a whole answer.</p>
+<p>Two things are different for a consumer that takes several messages at once, as
+<code>RunBatch</code> and <code>Receive</code> do, or that finds fewer than it has room for:</p>
+<ul>
+<li>The ring takes four times what the consumer took at once lately, up to the
+  <code>Prefetch</code> and one answer. A batch is what one fetch finds in the ring, and with
+  less there the batches would be smaller. What a run takes first, to fill its
+  <code>Prefetch</code>, does not count.</li>
+<li>A poller asks again when the ring has room for as many messages as the last
+  answers brought. The service often sends fewer than it was asked for. One message
+  in the ring would otherwise keep the poller from asking, and your consumer would
+  get that one. A full answer after short ones can take the ring over its size, by
+  less than one answer.</li>
+</ul>
+<p>In one case that costs <code>Run</code> some throughput: one poller, a <code>Prefetch</code> equal to the
+concurrency, and handlers quicker than two round trips to the service. The run
+then waits a round trip for some of the answers. With 10 ms for a round trip it
+handled up to 18% fewer messages than under v1.1.6, and up to 5% fewer with two
+pollers. With a <code>Prefetch</code> of twice the concurrency there was no difference. A
+program with one poller that takes one message at a time with <code>Receive</code>, and does
+not wait for the acknowledgement, gets about half: 526 messages a second and not
+997, at one millisecond a message and 10 ms for a round trip. With two pollers there
+was no difference there either.</p>
+<p>The visibility windows run while the messages are in the ring. The driver keeps them
+open for as long as the consumer goes on fetching or settling: it extends those with
+less than half of a window left, in one <code>ChangeMessageVisibilityBatch</code> per 10. It
+lets go of them once the consumer has done neither for a window longer than its
+longest pause of late, and the messages go to the other consumers of the queue. Its
+handlers hang then, or the program has stopped. A long pause counts for two windows
+after it: a consumer that stops again within that time keeps its messages for as
+long as the pause took, and up to two windows more. <code>DeliveryInfo.ReceivedAt</code> of
+a message that was extended in the ring is when that was asked for, so that
+<code>LeaseExpires</code> is still one window later. Up to v1.1.6 the ring took as many
+messages as the <code>Prefetch</code> and each poller held one more answer, nothing extended
+any of them, and behind a slow run their windows closed before anybody fetched
+them.</p>
 <p>A received message whose MD5 digest is not the digest of its body may not
 carry the body that was stored. It is left on the queue and comes back when
-its window passes, as an undecodable message does with no dead-letter queue,
-and Health reports it; the other messages of the answer are handed out. It is
-not dead-lettered even with <code>Config.DeadLetterQueue</code> set, because the copy
-would carry the altered body and the delete would take the stored one, so the
-queue's redrive policy, which moves the stored message, is what ends its life
-if every receive meets the same digest. The check follows the client's
+its window passes, as an undecodable message does with no dead-letter queue;
+the other messages of the answer are handed out. It is not dead-lettered even
+with <code>Config.DeadLetterQueue</code> set, because the copy would carry the altered
+body and the delete would take the stored one, so the queue's redrive policy,
+which moves the stored message, is what ends its life if every receive meets
+the same digest. The check follows the client's
 <code>DisableMessageChecksumValidation</code>, as a send's does. Earlier versions failed
 the whole receive, so every message of the answer stayed invisible until its
 window passed, and the one message held up every receive that returned it. On
 a FIFO queue the later messages of its group in the same answer are left on
 the queue with it, as for an undecodable message (see
 <a href="#ordering">Ordering</a>).</p>
-<p><code>Close</code> makes visible again what the ring holds and what a parked poller was
-still admitting, in one <code>ChangeMessageVisibilityBatch</code> per 10. It leaves
+<p><code>Close</code> makes visible again what the ring holds and what a poller was still
+admitting, in one <code>ChangeMessageVisibilityBatch</code> per 10. It leaves
 alone a message whose window has closed, or is within <code>Config.LeaseGuard</code> of
 closing: that message is visible already and may be another consumer's, and
 on the reading of the service the driver plans for, a release naming its
@@ -4712,6 +4784,9 @@ already handed out, to the application or to a runner, is not taken back: it
 is the holder's to order, so a caller that fetches several of a group with
 <code>Receive</code> and requeues one of them requeues the rest too, or settles them in
 order.</p>
+<p>A message whose window closes before it is settled takes the later ones of its
+group that are still in the driver with it. They come again behind it, and each
+counts one more receive.</p>
 <p><strong>What giving a message back costs.</strong> A message given back is received again,
 and the service counts every receive, so its count rises once for each failure
 of the message ahead of it, though it never failed itself. Nothing can undo
@@ -4729,15 +4804,45 @@ count shows in three places:</p>
 </ul>
 <p>It applies whatever the ordering mode, <code>OrderingRelaxed</code> included, because the
 driver cannot see the mode a run asked for: every FIFO requeue gives back the
-rest of its group from the same answer that the source holds. And a message at
-the head of its group that fails every time can take the later messages of its
-group from the same answer with it on every round (whether it does depends on
-timing: on whether they are still in the source, not yet handed out, when it
-is requeued), and one left on the queue for a wrong digest or as undecodable
-always does. With a redrive policy, up to nine messages that never failed can
-go to the dead-letter queue beside it, and without one the group stalls behind
-it until something moves it. Earlier versions handed those messages out and so
-drained the group around the head, out of order.</p>
+rest of its group from the same answer that the source holds.</p>
+<p>A receive on a FIFO queue asks for the consumer's <code>Prefetch</code> or
+<code>Config.MaxMessages</code>, whichever is lower. A consumer with room for the whole
+answer therefore has all of it in hand when one message fails, and gives
+nothing back. Versions up to v1.1.6 asked for <code>Config.MaxMessages</code> whatever the
+<code>Prefetch</code>: with a <code>Prefetch</code> of one and a <code>Config.MaxReceiveCount</code> of three, a
+message that failed three times took the nine behind it to the dead-letter
+queue, and no handler had seen them. The default <code>Prefetch</code> of 128 is more than
+a receive can ask for, so its receives are the size they were. A <code>Prefetch</code>
+below ten makes more <code>ReceiveMessage</code> requests than it did, and the service
+bills each one.</p>
+<p>A consumer that leaves part of an answer in the source still gives that part
+back:</p>
+<ul>
+<li><code>Receive</code> into a slice shorter than the <code>Prefetch</code>;</li>
+<li><code>Run</code> with a <code>WithMaxInFlight</code> below the <code>Prefetch</code>;</li>
+<li>a run under <code>OrderingStopOnFailure</code> that is started again after each stop;</li>
+<li>any <code>Run</code> whose window the handlers of other groups hold. A receive asks for
+  the <code>Prefetch</code> and not for the room left in it, so when other groups hold all
+  but one place, one message of the answer is handed out and the rest wait.</li>
+</ul>
+<p>There a message at the head of its group that fails every time can take the
+later messages of its group from the same answer with it on every round, and
+one left on the queue for a wrong digest or as undecodable always does. Whether
+a failing one does depends on timing: on whether the others are still in the
+source, not yet handed out, when it is requeued. With a redrive policy, up to
+nine messages that never failed can go to the dead-letter queue beside it, and
+without one the group stalls behind it until something moves it. A window that
+is full costs them that much only when it stays full through every attempt of
+the failing message, which takes handlers that are slow or stuck. Earlier
+versions handed those messages out and so drained the group around the head,
+out of order.</p>
+<p>Give a consumer of the first three kinds the <code>Prefetch</code> it takes at a time (one,
+under <code>OrderingStopOnFailure</code>). Only <code>Config.MaxMessages = 1</code>, or a <code>Prefetch</code>
+of one, gives nothing back whatever else the consumer holds.</p>
+<p>A small <code>Prefetch</code> costs time when the queue has few groups. <code>Run</code> gives each group
+to one worker and fetches no more while the next message is for a worker that has
+enough to do, so others stand idle. 600 messages of one second in 10 groups took 16
+workers 320 seconds with a <code>Prefetch</code> of 32, and 146 with the default of 128.</p>
 <p><code>Config.MaxMessages = 1</code> makes every receive one message, so a group never has
 two messages in flight, nothing is ever given back, and the counts stay exact;
 order holds as well. Its cost, measured through <code>Run</code> against the pinned
@@ -4760,6 +4865,36 @@ alternatives are worse: refusing would make an ordinary keyless publish fail on
 the FIFO profile alone, and a unique group per message would silently turn the
 profile a caller chose for its ordering into an unordered one. The cost is
 throughput, because one group is serial.</p>
+<h3 id="what-the-extensions-cost">What the extensions cost<a class="headerlink" href="#what-the-extensions-cost" title="Permanent link">&para;</a></h3>
+<p>A run extends the visibility window of a message that waits for a worker <a href="../../concepts/acks-and-leases/#the-wait-for-a-worker-counts-too">for
+longer than five eighths of
+it</a>, and <code>Run</code>
+under <code>mq.OrderingStrict</code> or <code>mq.OrderingStopOnFailure</code> that of every message it
+still holds after three quarters of it
+(<a href="../../concepts/ordering/#what-ordering-does-to-a-failure">ordering</a>). Each of
+these extensions is a <code>ChangeMessageVisibility</code> call for one message, and AWS bills
+it as a request. With 128 messages held at a 30 second timeout that is up to 6.8
+calls a second on average, and 5.7 in an ordered run.</p>
+<p>A run with a backlog and slow handlers makes them all the time, because each
+message waits for longer than its timeout: one worker with handlers of one second
+makes three to six calls for every message it handles. A longer <code>AckDeadline</code>
+makes fewer, and so does a lower <code>Prefetch</code>, which leaves more of the backlog in
+the queue. A run that gets through what it holds in half of the timeout makes
+none.</p>
+<p>They need the <code>sqs:ChangeMessageVisibility</code> permission. A consumer without it runs
+much as it did up to v1.1.6: messages that wait for longer than their timeout are
+handled although their windows have closed, the service hands them out again, and
+each time counts towards a redrive policy's <code>maxReceiveCount</code>. In most settings
+fewer of them reach the dead-letter queue than did then, and in some more of those
+have never been with a handler. With 500 messages, four workers, one second for
+each message and a <code>maxReceiveCount</code> of three, 270 went there instead of 305. No
+handler had seen 32 of those, and under v1.1.6 it was 9. An ordered run <a href="../../concepts/ordering/#what-ordering-does-to-a-failure">loses
+their order</a> as well. Keep
+(<code>Prefetch</code> + 10) × handler time ÷ concurrency at half of the timeout or less there.
+The 10 are the messages that the driver holds with one poller. With keys, as on a
+FIFO queue, leave out the division: one worker can have nearly all of the messages.
+At 30 seconds and handlers of one second that leaves a <code>Prefetch</code> of five, with keys
+or with one worker.</p>
 <h2 id="delays">Delays<a class="headerlink" href="#delays" title="Permanent link">&para;</a></h2>
 <table>
 <thead>
@@ -5047,6 +5182,14 @@ report an event that did not happen.</p>
 classification — which of those failures is ambiguous.
 A send is classified by every attempt the retryer made, not by the last one
 alone (see the publish path).</p>
+<p>A consumer's failed poll has no call to return from, so <code>Client.Health()</code> is
+the only place it shows: a deleted queue and an expired credential both leave
+<code>Receive</code> waiting. <code>Health</code> reads <code>Degraded</code>, with the latest failure, while any
+open consumer's polls are failing. Each consumer's failure counts on its own.
+Its next good poll clears it, and so does closing that consumer, but another
+consumer's good poll does not. Up to v1.1.6 the client had one state that any
+good poll cleared, so with one queue deleted and another consumer receiving ten
+messages a second, <code>Health</code> read <code>Ready</code> most of the time.</p>
 <h2 id="at-least-once-window">At-least-once window<a class="headerlink" href="#at-least-once-window" title="Permanent link">&para;</a></h2>
 <p><strong>From the receive to the delete.</strong> A message is invisible for the visibility
 timeout and becomes visible again if nobody deletes it, so a handler that takes
@@ -5084,9 +5227,9 @@ again early. Both handles are valid at the service. The source marks the
 earlier delivery superseded the moment the later one arrives, so a settlement
 for the earlier handle reports <code>ErrLeaseLost</code> rather than deleting the message
 the later delivery owns. Earlier means the earlier receive, which the window
-tells apart, and not the earlier admission: with more than one poller, a
-poller parked on a full ring can admit its copy after another poller has
-received the message again. Earlier versions let the copy admitted last win,
+tells apart, and not the earlier admission: with more than one poller, one that
+a slow dead-letter queue holds up can admit its copy after another has received
+the message again. Earlier versions let the copy admitted last win,
 so that stale copy marked the fresh delivery lost: the message sat invisible
 under the fresh receipt with nobody working on it, or the fresh delivery's
 <code>Ack</code> was refused and the message was processed twice.</p>
@@ -5105,6 +5248,12 @@ sending <code>by</code> alone — which it did until the specification — set t
 An extension whose sum passes the service's twelve hours is refused with
 <code>CodeInvalidArgument</code> rather than clamped to the ceiling and reported as a
 success, because a clamp moves the deadline by less than was promised.</p>
+<p>A run that extends leases does not add. It asks for the window to close no sooner
+than one visibility timeout from now, so the window keeps its length however long
+the run holds the message. Up to v1.1.6 such a run went through <code>Extend</code>, and
+what was left each time stayed on top. The window of a message held for an hour
+was then 22 minutes long, and when the process died nobody received the message
+until all of that had passed.</p>
 <p>An extension and a settlement of the same delivery reach the service one after
 the other. Both set the visibility window from the moment the service reads
 them, so the one that lands last decides when the message is visible again,
@@ -5118,10 +5267,11 @@ when the settlement's context does, with a definite failure that leaves the
 delivery settleable; earlier versions waited for the extension's whole round
 trip, up to <code>Config.APITimeout</code>, and every delivery after it in the same batch
 waited too.</p>
-<p>Nothing in the portable API reports what an extension bought: <code>DeliveryInfo</code> is
-the snapshot the receive handed over, so <code>LeaseExpires</code> still names the original
-deadline and the SPI's <code>Extend</code> returns only an error. A caller has to assume
-the documented minimum, which on this driver is now true.</p>
+<p>Nothing in the portable API reports what your own <code>Extend</code> bought:
+<code>DeliveryInfo</code> is the snapshot your handler was given, so <code>LeaseExpires</code> still
+names the deadline from before and <code>Extend</code> returns only an error. A caller has to
+assume the documented minimum, which on this driver is now true. What a run did
+while the message waited for the handler is in the snapshot.</p>
 <h2 id="config-dsn">Config &amp; DSN<a class="headerlink" href="#config-dsn" title="Permanent link">&para;</a></h2>
 <pre><code>sqs://AKIAEXAMPLE:secret@aws?region=eu-west-1&amp;settle=hybrid
 sqs://x:x@127.0.0.1:9324/dev-?region=elasticmq&amp;insecuretransport=true
@@ -5287,6 +5437,8 @@ the last attempt met),
 <code>TestAnUndecodableMessageWaitsOutItsWindow</code> and
 <code>TestAnUndecodableMessageIsDeadLettered</code> (a message the driver cannot decode
 costs one receive per window, or moves to the dead-letter queue raw),
+<code>TestAFailingFIFOMessageIsDeadLetteredAlone</code> (a message that fails until a
+redrive policy takes it leaves the rest of its group to the handler),
 <code>TestAmbiguousSettlementIsSticky</code> (the sticky unknown),
 <code>TestExtendMovesTheWindow</code> (the local view moves with the service's), and three
 fuzz targets — <code>FuzzSQSAttributes</code>, <code>FuzzSQSPartialResults</code> and

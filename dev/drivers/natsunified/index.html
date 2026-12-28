@@ -4281,7 +4281,7 @@ they disagree about nearly everything a queue is judged on. Where a row says
 </tr>
 <tr>
 <td>Native client</td>
-<td><code>github.com/nats-io/nats.go</code> v1.55.0</td>
+<td><code>github.com/nats-io/nats.go</code> v1.56.0</td>
 <td>the same, plus its <code>jetstream</code> package</td>
 </tr>
 <tr>
@@ -4652,6 +4652,11 @@ them cannot act on it. <code>drivers/jetstream</code> now wraps it.</p>
   where a single entry point is not merely cosmetic.</li>
 <li><strong><code>ManageStream</code> is never turned on for you</strong>, even when the stream the DSN
   names does not exist. See the table above.</li>
+<li><strong>With TLS, list more than one server.</strong> On either profile a client that uses
+  TLS ignores the cluster's other servers as the plaintext greeting names them,
+  so one given a single address has nothing to fail over to while it opens. The
+  gotcha of the same name on each profile's page says what it still learns and
+  what to configure.</li>
 </ul>
 <h2 id="maturity-tier">Maturity &amp; tier<a class="headerlink" href="#maturity-tier" title="Permanent link">&para;</a></h2>
 <p>See the pinned client version and the module tests when evaluating this driver.</p>
@@ -4706,6 +4711,10 @@ facade rather than about either driver:</p>
 <tr>
 <td><code>TestClientsOfBothProfilesDoNotDeepenTheConnectionsHandlers</code> / <code>TestReplacingClientsOfBothProfilesDoesNotDeepenTheConnectionsHandlers</code> / <code>TestClientsOfBothProfilesOpenedAndClosedAtRandomDoNotDeepenTheHandlers</code></td>
 <td>clients of both profiles opened, replaced and closed in any order on one connection leave an event no deeper than one set of each driver's handlers, and as deep as before any opened once they have all closed</td>
+</tr>
+<tr>
+<td><code>TestARefusedLookUpDegradesNeitherProfile</code></td>
+<td>a <code>Reject</code> whose look-up of the dead-letter stream the server refuses works, and leaves the JetStream client and a Core client on the same connection <code>Ready</code>, whichever opened first; the Core client's own refused publication still degrades it</td>
 </tr>
 <tr>
 <td><code>TestSharedConfigurationFields</code></td>
